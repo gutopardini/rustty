@@ -1,4 +1,5 @@
 use std::io::Write;
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
 
 /// Owns the clipboard selections. Each server stays alive until the next copy replaces it.
@@ -104,6 +105,43 @@ pub fn paste_bytes(text: &str, bracketed: bool) -> Vec<u8> {
     out
 }
 
+/// Escapes one filesystem path for safe insertion into POSIX shells (bash, zsh, fish, sh)
+/// and interactive CLI prompts. Plain safe paths stay unquoted; others use single quotes.
+pub fn shell_escape_path(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    if raw.is_empty() {
+        return "''".to_string();
+    }
+    let safe = !raw.starts_with('-')
+        && raw.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-' | b'+' | b':' | b'@')
+        });
+    if safe {
+        return raw.into_owned();
+    }
+    let mut out = String::with_capacity(raw.len() + 2);
+    out.push('\'');
+    for ch in raw.chars() {
+        if ch == '\'' {
+            out.push_str("'\\''");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('\'');
+    out
+}
+
+/// Formats one or more dropped filesystem paths separated by spaces with a trailing space.
+pub fn format_dropped_paths<P: AsRef<Path>>(paths: &[P]) -> String {
+    let mut out = String::new();
+    for path in paths {
+        out.push_str(&shell_escape_path(path.as_ref()));
+        out.push(' ');
+    }
+    out
+}
+
 fn command_output(program: &str, args: &[&str]) -> Option<String> {
     let output = Command::new(program)
         .args(args)
@@ -148,12 +186,25 @@ fn stop(slot: &mut Option<Child>) {
 
 #[cfg(test)]
 mod tests {
-    use super::paste_bytes;
+    use std::path::Path;
+    use super::{format_dropped_paths, paste_bytes, shell_escape_path};
 
     #[test]
     fn paste_normalizes_newlines_and_brackets_when_asked() {
         assert_eq!(paste_bytes("a\r\nb\nc", false), b"a\rb\rc");
         assert_eq!(paste_bytes("a\nb", true), b"\x1b[200~a\rb\x1b[201~");
         assert_eq!(paste_bytes("a\u{1b}b\t", false), b"ab\t");
+    }
+
+    #[test]
+    fn shell_escape_keeps_clean_paths_and_quotes_special_chars() {
+        assert_eq!(shell_escape_path(Path::new("/home/user/rustty/README.md")), "/home/user/rustty/README.md");
+        assert_eq!(shell_escape_path(Path::new("/tmp/my file (1).png")), "'/tmp/my file (1).png'");
+        assert_eq!(shell_escape_path(Path::new("/tmp/it's $100.txt")), "'/tmp/it'\\''s $100.txt'");
+        assert_eq!(shell_escape_path(Path::new("-leading-dash.txt")), "'-leading-dash.txt'");
+        assert_eq!(
+            format_dropped_paths(&["/tmp/a.rs", "/tmp/my b.rs"]),
+            "/tmp/a.rs '/tmp/my b.rs' "
+        );
     }
 }

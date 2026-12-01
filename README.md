@@ -119,6 +119,8 @@ And to `~/.gemini/antigravity-cli/settings.json` (`stack_with_default: true` kee
 | `Ctrl+Shift+C` | copy the selection |
 | `Ctrl+Shift+V` | paste |
 | middle-click | paste the primary selection |
+| drag & drop files | insert shell-escaped paths into the active session |
+| right-click link or path | open the **Open with…** context menu |
 | `Ctrl+,` | appearance |
 | `Ctrl+Shift+L` | AI limits |
 
@@ -134,13 +136,13 @@ Anything else goes to the shell.
 
 A click on an `http://` or `https://` address opens it in the browser. A click on a file path opens that file in the default application for its type. A trailing `:line` or `:line:column` is ignored, and a relative path is resolved from the shell's directory. An application that is already open receives the target. A new window appears only when none is open.
 
+Right-clicking any detected file path, directory, or URL opens a floating **Open with…** menu populated from the desktop's XDG MIME handlers (`gio` / `.desktop` entries), letting you pick which installed application launches the target, toggle **Always use for `<mime>`** to update per-type defaults (`xdg-mime default`), or copy the resolved path/link. Dropping files or folders onto the window inserts their POSIX shell-escaped paths directly into the active session (respecting bracketed paste).
+
 ## Roadmap
 
 Planned features and open areas for feedback and contributions:
 
-- **File drag-and-drop:** drop files and folders onto the terminal window to insert shell-escaped paths directly into the active session.
 - **Chrome-style tab & session restore:** reopen recently closed tabs and automatically restore open windows, tabs, custom labels, and working directories after an abrupt close or crash.
-- **Right-click "Open with…" on paths and files:** context menu on clicked file paths and links to pick which installed application should open the target and configure per-type defaults.
 - **NPU scrollback search:** run scrollback search on the Intel NPU once a compiled `RTY1` command buffer graph is integrated.
 
 ## Install

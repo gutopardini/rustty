@@ -23,6 +23,7 @@ use crate::activity::{self, TabActivity, TabStatus};
 use crate::agent::{self, Agent};
 use crate::blur::Blur;
 use crate::desktop::{TitleAction, TitlebarPrefs};
+use crate::dnd::{Dnd, DndEvent};
 use crate::clipboard::{self, Clipboard};
 use crate::color::{self, Theme};
 use crate::confirm::{self, Choice, Dialog};
@@ -37,6 +38,7 @@ use crate::input::{self, Input};
 use crate::limits::{self, Health as LimitsHealth, Popover, PopoverHit};
 use crate::notify::Notifier;
 use crate::npu::{Indexer, Scheduler};
+use crate::openwith::{self, ContextMenu, MenuAction, OpenWithState};
 use crate::pty::Pty;
 use crate::settings::{self, Panel, PanelHit, Ui};
 use crate::tabs::{self, Bar, BarHit};
@@ -50,6 +52,8 @@ enum Wake {
     Limits(limits::Snapshot),
     TabSignal(u64, TermSignals),
     ActivateTab { tab_id: u64, token: Option<String> },
+    OpenWith(OpenWithState),
+    DroppedFiles(Vec<PathBuf>),
 }
 
 struct Session {
@@ -379,6 +383,8 @@ struct App {
     blur_tried: bool,
     /// Wayland `xdg-activation-v1` handle used to raise the window when a notification is clicked.
     activator: Option<Activator>,
+    /// Native Wayland `wl_data_device` drag-and-drop receiver (winit 0.30 omits Wayland DND).
+    dnd: Option<Dnd>,
     /// Background D-Bus notification sender and click listener.
     notifier: Notifier,
     /// True while this window has desktop focus.
@@ -386,6 +392,15 @@ struct App {
     status_anim_origin: Instant,
     status_anim_at: Option<Instant>,
     status_anim_dirty: bool,
+    /// True while a desktop file drag is hovering over the window.
+    file_drag_hover: bool,
+    /// Files dropped in the current event burst, flushed together into the active PTY.
+    dropped_files: Vec<PathBuf>,
+    /// Open right-click "Open with…" context menu state, rendered layout, and card pixel geometry.
+    open_with: Option<OpenWithState>,
+    open_with_menu: Option<ContextMenu>,
+    open_with_layout: Option<([f32; 4], f32, f32)>,
+    open_with_dirty: bool,
     /// The tab whose complete frame is currently on the GPU.
     presented_tab: Option<u64>,
     face: Face,
@@ -499,6 +514,10 @@ impl App {
         gpu.set_clear(color::theme(self.ui.style).bg);
         gpu.set_glass(self.ui.glass.then_some(self.ui.glass_tune.opacity));
         self.activator = Activator::new(&window);
+        let dnd_proxy = self.proxy.clone();
+        self.dnd = Dnd::new(&window, move |paths| {
+            let _ = dnd_proxy.send_event(Wake::DroppedFiles(paths));
+        });
         self.window = Some(window);
         self.gpu = Some(gpu);
         self.ensure_blur();
@@ -605,6 +624,7 @@ impl App {
             return;
         }
         self.active = index;
+        self.close_open_with();
         self.tooltip_shown = false;
         self.tooltip_at = None;
         self.clear_selection();
@@ -860,12 +880,14 @@ impl App {
         let draw_confirm =
             self.confirm_dirty || (self.confirm_close && (self.bar_dirty || terminal_dirty));
         let animate_status = std::mem::replace(&mut self.status_anim_dirty, false);
+        let draw_open_with = self.open_with_dirty;
         if snap.is_none()
             && !self.bar_dirty
             && !stamp_panel
             && !draw_confirm
             && !paint_selection
             && !animate_status
+            && !draw_open_with
         {
             return;
         }
@@ -1009,8 +1031,10 @@ impl App {
         let cell = (self.face.cell_w().max(1) as f32, self.face.cell_h().max(1) as f32);
         let origin = (self.grid_left as f32, (scrollbar.top + self.grid_pad_top) as f32);
         let mut tooltip_card: Option<[f32; 4]> = None;
+        let mut menu_highlight_rect: Option<[f32; 4]> = None;
         if draw_confirm || self.tab_edit.is_some() {
             self.tooltip_uploaded = false;
+            self.open_with_dirty = false;
             self.close_dialog = if self.confirm_close {
                 confirm::render(self.grid_cols, self.grid_rows, theme, self.tabs.len())
             } else if let Some(edit) = &self.tab_edit {
@@ -1032,6 +1056,7 @@ impl App {
             self.confirm_dirty = false;
         } else if self.limits_dirty || self.limits_open {
             self.tooltip_uploaded = false;
+            self.open_with_dirty = false;
             if self.limits_open {
                 let anchor = (!self.title_bar.limits.is_empty()).then_some(self.title_bar.settings.end.max(self.title_bar.limits.end));
                 self.limits_popover = limits::render_popover(
@@ -1049,6 +1074,48 @@ impl App {
             }
             gpu.upload_popover(&mut self.atlas, &self.face, self.limits_popover.as_ref());
             self.limits_dirty = false;
+        } else if let Some(state) = &self.open_with {
+            let max_cols = ((size.width / self.face.cell_w().max(1)).saturating_sub(4)).clamp(30, 48) as u16;
+            let menu = ContextMenu::render(state, theme, max_cols);
+            let (rect, tx, ty) = context_menu_layout(state.anchor_px, menu.cols, menu.rows, size, scrollbar.top, tab_bar_px, cell, scale);
+            gpu.upload_floating_cells(&mut self.atlas, &self.face, tx, ty, menu.cols, menu.rows, &menu.cells);
+            if let Some(hl_row) = menu.highlight_row {
+                let pad_x = (4.0 * scale as f32).round();
+                menu_highlight_rect = Some([
+                    rect[0] + pad_x,
+                    ty + f32::from(hl_row) * cell.1,
+                    (rect[2] - 2.0 * pad_x).max(2.0),
+                    cell.1,
+                ]);
+            }
+            self.open_with_menu = Some(menu);
+            self.open_with_layout = Some((rect, tx, ty));
+            self.open_with_dirty = false;
+            self.tooltip_uploaded = true;
+            tooltip_card = Some(rect);
+        } else if self.file_drag_hover && !self.ui.open {
+            let label = "  Drop file or folder to insert path  ";
+            let cols = label.chars().count() as u16;
+            let fg = theme.fg.pack();
+            let bg = theme.bg.pack();
+            let mut cells = vec![crate::cell::Cell::blank(fg, bg); usize::from(cols)];
+            tabs::paint(&mut cells, label, fg, bg, crate::cell::BOLD);
+            let s = scale as f32;
+            let pad_x = (12.0 * s).round();
+            let pad_y = (8.0 * s).round();
+            let card_w = f32::from(cols) * cell.0 + 2.0 * pad_x;
+            let card_h = cell.1 + 2.0 * pad_y;
+            let card_x = ((size.width as f32 - card_w) * 0.5).max(8.0 * s).round();
+            let card_y = (size.height as f32 - tab_bar_h - card_h - 18.0 * s)
+                .max(chrome_h + 12.0 * s)
+                .round();
+            let rect = [card_x, card_y, card_w, card_h];
+            gpu.upload_floating_cells(&mut self.atlas, &self.face, card_x + pad_x, card_y + pad_y, cols, 1, &cells);
+            self.open_with_menu = None;
+            self.open_with_layout = None;
+            self.open_with_dirty = false;
+            self.tooltip_uploaded = true;
+            tooltip_card = Some(rect);
         } else if !self.ui.open
             && !self.confirm_close
             && self.tab_edit.is_none()
@@ -1058,6 +1125,9 @@ impl App {
             && let Some(span) = self.bar.spans.get(tab)
             && let Some(tab_state) = self.tabs.get(tab)
         {
+            self.open_with_menu = None;
+            self.open_with_layout = None;
+            self.open_with_dirty = false;
             let full_title = visible_title(tab_state);
             let max_cols = ((size.width / self.face.cell_w().max(1)).saturating_sub(4)).clamp(1, 72) as u16;
             if let Some(tooltip) = tabs::render_tooltip(&full_title, max_cols, span.start, theme) {
@@ -1069,9 +1139,12 @@ impl App {
                 gpu.upload_tooltip(&mut self.atlas, &self.face, None, 0.0, 0.0);
                 self.tooltip_uploaded = false;
             }
-        } else if self.tooltip_uploaded {
+        } else if self.tooltip_uploaded || self.open_with_dirty {
             gpu.upload_tooltip(&mut self.atlas, &self.face, None, 0.0, 0.0);
             self.tooltip_uploaded = false;
+            self.open_with_menu = None;
+            self.open_with_layout = None;
+            self.open_with_dirty = false;
         }
         let limits_health = self.limits_snap.health();
         let tab_statuses: Vec<TabStatus> = self.tabs.iter().map(|tab| tab.activity.status()).collect();
@@ -1174,9 +1247,16 @@ impl App {
             };
             shapes.push(
                 GlassShape::new(rect[0], rect[1], rect[2], rect[3], GLASS_TOOLTIP)
-                    .with_radius(8.0 * scale as f32)
+                    .with_radius(10.0 * scale as f32)
                     .with_tint(card_rgb, card_alpha),
             );
+            if let Some(hl) = menu_highlight_rect {
+                shapes.push(
+                    GlassShape::new(hl[0], hl[1], hl[2], hl[3], GLASS_TAB_HOVER)
+                        .with_radius((6.0 * scale as f32).min(hl[3] * 0.5))
+                        .with_lit(if light { 0.09 } else { 0.13 }),
+                );
+            }
         }
         gpu.set_glass_shapes(&shapes, overlay, scale as f32, light, &tune);
         if let Err(err) = gpu.render(show_terminal && self.presented_tab == Some(tab_id)) {
@@ -1189,6 +1269,7 @@ impl App {
     }
 
     fn toggle_settings(&mut self) {
+        self.close_open_with();
         self.ui.open = !self.ui.open;
         if !self.ui.open {
             self.close_settings();
@@ -1201,6 +1282,7 @@ impl App {
     }
 
     fn toggle_limits(&mut self) {
+        self.close_open_with();
         if !self.ui.limits {
             return;
         }
@@ -1215,6 +1297,145 @@ impl App {
         self.limits_selected = None;
         self.bar_dirty = true;
         self.refresh_limits(false);
+        self.redraw();
+    }
+
+    fn close_open_with(&mut self) {
+        if self.open_with.is_some() || self.open_with_menu.is_some() {
+            self.open_with = None;
+            self.open_with_menu = None;
+            self.open_with_layout = None;
+            self.open_with_dirty = true;
+            self.redraw();
+        }
+    }
+
+    fn open_with_at_cursor(&mut self) -> bool {
+        if self.ui.open || self.confirm_close || self.limits_open || self.tab_edit.is_some() {
+            return false;
+        }
+        let Some((x, y)) = self.cursor else {
+            return false;
+        };
+        let Some(target) = self.link_at(x, y) else {
+            return false;
+        };
+        self.pending_link = None;
+        let anchor = (x as f32, y as f32);
+        let proxy = self.proxy.clone();
+        std::thread::Builder::new()
+            .name("rustty-openwith".into())
+            .spawn(move || {
+                let state = OpenWithState::discover(target, anchor);
+                let _ = proxy.send_event(Wake::OpenWith(state));
+            })
+            .ok();
+        true
+    }
+
+    fn open_with_contains(&self, x: f64, y: f64) -> bool {
+        let Some((rect, _, _)) = self.open_with_layout else {
+            return false;
+        };
+        let (px, py) = (x as f32, y as f32);
+        px >= rect[0] && px <= rect[0] + rect[2] && py >= rect[1] && py <= rect[1] + rect[3]
+    }
+
+    fn open_with_hit(&self, x: f64, y: f64) -> Option<(usize, MenuAction)> {
+        let (rect, _tx, ty) = self.open_with_layout?;
+        let menu = self.open_with_menu.as_ref()?;
+        let (px, py) = (x as f32, y as f32);
+        if px < rect[0] || px > rect[0] + rect[2] || py < ty {
+            return None;
+        }
+        let cell_h = self.face.cell_h().max(1) as f32;
+        let local_row = ((py - ty) / cell_h).floor() as i32;
+        if local_row < 0 || local_row >= i32::from(menu.rows) {
+            return None;
+        }
+        menu.action_for_row(local_row as u16)
+    }
+
+    fn execute_open_with(&mut self, action: MenuAction) {
+        match action {
+            MenuAction::ToggleDefault => {
+                if let Some(state) = &mut self.open_with {
+                    state.set_default = !state.set_default;
+                    self.open_with_dirty = true;
+                    self.redraw();
+                }
+            }
+            MenuAction::OpenApp(idx) => {
+                let Some(state) = self.open_with.take() else {
+                    return;
+                };
+                self.open_with_menu = None;
+                self.open_with_layout = None;
+                self.open_with_dirty = true;
+                self.redraw();
+                if let Some(app) = state.apps.get(idx).cloned() {
+                    let mime = state.mime;
+                    let target = state.target;
+                    let set_default = state.set_default;
+                    std::thread::Builder::new()
+                        .name("rustty-launch".into())
+                        .spawn(move || {
+                            if set_default {
+                                openwith::set_default_app(&mime, &app.desktop_id);
+                            }
+                            openwith::launch_app(&app, &target);
+                        })
+                        .ok();
+                }
+            }
+            MenuAction::OpenDefault => {
+                let Some(state) = self.open_with.take() else {
+                    return;
+                };
+                self.open_with_menu = None;
+                self.open_with_layout = None;
+                self.open_with_dirty = true;
+                self.redraw();
+                open_target(&state.target);
+            }
+            MenuAction::CopyTarget => {
+                let Some(state) = self.open_with.take() else {
+                    return;
+                };
+                self.open_with_menu = None;
+                self.open_with_layout = None;
+                self.open_with_dirty = true;
+                self.clipboard.set(&state.target, false);
+                self.redraw();
+            }
+        }
+    }
+
+    fn flush_dropped_files(&mut self) {
+        if self.dropped_files.is_empty() || self.tabs.is_empty() {
+            self.dropped_files.clear();
+            return;
+        }
+        let paths = std::mem::take(&mut self.dropped_files);
+        let text = clipboard::format_dropped_paths(&paths);
+        let active = self.active.min(self.tabs.len() - 1);
+        if let Some(bracketed) = self.tabs[active]
+            .session
+            .term
+            .try_lock()
+            .ok()
+            .map(|term| term.bracketed_paste())
+        {
+            self.key_bracketed = bracketed;
+        }
+        let bytes = clipboard::paste_bytes(&text, self.key_bracketed);
+        self.clear_selection();
+        if self.tabs[active].activity.on_input(Instant::now()) {
+            self.bar_dirty = true;
+        }
+        if let Err(err) = self.tabs[active].session.pty.write_all(&bytes) {
+            tracing::warn!(%err, "pty drop write");
+        }
         self.redraw();
     }
 
@@ -1271,6 +1492,7 @@ impl App {
     }
 
     fn ask_close(&mut self) {
+        self.close_open_with();
         self.close_settings();
         self.close_limits();
         self.confirm_close = true;
@@ -1516,6 +1738,48 @@ impl App {
             match event.logical_key {
                 Key::Named(winit::keyboard::NamedKey::Escape) => self.cancel_close(),
                 Key::Named(winit::keyboard::NamedKey::Enter) => self.exit_confirmed = true,
+                _ => {}
+            }
+            return;
+        }
+        if self.open_with.is_some() {
+            match event.logical_key.as_ref() {
+                Key::Named(NamedKey::Escape) => self.close_open_with(),
+                Key::Named(NamedKey::ArrowUp) | Key::Character("k") => {
+                    if let Some(state) = &mut self.open_with {
+                        state.step_selection(-1);
+                        self.open_with_dirty = true;
+                        self.redraw();
+                    }
+                }
+                Key::Named(NamedKey::ArrowDown) | Key::Character("j") => {
+                    if let Some(state) = &mut self.open_with {
+                        state.step_selection(1);
+                        self.open_with_dirty = true;
+                        self.redraw();
+                    }
+                }
+                Key::Character("d") | Key::Character("D") => {
+                    self.execute_open_with(MenuAction::ToggleDefault);
+                }
+                Key::Named(NamedKey::Space) => {
+                    let act = self
+                        .open_with
+                        .as_ref()
+                        .and_then(|s| s.selected.and_then(|i| s.action_at(i)));
+                    if act == Some(MenuAction::ToggleDefault) {
+                        self.execute_open_with(MenuAction::ToggleDefault);
+                    }
+                }
+                Key::Named(NamedKey::Enter) => {
+                    let act = self
+                        .open_with
+                        .as_ref()
+                        .and_then(|s| s.selected.and_then(|i| s.action_at(i)));
+                    if let Some(action) = act {
+                        self.execute_open_with(action);
+                    }
+                }
                 _ => {}
             }
             return;
@@ -2185,6 +2449,19 @@ impl App {
         }
         if self.confirm_close {
             self.on_click();
+            return;
+        }
+        if self.open_with.is_some() {
+            if let Some((x, y)) = self.cursor {
+                if let Some((_, action)) = self.open_with_hit(x, y) {
+                    self.execute_open_with(action);
+                    return;
+                }
+                if self.open_with_contains(x, y) {
+                    return;
+                }
+            }
+            self.close_open_with();
             return;
         }
         if self.tab_edit.is_some() && !self.rename_click() && !self.place_label_cursor() {
@@ -3022,6 +3299,43 @@ fn tooltip_layout(
     ([card_x, card_y, card_w, card_h], card_x + pad_x, card_y + pad_y)
 }
 
+/// Computes `(card_rect, text_x, text_y)` for a right-click context menu anchored at `anchor`,
+/// flipping above or left when needed so the card stays inside the terminal window.
+#[allow(clippy::too_many_arguments)]
+fn context_menu_layout(
+    anchor: (f32, f32),
+    cols: u16,
+    rows: u16,
+    size: PhysicalSize<u32>,
+    top_h: u32,
+    bar_h: u32,
+    cell: (f32, f32),
+    scale: f64,
+) -> ([f32; 4], f32, f32) {
+    let s = scale as f32;
+    let pad_x = (8.0 * s).round();
+    let pad_y = (8.0 * s).round();
+    let card_w = f32::from(cols) * cell.0 + 2.0 * pad_x;
+    let card_h = f32::from(rows) * cell.1 + 2.0 * pad_y;
+    let margin = (8.0 * s).round();
+    let min_y = (top_h as f32 + margin).round();
+    let max_x = (size.width as f32 - margin - card_w).max(margin);
+    let max_y = (size.height as f32 - bar_h as f32 - margin - card_h).max(min_y);
+    let ideal_x = if anchor.0 + card_w + margin <= size.width as f32 {
+        anchor.0
+    } else {
+        anchor.0 - card_w
+    };
+    let ideal_y = if anchor.1 + card_h + margin <= size.height as f32 - bar_h as f32 {
+        anchor.1
+    } else {
+        anchor.1 - card_h
+    };
+    let card_x = ideal_x.clamp(margin, max_x).round();
+    let card_y = ideal_y.clamp(min_y, max_y).round();
+    ([card_x, card_y, card_w, card_h], card_x + pad_x, card_y + pad_y)
+}
+
 /// Round glass buttons behind the AI limits icon, the settings gear, and each window control.
 #[allow(clippy::too_many_arguments)]
 fn push_glass_title_shapes(
@@ -3208,16 +3522,21 @@ impl ApplicationHandler<Wake> for App {
             }
             WindowEvent::RedrawRequested => self.draw(),
             WindowEvent::Resized(size) => {
+                self.close_open_with();
                 self.fit_size(size);
                 self.redraw();
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                self.close_open_with();
                 self.rescale(scale_factor);
                 self.fit();
                 self.redraw();
             }
             WindowEvent::Focused(focused) => {
                 self.window_focused = focused;
+                if !focused {
+                    self.close_open_with();
+                }
                 if focused && let Some(tab) = self.tabs.get_mut(self.active) {
                     let tab_id = tab.id;
                     let cleared = tab.activity.clear_attention();
@@ -3227,6 +3546,28 @@ impl ApplicationHandler<Wake> for App {
                         self.redraw();
                     }
                 }
+            }
+            WindowEvent::HoveredFile(_) => {
+                self.close_open_with();
+                if !self.file_drag_hover {
+                    self.file_drag_hover = true;
+                    self.open_with_dirty = true;
+                    self.redraw();
+                }
+            }
+            WindowEvent::HoveredFileCancelled => {
+                if self.file_drag_hover {
+                    self.file_drag_hover = false;
+                    self.open_with_dirty = true;
+                    self.redraw();
+                }
+            }
+            WindowEvent::DroppedFile(path) => {
+                if self.file_drag_hover {
+                    self.file_drag_hover = false;
+                    self.open_with_dirty = true;
+                }
+                self.dropped_files.push(path);
             }
             WindowEvent::ModifiersChanged(modifiers) => self.mods = modifiers.state(),
             WindowEvent::KeyboardInput { event, .. } => {
@@ -3242,6 +3583,25 @@ impl ApplicationHandler<Wake> for App {
             }
             WindowEvent::CursorMoved { position, .. } => {
                 self.cursor = Some((position.x, position.y));
+                if self.open_with.is_some() {
+                    let hit = self.open_with_hit(position.x, position.y);
+                    let next_sel = hit.map(|(idx, _)| idx);
+                    if let Some(state) = &mut self.open_with
+                        && state.selected != next_sel
+                    {
+                        state.selected = next_sel;
+                        self.open_with_dirty = true;
+                        self.redraw();
+                    }
+                    let icon = if hit.is_some() { CursorIcon::Pointer } else { CursorIcon::Default };
+                    if icon != self.hover_icon {
+                        self.hover_icon = icon;
+                        if let Some(window) = &self.window {
+                            window.set_cursor(icon);
+                        }
+                    }
+                    return;
+                }
                 if self.scroll_drag {
                     self.drag_scroll(position.y);
                 }
@@ -3369,7 +3729,17 @@ impl ApplicationHandler<Wake> for App {
                     (MouseButton::Left, ElementState::Pressed) => self.begin_pointer(),
                     (MouseButton::Middle | MouseButton::Right, ElementState::Pressed)
                         if self.title_click(button) => {}
-                    (MouseButton::Middle, ElementState::Pressed) => self.paste(true),
+                    (MouseButton::Right, ElementState::Pressed) => {
+                        let had_menu = self.open_with.is_some();
+                        if had_menu {
+                            self.close_open_with();
+                        }
+                        self.open_with_at_cursor();
+                    }
+                    (MouseButton::Middle, ElementState::Pressed) => {
+                        self.close_open_with();
+                        self.paste(true);
+                    }
                     _ => {}
                 }
                 if self.tabs.is_empty() || self.exit_confirmed {
@@ -3384,6 +3754,7 @@ impl ApplicationHandler<Wake> for App {
         // The Wayland objects ride on winit's wl_display, which closes when the loop ends.
         self.blur = None;
         self.activator = None;
+        self.dnd = None;
     }
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: Wake) {
@@ -3465,10 +3836,51 @@ impl ApplicationHandler<Wake> for App {
                     window.focus_window();
                 }
             }
+            Wake::OpenWith(state) => {
+                if !self.ui.open && !self.confirm_close && !self.limits_open {
+                    self.open_with = Some(state);
+                    self.open_with_dirty = true;
+                    self.redraw();
+                }
+            }
+            Wake::DroppedFiles(paths) => {
+                if let Some(dnd) = &mut self.dnd {
+                    dnd.finish_drop();
+                }
+                if self.file_drag_hover {
+                    self.file_drag_hover = false;
+                    self.open_with_dirty = true;
+                }
+                if !paths.is_empty() {
+                    self.dropped_files.extend(paths);
+                    self.flush_dropped_files();
+                } else {
+                    self.redraw();
+                }
+            }
         }
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if let Some(dnd) = &mut self.dnd {
+            for event in dnd.poll() {
+                match event {
+                    DndEvent::Hover(hovering) => {
+                        if hovering {
+                            self.close_open_with();
+                        }
+                        if self.file_drag_hover != hovering {
+                            self.file_drag_hover = hovering;
+                            self.open_with_dirty = true;
+                            self.redraw();
+                        }
+                    }
+                }
+            }
+        }
+        if !self.dropped_files.is_empty() {
+            self.flush_dropped_files();
+        }
         let now = Instant::now();
         if now >= self.next_agent_scan {
             self.refresh_agents();
@@ -3598,11 +4010,18 @@ pub fn run() -> anyhow::Result<()> {
         blur: None,
         blur_tried: false,
         activator: None,
+        dnd: None,
         notifier,
         window_focused: true,
         status_anim_origin: Instant::now(),
         status_anim_at: None,
         status_anim_dirty: false,
+        file_drag_hover: false,
+        dropped_files: Vec::new(),
+        open_with: None,
+        open_with_menu: None,
+        open_with_layout: None,
+        open_with_dirty: false,
         presented_tab: None,
         face,
         atlas,

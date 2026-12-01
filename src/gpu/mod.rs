@@ -613,6 +613,23 @@ impl Renderer {
         );
     }
 
+    pub fn upload_floating_cells(
+        &mut self,
+        atlas: &mut Atlas,
+        face: &Face,
+        x: f32,
+        y: f32,
+        cols: u16,
+        rows: u16,
+        cells: &[crate::cell::Cell],
+    ) {
+        if cols == 0 || rows == 0 || cells.is_empty() {
+            self.dialog = None;
+            return;
+        }
+        self.upload_overlay_cells_at(atlas, face, x, y, cols, rows, cells, true);
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn upload_overlay_cells(
         &mut self,

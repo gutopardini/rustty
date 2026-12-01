@@ -18,6 +18,8 @@ use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
 use winit::platform::x11::WindowAttributesExtX11;
 use winit::window::{CursorIcon, Icon, ResizeDirection, Window, WindowId};
 
+use crate::activate::Activator;
+use crate::activity::{self, TabActivity, TabStatus};
 use crate::agent::{self, Agent};
 use crate::blur::Blur;
 use crate::desktop::{TitleAction, TitlebarPrefs};
@@ -27,17 +29,18 @@ use crate::confirm::{self, Choice, Dialog};
 use crate::font::{Atlas, Face};
 use crate::gpu::{
     GlassShape, Renderer, GLASS_BAR, GLASS_BUTTON, GLASS_DIVIDER, GLASS_DOT, GLASS_LIMITS_CARD,
-    GLASS_LIMITS_ICON, GLASS_SHEET, GLASS_TAB_HOVER, GLASS_TAB_STRIP, GLASS_TOOLTIP, ICON_CLOSE,
-    ICON_LIMITS_CRIT, ICON_LIMITS_OK, ICON_LIMITS_WARN, ICON_MAXIMIZE, ICON_MINIMIZE, ICON_PLUS,
-    ICON_RESTORE,
+    GLASS_LIMITS_ICON, GLASS_SHEET, GLASS_TAB_HOVER, GLASS_TAB_STATUS, GLASS_TAB_STRIP,
+    GLASS_TOOLTIP, ICON_CLOSE, ICON_LIMITS_CRIT, ICON_LIMITS_OK, ICON_LIMITS_WARN, ICON_MAXIMIZE,
+    ICON_MINIMIZE, ICON_PLUS, ICON_RESTORE,
 };
 use crate::input::{self, Input};
 use crate::limits::{self, Health as LimitsHealth, Popover, PopoverHit};
+use crate::notify::Notifier;
 use crate::npu::{Indexer, Scheduler};
 use crate::pty::Pty;
 use crate::settings::{self, Panel, PanelHit, Ui};
 use crate::tabs::{self, Bar, BarHit};
-use crate::term::{Snapshot, Term};
+use crate::term::{Snapshot, Term, TermSignals};
 use crate::titlebar::{self, TitleBar, TitleHit};
 
 #[derive(Debug)]
@@ -45,6 +48,8 @@ enum Wake {
     Frame(u64),
     Closed(u64),
     Limits(limits::Snapshot),
+    TabSignal(u64, TermSignals),
+    ActivateTab { tab_id: u64, token: Option<String> },
 }
 
 struct Session {
@@ -194,6 +199,7 @@ fn pty_loop(
 ) {
     let mut buf = [0u8; 64 * 1024];
     let mut pending = Vec::new();
+    let mut last_output_wake: Option<Instant> = None;
     loop {
         let mut master_flags = PollFlags::POLLIN | PollFlags::POLLHUP;
         if pty.has_writes() {
@@ -263,18 +269,31 @@ fn pty_loop(
         if !saw_output {
             continue;
         }
-        let (records, replies, draw) = {
+        let (records, replies, signals, draw) = {
             let mut term = term.lock().unwrap_or_else(|err| err.into_inner());
             let records = term.take_index_records();
             let replies = term.take_replies();
+            let signals = term.take_signals();
             // The grid is published here, on the reader thread. The window only swaps it in.
             let draw = visible.load(Ordering::Relaxed) && publish_frame(&mut term, &frames);
-            (records, replies, draw)
+            (records, replies, signals, draw)
         };
         indexer.index_records(records);
         if !replies.is_empty() {
             let _ = pty.write_all(&replies);
             pty.flush_writes();
+        }
+        // Urgent signals (BEL, OSC notifications/progress/title) wake the window at once.
+        // Plain PTY output wakes at most every 250 ms so noisy background jobs stay cheap.
+        let now = Instant::now();
+        let send_signal = signals.has_urgent()
+            || (signals.output
+                && last_output_wake.is_none_or(|at| now.saturating_duration_since(at) >= Duration::from_millis(250)));
+        if send_signal {
+            if signals.output {
+                last_output_wake = Some(now);
+            }
+            let _ = proxy.send_event(Wake::TabSignal(id, signals));
         }
         // A hidden tab keeps parsing on its own thread. Waking the window for
         // every chunk makes the key handler wait behind the other tab's frame.
@@ -290,6 +309,7 @@ struct Tab {
     /// Name typed on the tab. The shell title stays in `title` and comes back when this is cleared.
     label: Option<String>,
     agent: Option<Agent>,
+    activity: TabActivity,
     session: Session,
 }
 
@@ -341,6 +361,11 @@ type Point = (u16, u64);
 /// Pause between steps of the scroll that follows a selection dragged past the grid.
 const AUTOSCROLL_TICK: Duration = Duration::from_millis(35);
 
+/// Frame cadence for the sliding bottom edge bar while a tab is actively working.
+const STATUS_ANIM_TICK: Duration = Duration::from_millis(25);
+/// One-way sweep duration for the indeterminate ping-pong status bar.
+const STATUS_SWEEP_SECS: f32 = 1.35;
+
 struct App {
     tabs: Vec<Tab>,
     active: usize,
@@ -352,6 +377,15 @@ struct App {
     /// Compositor blur behind the window. Asked for the first time glass mode is on.
     blur: Option<Blur>,
     blur_tried: bool,
+    /// Wayland `xdg-activation-v1` handle used to raise the window when a notification is clicked.
+    activator: Option<Activator>,
+    /// Background D-Bus notification sender and click listener.
+    notifier: Notifier,
+    /// True while this window has desktop focus.
+    window_focused: bool,
+    status_anim_origin: Instant,
+    status_anim_at: Option<Instant>,
+    status_anim_dirty: bool,
     /// The tab whose complete frame is currently on the GPU.
     presented_tab: Option<u64>,
     face: Face,
@@ -464,6 +498,7 @@ impl App {
         let mut gpu = Renderer::new(Arc::clone(&window), self.vsync)?;
         gpu.set_clear(color::theme(self.ui.style).bg);
         gpu.set_glass(self.ui.glass.then_some(self.ui.glass_tune.opacity));
+        self.activator = Activator::new(&window);
         self.window = Some(window);
         self.gpu = Some(gpu);
         self.ensure_blur();
@@ -554,6 +589,7 @@ impl App {
             title: "shell".into(),
             label: None,
             agent: None,
+            activity: TabActivity::new(),
             session,
         });
         if self.tabs.len() == 2 {
@@ -572,6 +608,9 @@ impl App {
         self.tooltip_shown = false;
         self.tooltip_at = None;
         self.clear_selection();
+        let tab_id = self.tabs[index].id;
+        self.tabs[index].activity.clear_attention();
+        self.notifier.dismiss(tab_id);
         for (tab_index, tab) in self.tabs.iter().enumerate() {
             tab.session.visible.store(tab_index == index, Ordering::Relaxed);
         }
@@ -591,6 +630,7 @@ impl App {
         if index >= self.tabs.len() {
             return;
         }
+        self.notifier.dismiss(self.tabs[index].id);
         if self.tab_edit.as_ref().is_some_and(|edit| edit.index == index) {
             self.tab_edit = None;
             self.label_blink_at = None;
@@ -622,17 +662,79 @@ impl App {
         self.focus_tab(active);
     }
 
-    fn refresh_agents(&mut self) {
+    fn emit_tab_alert(&self, index: usize, alert: &activity::Alert) {
+        let Some(tab) = self.tabs.get(index) else {
+            return;
+        };
+        let (summary, body) = activity::format_notification(
+            index + 1,
+            &visible_title(tab),
+            tab.agent,
+            alert,
+        );
+        self.notifier.notify(tab.id, summary, body);
+    }
+
+    fn has_ping_pong_tab(&self) -> bool {
+        self.tabs
+            .iter()
+            .any(|tab| matches!(tab.activity.status(), TabStatus::Working { progress: None }))
+    }
+
+    fn settle_tabs(&mut self, now: Instant) {
         let mut changed = false;
+        let mut alerts = Vec::new();
+        let active = self.active;
+        let window_focused = self.window_focused;
         for (index, tab) in self.tabs.iter_mut().enumerate() {
             let pty = &tab.session.pty;
-            let agent = pty.foreground_group().and_then(|group| agent::foreground(group, pty.shell_pid()));
+            let fg_group = pty.foreground_group();
+            let has_fg_job = fg_group.is_some_and(|group| group > 0 && group != pty.shell_pid());
+            let focused = window_focused && index == active;
+            let (status_changed, alert) = tab.activity.on_poll(has_fg_job, focused, now);
+            if status_changed {
+                changed = true;
+            }
+            if let Some(alert) = alert {
+                alerts.push((index, alert));
+            }
+        }
+        for (index, alert) in alerts {
+            self.emit_tab_alert(index, &alert);
+        }
+        if changed {
+            self.bar_dirty = true;
+            self.status_anim_dirty = true;
+            self.redraw();
+        }
+    }
+
+    fn refresh_agents(&mut self) {
+        let now = Instant::now();
+        let mut changed = false;
+        let mut alerts = Vec::new();
+        let active = self.active;
+        let window_focused = self.window_focused;
+        for (index, tab) in self.tabs.iter_mut().enumerate() {
+            let pty = &tab.session.pty;
+            let fg_group = pty.foreground_group();
+            let shell_pid = pty.shell_pid();
+            let has_fg_job = fg_group.is_some_and(|group| group > 0 && group != shell_pid);
+            let agent = fg_group.and_then(|group| agent::foreground(group, shell_pid));
             if agent != tab.agent {
                 tab.agent = agent;
                 changed = true;
             }
+            let focused = window_focused && index == active;
+            let (status_changed, alert) = tab.activity.on_poll(has_fg_job, focused, now);
+            if status_changed {
+                changed = true;
+            }
+            if let Some(alert) = alert {
+                alerts.push((index, alert));
+            }
             // The active title arrives with the published terminal frame.
-            if index != self.active
+            if index != active
                 && let Ok(term) = tab.session.term.try_lock()
                 && !term.title().is_empty()
                 && term.title() != tab.title
@@ -641,8 +743,12 @@ impl App {
                 changed = true;
             }
         }
+        for (index, alert) in alerts {
+            self.emit_tab_alert(index, &alert);
+        }
         if changed {
             self.bar_dirty = true;
+            self.status_anim_dirty = true;
             self.redraw();
         }
         self.scan_screen_limits();
@@ -753,7 +859,14 @@ impl App {
         let stamp_panel = self.ui.open && (self.panel_dirty || terminal_dirty);
         let draw_confirm =
             self.confirm_dirty || (self.confirm_close && (self.bar_dirty || terminal_dirty));
-        if snap.is_none() && !self.bar_dirty && !stamp_panel && !draw_confirm && !paint_selection {
+        let animate_status = std::mem::replace(&mut self.status_anim_dirty, false);
+        if snap.is_none()
+            && !self.bar_dirty
+            && !stamp_panel
+            && !draw_confirm
+            && !paint_selection
+            && !animate_status
+        {
             return;
         }
         let Some(window) = &self.window else {
@@ -791,6 +904,7 @@ impl App {
                 .map(|tab| tab.label.clone().unwrap_or_else(|| tab.title.clone()))
                 .collect();
             let custom: Vec<bool> = self.tabs.iter().map(|tab| tab.label.is_some()).collect();
+            let attention: Vec<bool> = self.tabs.iter().map(|tab| tab.activity.is_attention()).collect();
             let agents: Vec<Option<Agent>> = self.tabs.iter().map(|tab| tab.agent).collect();
             let edited = self.tab_edit.as_ref().map(|edit| {
                 (edit.index, edit.draft.text.clone(), edit.draft.cursor, self.label_blink_on)
@@ -821,6 +935,7 @@ impl App {
                     track,
                     edit,
                     &custom,
+                    &attention,
                     self.bar_hover,
                 )
             };
@@ -959,10 +1074,17 @@ impl App {
             self.tooltip_uploaded = false;
         }
         let limits_health = self.limits_snap.health();
-        let mut shapes = Vec::with_capacity(16);
+        let tab_statuses: Vec<TabStatus> = self.tabs.iter().map(|tab| tab.activity.status()).collect();
+        let tab_agents: Vec<Option<Agent>> = self.tabs.iter().map(|tab| tab.agent).collect();
+        let secs = self.status_anim_origin.elapsed().as_secs_f32();
+        let ping_pong = 0.5 - 0.5 * (secs * std::f32::consts::PI / STATUS_SWEEP_SECS).cos();
+        let mut shapes = Vec::with_capacity(24);
         push_tab_bar_shapes(
             &mut shapes,
             &self.bar,
+            &tab_statuses,
+            &tab_agents,
+            ping_pong,
             self.bar_hover,
             size,
             tab_bar_px,
@@ -1463,6 +1585,9 @@ impl App {
         match action {
             Some(Input::Bytes(bytes)) => {
                 self.clear_selection();
+                if self.tabs[active].activity.on_input(Instant::now()) {
+                    self.bar_dirty = true;
+                }
                 if let Err(err) = self.tabs[active].session.pty.write_all(&bytes) {
                     tracing::warn!(%err, "pty write");
                 }
@@ -2261,6 +2386,9 @@ impl App {
         let bracketed = self.key_bracketed;
         let bytes = clipboard::paste_bytes(&text, bracketed);
         self.clear_selection();
+        if self.tabs[active].activity.on_input(Instant::now()) {
+            self.bar_dirty = true;
+        }
         if let Err(err) = self.tabs[active].session.pty.write_all(&bytes) {
             tracing::warn!(%err, "pty write");
         }
@@ -2728,6 +2856,9 @@ const TOOLTIP_DELAY: Duration = Duration::from_millis(180);
 fn push_tab_bar_shapes(
     shapes: &mut Vec<GlassShape>,
     bar: &Bar,
+    statuses: &[TabStatus],
+    agents: &[Option<Agent>],
+    ping_pong: f32,
     hover: Option<tabs::BarHover>,
     size: PhysicalSize<u32>,
     chrome_h: u32,
@@ -2783,6 +2914,36 @@ fn push_tab_bar_shapes(
                 GlassShape::new(hx0, hy0, hx1 - hx0, hh, GLASS_TAB_HOVER)
                     .with_radius((7.0 * s).min(hh * 0.5))
                     .with_lit(if light { 0.06 } else { 0.08 }),
+            );
+        }
+    }
+
+    // Bottom-edge activity & attention bars, tinted with each agent's AI Limits color.
+    let status_alpha = if glass { 1.0 } else { 0.4 };
+    for (index, span) in bar.spans.iter().enumerate() {
+        let status = statuses.get(index).copied().unwrap_or(TabStatus::Idle);
+        let (mode, amount) = match status {
+            TabStatus::Idle => continue,
+            TabStatus::Attention => (0.0, 1.0),
+            TabStatus::Working { progress: None } => (1.0, ping_pong),
+            TabStatus::Working { progress: Some(pct) } => (2.0, f32::from(pct) / 100.0),
+        };
+        let sx0 = f32::from(span.start) * cw + 4.0 * s;
+        let sx1 = f32::from(span.end) * cw - 4.0 * s;
+        let sy0 = bar_y + 2.0 * s;
+        let sh = (tab_h - 2.0 * s).max(4.0);
+        if sx1 - sx0 >= 8.0 {
+            let color = agents
+                .get(index)
+                .copied()
+                .flatten()
+                .map(Agent::color)
+                .unwrap_or(theme.accent);
+            shapes.push(
+                GlassShape::new(sx0, sy0, sx1 - sx0, sh, GLASS_TAB_STATUS)
+                    .with_icon(mode)
+                    .with_lit(amount)
+                    .with_tint(color, status_alpha),
             );
         }
     }
@@ -3055,6 +3216,18 @@ impl ApplicationHandler<Wake> for App {
                 self.fit();
                 self.redraw();
             }
+            WindowEvent::Focused(focused) => {
+                self.window_focused = focused;
+                if focused && let Some(tab) = self.tabs.get_mut(self.active) {
+                    let tab_id = tab.id;
+                    let cleared = tab.activity.clear_attention();
+                    self.notifier.dismiss(tab_id);
+                    if cleared {
+                        self.bar_dirty = true;
+                        self.redraw();
+                    }
+                }
+            }
             WindowEvent::ModifiersChanged(modifiers) => self.mods = modifiers.state(),
             WindowEvent::KeyboardInput { event, .. } => {
                 self.on_key(&event);
@@ -3208,8 +3381,9 @@ impl ApplicationHandler<Wake> for App {
     }
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
-        // The blur objects ride on winit's wl_display, which closes when the loop ends.
+        // The Wayland objects ride on winit's wl_display, which closes when the loop ends.
         self.blur = None;
+        self.activator = None;
     }
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: Wake) {
@@ -3242,6 +3416,53 @@ impl ApplicationHandler<Wake> for App {
                 if health_changed || self.limits_open {
                     self.bar_dirty = true;
                     self.redraw();
+                }
+            }
+            Wake::TabSignal(id, signals) => {
+                let Some(index) = self.tabs.iter().position(|tab| tab.id == id) else {
+                    return;
+                };
+                let now = Instant::now();
+                let mut title_activity = None;
+                let mut title_updated = false;
+                if let Some(title) = &signals.title {
+                    title_activity = Some(tabs::title_activity(title));
+                    if !title.is_empty() && *title != self.tabs[index].title {
+                        self.tabs[index].title = title.clone();
+                        title_updated = true;
+                    }
+                }
+                let focused = self.window_focused && index == self.active;
+                let (status_changed, alert) =
+                    self.tabs[index].activity.on_signals(&signals, title_activity, focused, now);
+                if let Some(alert) = alert {
+                    self.emit_tab_alert(index, &alert);
+                }
+                if title_updated && index == self.active && self.tabs[index].label.is_none() && self.tab_edit.is_none() {
+                    self.sync_window_title();
+                }
+                if title_updated || status_changed {
+                    self.bar_dirty = true;
+                    self.status_anim_dirty = true;
+                    self.redraw();
+                }
+            }
+            Wake::ActivateTab { tab_id, token } => {
+                if let Some(index) = self.tabs.iter().position(|tab| tab.id == tab_id) {
+                    self.close_settings();
+                    self.close_limits();
+                    if self.confirm_close {
+                        self.cancel_close();
+                    }
+                    self.focus_tab(index);
+                }
+                if let Some(token) = token.as_deref()
+                    && let Some(activator) = &mut self.activator
+                {
+                    activator.activate(token);
+                }
+                if let Some(window) = &self.window {
+                    window.focus_window();
                 }
             }
         }
@@ -3309,6 +3530,34 @@ impl ApplicationHandler<Wake> for App {
                 until = until.min(at);
             }
         }
+        // Promptly settle quiet heuristic working tabs without waiting for the 1 s agent poll.
+        if let Some(next_settle) = self.tabs.iter().filter_map(|tab| tab.activity.next_settle()).min() {
+            if now >= next_settle {
+                self.settle_tabs(now);
+            } else {
+                until = until.min(next_settle);
+            }
+        }
+        // Drive the ping-pong bar ONLY while at least one tab is working and the tab bar is shown.
+        if self.tabs.len() > 1 && self.has_ping_pong_tab() {
+            match self.status_anim_at {
+                Some(at) if now >= at => {
+                    let next = now + STATUS_ANIM_TICK;
+                    self.status_anim_at = Some(next);
+                    self.status_anim_dirty = true;
+                    self.redraw();
+                    until = until.min(next);
+                }
+                Some(at) => until = until.min(at),
+                None => {
+                    let next = now + STATUS_ANIM_TICK;
+                    self.status_anim_at = Some(next);
+                    until = until.min(next);
+                }
+            }
+        } else {
+            self.status_anim_at = None;
+        }
         event_loop.set_control_flow(ControlFlow::WaitUntil(until));
     }
 }
@@ -3333,6 +3582,10 @@ pub fn run() -> anyhow::Result<()> {
 
     let event_loop = EventLoop::<Wake>::with_user_event().build().context("event loop")?;
     let proxy = event_loop.create_proxy();
+    let notify_proxy = proxy.clone();
+    let notifier = Notifier::start(move |tab_id, token| {
+        let _ = notify_proxy.send_event(Wake::ActivateTab { tab_id, token });
+    });
     let npu = Scheduler::start();
     let mut app = App {
         tabs: Vec::new(),
@@ -3344,6 +3597,12 @@ pub fn run() -> anyhow::Result<()> {
         gpu: None,
         blur: None,
         blur_tried: false,
+        activator: None,
+        notifier,
+        window_focused: true,
+        status_anim_origin: Instant::now(),
+        status_anim_at: None,
+        status_anim_dirty: false,
         presented_tab: None,
         face,
         atlas,
@@ -3435,13 +3694,15 @@ pub fn run() -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        Mutex, PhysicalSize, ResizeDirection, Scrollbar, Term, autoscroll_velocity, bar_contains_y,
-        bar_height, existing_file, glass_bar_height, publish_frame, push_glass_title_shapes,
-        push_tab_bar_shapes, resize_edge, strip_col, tooltip_layout,
+        Agent, Mutex, PhysicalSize, ResizeDirection, Scrollbar, TabStatus, Term,
+        autoscroll_velocity, bar_contains_y, bar_height, existing_file, glass_bar_height,
+        publish_frame, push_glass_title_shapes, push_tab_bar_shapes, resize_edge, strip_col,
+        tooltip_layout,
     };
     use crate::desktop::ButtonLayout;
     use crate::gpu::{
-        GLASS_BUTTON, GLASS_DIVIDER, GLASS_SHEET, GLASS_TAB_HOVER, GLASS_TAB_STRIP, ICON_PLUS,
+        GLASS_BUTTON, GLASS_DIVIDER, GLASS_SHEET, GLASS_TAB_HOVER, GLASS_TAB_STATUS,
+        GLASS_TAB_STRIP, ICON_PLUS,
     };
 
     #[test]
@@ -3460,7 +3721,7 @@ mod tests {
         let title = crate::titlebar::render("shell", None, 100, theme, false, &ButtonLayout::parse("appmenu:close"), true, false, true);
         let size = PhysicalSize::new(1000, 600);
         let mut shapes = Vec::new();
-        push_tab_bar_shapes(&mut shapes, &bar, None, size, 40, 10, 1.0, theme, true, false);
+        push_tab_bar_shapes(&mut shapes, &bar, &[], &[], 0.0, None, size, 40, 10, 1.0, theme, true, false);
         push_glass_title_shapes(
             &mut shapes,
             &title,
@@ -3499,16 +3760,50 @@ mod tests {
         // Active = 0 -> divider between 1 and 2, plus divider between 2 and '+' (2 total).
         let bar = crate::tabs::render_bar(&titles, &[], 0, 100, theme, false);
         let mut shapes = Vec::new();
-        push_tab_bar_shapes(&mut shapes, &bar, None, size, 36, 10, 1.0, theme, false, false);
+        push_tab_bar_shapes(&mut shapes, &bar, &[], &[], 0.0, None, size, 36, 10, 1.0, theme, false, false);
         let dividers: Vec<_> = shapes.iter().filter(|shape| shape.kind == GLASS_DIVIDER).collect();
         assert_eq!(dividers.len(), 2);
 
         // Active = 2 (last tab) -> divider only between 0 and 1 (no divider before '+').
         let bar_last = crate::tabs::render_bar(&titles, &[], 2, 100, theme, false);
         let mut shapes_last = Vec::new();
-        push_tab_bar_shapes(&mut shapes_last, &bar_last, None, size, 36, 10, 1.0, theme, false, false);
+        push_tab_bar_shapes(&mut shapes_last, &bar_last, &[], &[], 0.0, None, size, 36, 10, 1.0, theme, false, false);
         let dividers_last: Vec<_> = shapes_last.iter().filter(|shape| shape.kind == GLASS_DIVIDER).collect();
         assert_eq!(dividers_last.len(), 1);
+
+        // Tab status bars emit GLASS_TAB_STATUS tinted with each agent's color.
+        let statuses = [
+            TabStatus::Attention,
+            TabStatus::Working { progress: None },
+            TabStatus::Idle,
+        ];
+        let agents = [Some(Agent::Claude), Some(Agent::Codex), Some(Agent::Antigravity)];
+        let mut shapes_status = Vec::new();
+        push_tab_bar_shapes(
+            &mut shapes_status,
+            &bar_last,
+            &statuses,
+            &agents,
+            0.42,
+            None,
+            size,
+            36,
+            10,
+            1.0,
+            theme,
+            true,
+            false,
+        );
+        let status_shapes: Vec<_> = shapes_status
+            .iter()
+            .filter(|shape| shape.kind == GLASS_TAB_STATUS)
+            .collect();
+        assert_eq!(status_shapes.len(), 2);
+        assert_eq!(status_shapes[0].icon, 0.0); // Attention (static full bar)
+        assert!((status_shapes[0].tint[0] - f32::from(Agent::Claude.color().r) / 255.0).abs() < 1e-4);
+        assert_eq!(status_shapes[1].icon, 1.0); // Working ping-pong
+        assert!((status_shapes[1].lit - 0.42).abs() < 1e-4);
+        assert!((status_shapes[1].tint[2] - f32::from(Agent::Codex.color().b) / 255.0).abs() < 1e-4);
 
         // Tooltip stays inside the window and sits above the bottom bar.
         let tip = crate::tabs::render_tooltip("Full tab title for hover card", 60, 1, theme).expect("tip");

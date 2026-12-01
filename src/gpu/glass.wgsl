@@ -63,6 +63,7 @@ const DOT: u32 = 8u;
 const TAB_STRIP: u32 = 9u;
 const TAB_HOVER: u32 = 10u;
 const TOOLTIP: u32 = 11u;
+const TAB_STATUS: u32 = 12u;
 
 struct VsOut {
     @builtin(position) pos: vec4<f32>,
@@ -286,6 +287,91 @@ fn fs(in: VsOut) -> @location(0) vec4<f32> {
         let rim_tint = select(vec3<f32>(1.0), vec3<f32>(0.0), light);
         let rim_a = rim * select(0.11, 0.13, light);
         out = over(vec4<f32>(rim_tint * rim_a, rim_a), out);
+        return out;
+    }
+
+    if (shape.kind == TAB_STATUS) {
+        let x0 = shape.rect.x;
+        let x1 = shape.rect.x + shape.rect.z;
+        let y0 = shape.rect.y;
+        let y1 = shape.rect.y + shape.rect.w;
+        if (p.x < x0 - 1.0 || p.x > x1 + 1.0 || p.y < y0 - 1.0 || p.y > y1 + 1.0) {
+            return vec4<f32>(0.0);
+        }
+        let x_clip = clamp(min(p.x - x0, x1 - p.x) + 0.5, 0.0, 1.0);
+        let dist_bot = y1 - p.y;
+        let y_clip = clamp(min(p.y - y0, dist_bot) + 0.5, 0.0, 1.0);
+        let clip = x_clip * y_clip;
+        let u = clamp((p.x - x0) / max(shape.rect.z, 1.0), 0.0, 1.0);
+        let edge_soft = smoothstep(0.0, 0.08, u) * smoothstep(1.0, 0.92, u);
+        let bar_h = 2.5 * s;
+        let bar_y = y1 - bar_h * 0.5;
+        let glow_mult = select(0.65, 1.0, shape.tint.a > 0.5);
+        let mode = u32(shape.icon + 0.5);
+        let base_col = shape.tint.rgb;
+        let hot_col = min(base_col * 1.24 + vec3<f32>(0.10), vec3<f32>(1.0));
+
+        if (mode == 0u) {
+            // Done / Attention: full-width static accent bar + gentle upward glow wash.
+            let b_half = vec2<f32>(half.x, bar_h * 0.5);
+            let d_bar = sd_round(p, vec2<f32>(center.x, bar_y), b_half, b_half.y);
+            let bar_cover = clamp(0.5 - d_bar, 0.0, 1.0) * clip;
+            let wash_h = max(shape.rect.w * 0.42, 4.0 * s);
+            let glow_a = exp(-max(dist_bot - bar_h * 0.4, 0.0) / wash_h)
+                * select(0.18, 0.11, light)
+                * glow_mult
+                * edge_soft
+                * clip;
+            var out = vec4<f32>(base_col * glow_a, glow_a);
+            let bar_col = mix(base_col, hot_col, 0.35 + 0.30 * (1.0 - abs(u * 2.0 - 1.0)));
+            let bar_a = bar_cover * select(0.95, 0.90, light);
+            out = over(vec4<f32>(bar_col * bar_a, bar_a), out);
+            return out;
+        }
+
+        // Faint baseline track while Working (both ping-pong and determinate progress).
+        let t_half = vec2<f32>(half.x, bar_h * 0.42);
+        let d_track = sd_round(p, vec2<f32>(center.x, bar_y), t_half, t_half.y);
+        let track_a = clamp(0.5 - d_track, 0.0, 1.0) * select(0.14, 0.16, light) * clip;
+        var out = vec4<f32>(base_col * track_a, track_a);
+
+        if (mode == 1u) {
+            // Working (Indeterminate): luminous segment sliding smoothly side to side.
+            let pos = clamp(shape.lit, 0.0, 1.0);
+            let seg_w = clamp(shape.rect.z * 0.34, 18.0 * s, shape.rect.z * 0.65);
+            let seg_cx = x0 + seg_w * 0.5 + pos * max(shape.rect.z - seg_w, 0.0);
+            let s_half = vec2<f32>(seg_w * 0.5, bar_h * 0.5);
+            let d_seg = sd_round(p, vec2<f32>(seg_cx, bar_y), s_half, s_half.y);
+            let seg_cover = clamp(0.5 - d_seg, 0.0, 1.0) * clip;
+            let glow_a = exp(-max(d_seg, 0.0) / (6.5 * s))
+                * select(0.28, 0.15, light)
+                * glow_mult
+                * clip;
+            out = over(vec4<f32>(base_col * glow_a, glow_a), out);
+            let core = 1.0 - smoothstep(0.0, max(s_half.x, 1.0), abs(p.x - seg_cx));
+            let seg_col = mix(base_col, hot_col, 0.35 + 0.55 * core);
+            let seg_a = seg_cover * select(0.96, 0.92, light);
+            return over(vec4<f32>(seg_col * seg_a, seg_a), out);
+        }
+
+        // Working (Determinate OSC 9;4 progress): left-to-right fill with luminous leading edge.
+        let fill = clamp(shape.lit, 0.0, 1.0);
+        if (fill > 0.005) {
+            let fill_w = clamp(shape.rect.z * fill, bar_h, shape.rect.z);
+            let f_half = vec2<f32>(fill_w * 0.5, bar_h * 0.5);
+            let f_cx = x0 + f_half.x;
+            let d_fill = sd_round(p, vec2<f32>(f_cx, bar_y), f_half, f_half.y);
+            let fill_cover = clamp(0.5 - d_fill, 0.0, 1.0) * clip;
+            let glow_a = exp(-max(d_fill, 0.0) / (6.0 * s))
+                * select(0.24, 0.13, light)
+                * glow_mult
+                * clip;
+            out = over(vec4<f32>(base_col * glow_a, glow_a), out);
+            let lead = smoothstep(0.55, 1.0, clamp((p.x - x0) / max(fill_w, 1.0), 0.0, 1.0));
+            let fill_col = mix(base_col, hot_col, 0.25 + 0.65 * lead);
+            let fill_a = fill_cover * select(0.96, 0.92, light);
+            out = over(vec4<f32>(fill_col * fill_a, fill_a), out);
+        }
         return out;
     }
 

@@ -44,6 +44,14 @@ The window is a grid of cells, not a texture of the whole frame. A dirty row is 
 
 While Claude, Codex, Kiro, Antigravity, or Cursor is in the foreground, the tab shows that icon. Otherwise it shows Rustty. The title bar mirrors the active tab's icon and title.
 
+## Tab activity & notifications
+
+Each tab in the bottom bar shows whether it is idle, working, or waiting for attention, tinted with the foreground agent's brand color (the same palette as **AI Limits**; copper for a plain shell):
+
+- **Working:** a thin glowing accent bar slides side to side along the bottom edge of the tab while a foreground command or agent is actively running (detected from OSC title spinners, PTY activity, or explicit `OSC 9;4` progress — which renders as a determinate progress bar). The animation runs only while a tab is working and drops to zero frames when idle.
+- **Done / Attention:** when a background tab (or a tab in an unfocused window) finishes a task or signals attention via `OSC 9`, `OSC 99`, `OSC 777`, `BEL`, or a completed work burst, the bottom edge bar fills solidly across the tab with a soft upward glow and brightens the tab label until you view it.
+- **Clickable desktop notifications:** the same completion event sends a native D-Bus notification (`org.freedesktop.Notifications`) referencing the agent, tab number, and tab title (for example, `Claude · Aba 2 — rustty`). Clicking the notification raises Rustty natively on Wayland via `xdg-activation-v1` (with `focus_window` fallback on X11), jumps straight to that tab, and dismisses the notification. Viewing or closing the tab dismisses any pending notification automatically.
+
 ## AI Limits
 
 Next to the settings gear sits a colored three-layer icon (`Ctrl+Shift+L`). Its color reflects the lowest remaining quota at a glance — cyan/lavender when healthy, amber below 45%, coral below 20% — without opening the popover. Clicking it opens a floating overlay directly below the top bar, rendered on the GPU above the grid: frosted glass with an iridescent rim in Glass mode, or a flat elevated card matching the active theme when Glass mode is off.
@@ -130,7 +138,6 @@ A click on an `http://` or `https://` address opens it in the browser. A click o
 
 Planned features and open areas for feedback and contributions:
 
-- **Task completion & attention alerts:** detect when a background tab finishes a task or needs user input (via terminal notifications / BEL / agent signals), trigger native GNOME and KDE desktop notifications, show an unread badge, and highlight or tint the tab in the bottom bar.
 - **File drag-and-drop:** drop files and folders onto the terminal window to insert shell-escaped paths directly into the active session.
 - **Chrome-style tab & session restore:** reopen recently closed tabs and automatically restore open windows, tabs, custom labels, and working directories after an abrupt close or crash.
 - **Right-click "Open with…" on paths and files:** context menu on clicked file paths and links to pick which installed application should open the target and configure per-type defaults.

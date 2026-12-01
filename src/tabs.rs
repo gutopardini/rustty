@@ -5,6 +5,7 @@ use std::ops::Range;
 
 use unicode_width::UnicodeWidthChar;
 
+use crate::activity::TitleActivity;
 use crate::agent::Agent;
 use crate::cell::{
     AGENT_ICON, BOLD, Cell, DIM, FADE_END, FADE_SINGLE, FADE_START, REVERSE, SPACER, WIDE,
@@ -92,7 +93,7 @@ pub fn render_bar(
     theme: Theme,
     glass: bool,
 ) -> Bar {
-    render_bar_in(titles, agents, active, cols, theme, glass, None, None, &[], None)
+    render_bar_in(titles, agents, active, cols, theme, glass, None, None, &[], &[], None)
 }
 
 /// `track` optionally constrains the usable column range inside the bar.
@@ -107,6 +108,7 @@ pub(crate) fn render_bar_in(
     track: Option<(u16, u16)>,
     edit: Option<LabelEdit<'_>>,
     custom: &[bool],
+    attention: &[bool],
     hover: Option<BarHover>,
 ) -> Bar {
     let cols = usize::from(cols);
@@ -155,7 +157,12 @@ pub(crate) fn render_bar_in(
         }
         let active_tab = index == active;
         let hovered_tab = matches!(hover, Some(BarHover::Tab { tab, .. }) if tab == index);
-        let fg = if active_tab || hovered_tab { theme.fg.pack() } else { theme.tab_fg.pack() };
+        let attention_tab = !active_tab && attention.get(index).copied().unwrap_or(false);
+        let fg = if active_tab || hovered_tab || attention_tab {
+            theme.fg.pack()
+        } else {
+            theme.tab_fg.pack()
+        };
         let flags = if active_tab { BOLD } else { 0 };
         for cell in &mut cells[start..end] {
             *cell = Cell { cp: 0, fg, bg, flags: 0 };
@@ -697,6 +704,30 @@ fn paint_caret(cells: &mut [Cell], col: usize, fg: u32, bg: u32, flags: u32) {
     cells[col].flags |= REVERSE;
 }
 
+/// Classifies the leading status glyph an agent puts before its OSC title.
+/// Braille spinners (`0x2800..=0x28FF`) or rotating spinner glyphs indicate active work;
+/// `✳`/`✓`/`✔` indicate an explicit idle/completed mark.
+pub(crate) fn title_activity(title: &str) -> TitleActivity {
+    let title = title.trim_start();
+    let mut chars = title.chars();
+    let Some(first) = chars.next() else {
+        return TitleActivity::None;
+    };
+    let rest = chars.as_str();
+    if !rest.starts_with(char::is_whitespace) || rest.trim_start().is_empty() {
+        return TitleActivity::None;
+    }
+    if matches!(u32::from(first), 0x2800..=0x28FF)
+        || matches!(first, '◐' | '◓' | '◑' | '◒' | '◴' | '◷' | '◶' | '◵' | '◰' | '◳' | '◲' | '◱')
+    {
+        TitleActivity::Working
+    } else if matches!(first, '✳' | '✓' | '✔' | '✦' | '✧' | '•' | '·' | '∙' | '*') {
+        TitleActivity::Done
+    } else {
+        TitleActivity::None
+    }
+}
+
 fn without_status(title: &str) -> &str {
     let title = title.trim_start();
     let mut chars = title.chars();
@@ -876,7 +907,7 @@ mod tests {
     fn narrow_inactive_tab_reveals_close_on_hover_and_wide_tabs_keep_close_aligned() {
         let theme = crate::color::theme(0);
         let titles: Vec<String> = (0..8).map(|i| format!("session {i}")).collect();
-        let bar = render_bar_in(&titles, &[], 0, 82, theme, true, Some((1, 81)), None, &[], None);
+        let bar = render_bar_in(&titles, &[], 0, 82, theme, true, Some((1, 81)), None, &[], &[], None);
         // Narrow inactive tabs (< 12 cols) hide close until hovered.
         assert!(bar.spans[1].end - bar.spans[1].start < 12);
         assert!(bar.spans[1].close.is_none());
@@ -891,6 +922,7 @@ mod tests {
             true,
             Some((1, 81)),
             None,
+            &[],
             &[],
             Some(BarHover::Tab { tab: 1, close: true }),
         );
@@ -941,6 +973,7 @@ mod tests {
             None,
             Some(edit),
             &[],
+            &[],
             None,
         );
         let span = bar.spans[1];
@@ -953,7 +986,7 @@ mod tests {
         let caret = bar.cells.iter().find(|cell| cell.flags & REVERSE != 0).expect("caret");
         assert_eq!(caret.cp, u32::from(' '));
         let middle = LabelEdit { index: 0, text: "beta", cursor: 1, cursor_on: true };
-        let bar = render_bar_in(&["beta".into(), "old".into()], &[], 0, 80, theme, false, None, Some(middle), &[], None);
+        let bar = render_bar_in(&["beta".into(), "old".into()], &[], 0, 80, theme, false, None, Some(middle), &[], &[], None);
         let span = bar.spans[0];
         let caret = bar.cells[span.label_at as usize..]
             .iter()
@@ -965,9 +998,16 @@ mod tests {
     #[test]
     fn a_custom_label_keeps_a_leading_mark() {
         let theme = crate::color::theme(0);
-        let bar = render_bar_in(&["* notes".into()], &[], 0, 40, theme, false, None, None, &[true], None);
+        let bar = render_bar_in(&["* notes".into()], &[], 0, 40, theme, false, None, None, &[true], &[], None);
         let text: String = bar.cells.iter().filter_map(|cell| char::from_u32(cell.cp)).collect();
         assert!(text.contains('*'), "{text}");
+    }
+
+    #[test]
+    fn title_activity_classifies_spinner_and_done_glyphs() {
+        assert_eq!(title_activity("⠋ Claude Code"), TitleActivity::Working);
+        assert_eq!(title_activity("✳ Claude Code"), TitleActivity::Done);
+        assert_eq!(title_activity("Claude Code"), TitleActivity::None);
     }
 
     #[test]

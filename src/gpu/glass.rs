@@ -28,6 +28,8 @@ pub const TAB_STRIP: u32 = 9;
 pub const TAB_HOVER: u32 = 10;
 /// Floating tooltip card anchored above a hovered tab.
 pub const TOOLTIP: u32 = 11;
+/// Bottom-edge tab activity / completion accent bar (`icon`: 0 = attention, 1 = working ping-pong, 2 = progress).
+pub const TAB_STATUS: u32 = 12;
 
 pub const ICON_NONE: f32 = 0.0;
 pub const ICON_GEAR: f32 = 1.0;

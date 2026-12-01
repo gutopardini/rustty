@@ -205,9 +205,9 @@ impl Line {
 }
 
 struct Screen {
-    /// One owned row per visual line. Scrolling rotates these vectors, so a
-    /// linefeed copies the row that leaves and not the rows that stay.
-    lines: Vec<Line>,
+    /// One owned row per visual line, in visual order. A full-screen linefeed
+    /// pops the row that leaves. A smaller region rotates only that band.
+    lines: VecDeque<Line>,
     graphics: Graphics,
     cols: u16,
     rows: u16,
@@ -216,8 +216,9 @@ struct Screen {
 impl Screen {
     fn new(cols: u16, rows: u16, blank: Cell) -> Self {
         let cols_n = usize::from(cols);
+        let lines = (0..rows).map(|_| Line::new(cols_n, blank)).collect();
         Self {
-            lines: (0..rows).map(|_| Line::new(cols_n, blank)).collect(),
+            lines,
             graphics: Graphics::default(),
             cols,
             rows,
@@ -245,6 +246,46 @@ pub struct Snapshot {
     pub scroll_h: f32,
     /// Absolute line shown in the first visible row. See [`Term::view_top`].
     pub view_top: u64,
+}
+
+/// Desktop notification emitted by a program via OSC 9, OSC 99, or OSC 777.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TermNotification {
+    pub title: Option<String>,
+    pub body: String,
+}
+
+/// Task progress state emitted by a program via OSC `9;4;<state>[;<percent>]`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TermProgress {
+    Clear,
+    Normal(u8),
+    Error(u8),
+    Indeterminate,
+    Paused(u8),
+}
+
+/// Out-of-band terminal activity and notification signals drained by the PTY reader.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TermSignals {
+    pub bell: bool,
+    pub notifications: Vec<TermNotification>,
+    pub progress: Option<TermProgress>,
+    pub title: Option<String>,
+    pub output: bool,
+}
+
+impl TermSignals {
+    pub fn has_urgent(&self) -> bool {
+        self.bell || !self.notifications.is_empty() || self.progress.is_some() || self.title.is_some()
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct Osc99Draft {
+    id: String,
+    title: Option<String>,
+    body: String,
 }
 
 pub struct Term {
@@ -293,6 +334,12 @@ pub struct Term {
     alt_scroll: bool,
     parser: Parser,
     replies: Vec<u8>,
+    bell_pending: bool,
+    notifications: Vec<TermNotification>,
+    progress_pending: Option<TermProgress>,
+    signal_title: Option<String>,
+    output_seen: bool,
+    osc99_draft: Option<Osc99Draft>,
     cols: u16,
     rows: u16,
     default_fg: Rgb,
@@ -344,6 +391,12 @@ impl Term {
             alt_scroll: false,
             parser: Parser::default(),
             replies: Vec::new(),
+            bell_pending: false,
+            notifications: Vec::new(),
+            progress_pending: None,
+            signal_title: None,
+            output_seen: false,
+            osc99_draft: None,
             cols,
             rows,
             default_fg: DEFAULT_FG,
@@ -554,6 +607,17 @@ impl Term {
         std::mem::take(&mut self.replies)
     }
 
+    /// Drains out-of-band activity signals (BEL, OSC notifications, progress, title updates, output).
+    pub fn take_signals(&mut self) -> TermSignals {
+        TermSignals {
+            bell: std::mem::replace(&mut self.bell_pending, false),
+            notifications: std::mem::take(&mut self.notifications),
+            progress: self.progress_pending.take(),
+            title: self.signal_title.take(),
+            output: std::mem::replace(&mut self.output_seen, false),
+        }
+    }
+
     /// Records for lines that left the top since the last take. Each record is
     /// the 64-byte NPU entry, already hashed.
     pub fn take_index_records(&mut self) -> Vec<[u8; 64]> {
@@ -602,19 +666,20 @@ impl Term {
             (u32::from(col.max(1)), u32::from(row.max(1)))
         };
         let mut out = Vec::new();
-        for _ in 0..n {
-            if self.mouse_sgr || self.mouse_pixels {
-                let mut text = String::new();
-                let _ = std::fmt::Write::write_fmt(
-                    &mut text,
-                    format_args!("\x1b[<{button};{x};{y}M\x1b[<{button};{x};{y}m"),
-                );
-                out.extend(text.into_bytes());
-            } else {
-                let b = (button as u8).saturating_add(32);
-                let cx = (x.min(223) as u8).saturating_add(32);
-                let cy = (y.min(223) as u8).saturating_add(32);
-                out.extend_from_slice(&[0x1b, b'[', b'M', b, cx, cy]);
+        if self.mouse_sgr || self.mouse_pixels {
+            let once = format!("\x1b[<{button};{x};{y}M\x1b[<{button};{x};{y}m");
+            out.reserve(once.len() * n);
+            for _ in 0..n {
+                out.extend_from_slice(once.as_bytes());
+            }
+        } else {
+            let b = (button as u8).saturating_add(32);
+            let cx = (x.min(223) as u8).saturating_add(32);
+            let cy = (y.min(223) as u8).saturating_add(32);
+            let once = [0x1b, b'[', b'M', b, cx, cy];
+            out.reserve(once.len() * n);
+            for _ in 0..n {
+                out.extend_from_slice(&once);
             }
         }
         Some(out)
@@ -753,12 +818,22 @@ impl Term {
         let show_history = self.view_offset > 0;
         let cursor = (self.cursor_visible && !show_history).then_some((self.cursor.col, self.cursor.row));
         let mut full = self.damage_all || show_history;
-        if !full && self.view_offset == 0 {
-            let dirty_count = self.dirty.iter().filter(|flag| **flag).count();
-            if dirty_count * 2 >= usize::from(self.rows) {
+        let mut dirty_rows = Vec::new();
+        if !full {
+            for (row, dirty) in self.dirty.iter().enumerate() {
+                if *dirty {
+                    dirty_rows.push(row as u16);
+                }
+            }
+            if dirty_rows.len() * 2 >= usize::from(self.rows) {
                 full = true;
             }
         }
+        let content_changed = self.damage_all || if show_history {
+            self.dirty.iter().any(|flag| *flag)
+        } else {
+            !dirty_rows.is_empty()
+        };
         let cols = usize::from(self.cols);
         let mut cells = Vec::new();
         let mut rows_dirty = Vec::new();
@@ -768,12 +843,7 @@ impl Term {
                 self.append_visible(row, &mut cells);
             }
         } else {
-            let mut dirty_rows = Vec::new();
-            for (row, dirty) in self.dirty.iter().enumerate() {
-                if *dirty {
-                    dirty_rows.push(row as u16);
-                }
-            }
+            rows_dirty.reserve(dirty_rows.len());
             for row in dirty_rows {
                 let mut line = Vec::with_capacity(cols);
                 self.append_visible(row, &mut line);
@@ -790,7 +860,6 @@ impl Term {
             || title_changed
             || self.graphics_dirty
             || cursor != self.last_snapshot_cursor;
-        let content_changed = self.damage_all || self.dirty.iter().any(|flag| *flag);
         let (scroll_top, scroll_h) = self.scroll_metrics();
         self.last_snapshot_cursor = cursor;
         self.damage_all = false;
@@ -1312,7 +1381,43 @@ impl Term {
         let cols = usize::from(self.cols);
         let start = usize::from(top);
         let up = lines > 0;
-        let keep_history = up && top == 0;
+        if start == 0 && height == usize::from(rows) {
+            self.scroll_screen(up, shift, cols, blank);
+        } else {
+            self.scroll_band(start, height, up, shift, cols, blank);
+        }
+        for row in top..=bot {
+            self.mark(row);
+        }
+    }
+
+    /// Full-screen scroll. The other rows stay where they are; only the row
+    /// that leaves the deque is moved.
+    fn scroll_screen(&mut self, up: bool, shift: usize, cols: usize, blank: Cell) {
+        if up {
+            for _ in 0..shift {
+                let Some(leaving) = self.screen_mut().lines.pop_front() else {
+                    return;
+                };
+                let mut fresh = self.alloc_line();
+                fresh.cells.resize(cols, blank);
+                self.screen_mut().lines.push_back(fresh);
+                self.remember(leaving);
+            }
+        } else {
+            for _ in 0..shift {
+                let Some(mut line) = self.screen_mut().lines.pop_back() else {
+                    return;
+                };
+                line.fill(blank);
+                self.screen_mut().lines.push_front(line);
+            }
+        }
+    }
+
+    /// Scrolls a band that is not the whole screen, such as the region above a status line.
+    fn scroll_band(&mut self, start: usize, height: usize, up: bool, shift: usize, cols: usize, blank: Cell) {
+        let keep_history = up && start == 0;
         let mut fresh = Vec::new();
         if keep_history {
             fresh.reserve(shift);
@@ -1324,7 +1429,8 @@ impl Term {
         }
         let mut leaving = Vec::new();
         {
-            let band = &mut self.screen_mut().lines[start..start + height];
+            let lines = self.screen_mut().lines.make_contiguous();
+            let band = &mut lines[start..start + height];
             if up {
                 if keep_history {
                     for (slot, line) in band[..shift].iter_mut().zip(fresh) {
@@ -1346,9 +1452,6 @@ impl Term {
         }
         for line in leaving {
             self.remember(line);
-        }
-        for row in top..=bot {
-            self.mark(row);
         }
     }
 
@@ -1433,6 +1536,7 @@ impl Term {
         if width == 0 {
             return;
         }
+        self.output_seen = true;
         if self.pending_wrap && self.autowrap {
             self.wrap_line();
         }
@@ -1703,7 +1807,11 @@ impl Perform for Term {
 
     fn execute(&mut self, byte: u8) {
         match byte {
-            b'\n' | 0x0b | 0x0c => self.linefeed(),
+            0x07 => self.bell_pending = true,
+            b'\n' | 0x0b | 0x0c => {
+                self.output_seen = true;
+                self.linefeed();
+            }
             b'\r' => self.carriage_return(),
             0x08 => {
                 if self.pending_wrap {
@@ -1932,8 +2040,10 @@ impl Perform for Term {
                 if raw(0) == 6 {
                     let row = self.cursor.row + 1;
                     let col = self.cursor.col + 1;
-                    let reply = format!("\u{1b}[{row};{col}R");
-                    self.replies.extend_from_slice(reply.as_bytes());
+                    let _ = std::io::Write::write_fmt(
+                        &mut self.replies,
+                        format_args!("\u{1b}[{row};{col}R"),
+                    );
                 }
             }
             'c' => self.replies.extend_from_slice(b"\x1b[?6c"),
@@ -1993,11 +2103,181 @@ impl Perform for Term {
             let title = String::from_utf8_lossy(params[1]);
             let title = title.trim().to_string();
             if !title.is_empty() && title != self.title {
-                self.title = title;
+                self.title = title.clone();
                 self.title_dirty = true;
+                self.signal_title = Some(title);
             }
+            return;
+        }
+        if params[0] == b"9" {
+            self.handle_osc9(params);
+            return;
+        }
+        if params[0] == b"99" {
+            self.handle_osc99(params);
+            return;
+        }
+        if params[0] == b"777" {
+            self.handle_osc777(params);
         }
     }
+}
+
+impl Term {
+    fn handle_osc9(&mut self, params: &[&[u8]]) {
+        if params.len() < 2 {
+            return;
+        }
+        // ConEmu / Ghostty / Windows Terminal progress protocol: OSC 9;4;<state>[;<pct>]
+        if params[1] == b"4" {
+            let state = params.get(2).and_then(|b| std::str::from_utf8(b).ok()).unwrap_or("");
+            let pct = params
+                .get(3)
+                .and_then(|b| std::str::from_utf8(b).ok())
+                .and_then(|s| s.trim().parse::<u8>().ok())
+                .map(|p| p.min(100))
+                .unwrap_or(0);
+            let progress = match state.trim() {
+                "0" => Some(TermProgress::Clear),
+                "1" => Some(TermProgress::Normal(pct)),
+                "2" => Some(TermProgress::Error(pct)),
+                "3" => Some(TermProgress::Indeterminate),
+                "4" => Some(TermProgress::Paused(pct)),
+                _ => None,
+            };
+            if let Some(progress) = progress {
+                self.progress_pending = Some(progress);
+            }
+            return;
+        }
+        // iTerm2 / Claude Code / Codex notification: OSC 9;<message>
+        let body = join_osc_text(&params[1..]);
+        if !body.is_empty() {
+            self.notifications.push(TermNotification { title: None, body });
+        }
+    }
+
+    fn handle_osc777(&mut self, params: &[&[u8]]) {
+        // rxvt / VTE / Ghostty notification: OSC 777;notify;<title>;<body>
+        if params.len() < 3 || params[1] != b"notify" {
+            return;
+        }
+        let title = String::from_utf8_lossy(params[2]).trim().to_string();
+        let body = if params.len() >= 4 { join_osc_text(&params[3..]) } else { String::new() };
+        match (title.is_empty(), body.is_empty()) {
+            (true, true) => {}
+            (false, true) => self.notifications.push(TermNotification { title: None, body: title }),
+            (true, false) => self.notifications.push(TermNotification { title: None, body }),
+            (false, false) => self.notifications.push(TermNotification { title: Some(title), body }),
+        }
+    }
+
+    fn handle_osc99(&mut self, params: &[&[u8]]) {
+        // Kitty desktop notifications: OSC 99;<k=v:k=v>;<payload>
+        if params.len() < 3 {
+            return;
+        }
+        let meta = std::str::from_utf8(params[1]).unwrap_or("");
+        let mut id = "";
+        let mut part = "title";
+        let mut done = true;
+        let mut encoded = false;
+        let mut close_cmd = false;
+        for pair in meta.split(':').filter(|s| !s.is_empty()) {
+            let Some((k, v)) = pair.split_once('=') else {
+                continue;
+            };
+            match k {
+                "i" => id = v,
+                "p" => {
+                    if v == "close" {
+                        close_cmd = true;
+                    } else {
+                        part = v;
+                    }
+                }
+                "d" => done = v != "0",
+                "e" => encoded = v == "1",
+                _ => {}
+            }
+        }
+        if close_cmd {
+            self.osc99_draft = None;
+            return;
+        }
+        let raw_payload = join_osc_bytes(&params[2..]);
+        let text = if encoded {
+            use base64::Engine;
+            base64::engine::general_purpose::STANDARD
+                .decode(&raw_payload)
+                .ok()
+                .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+                .unwrap_or_else(|| String::from_utf8_lossy(&raw_payload).into_owned())
+        } else {
+            String::from_utf8_lossy(&raw_payload).into_owned()
+        };
+        let text = text.trim().to_string();
+
+        let same_id = self.osc99_draft.as_ref().is_some_and(|draft| draft.id == id);
+        let mut draft = if same_id {
+            self.osc99_draft.take().unwrap_or_default()
+        } else {
+            Osc99Draft { id: id.to_string(), title: None, body: String::new() }
+        };
+        if !text.is_empty() {
+            match part {
+                "body" => {
+                    if !draft.body.is_empty() {
+                        draft.body.push(' ');
+                    }
+                    draft.body.push_str(&text);
+                }
+                _ => {
+                    if let Some(existing) = &mut draft.title {
+                        existing.push(' ');
+                        existing.push_str(&text);
+                    } else {
+                        draft.title = Some(text);
+                    }
+                }
+            }
+        }
+        if done {
+            match (draft.title, draft.body.is_empty()) {
+                (Some(title), true) => {
+                    self.notifications.push(TermNotification { title: None, body: title });
+                }
+                (title, false) => {
+                    self.notifications.push(TermNotification { title, body: draft.body });
+                }
+                (None, true) => {}
+            }
+        } else {
+            self.osc99_draft = Some(draft);
+        }
+    }
+}
+
+fn join_osc_text(parts: &[&[u8]]) -> String {
+    let mut out = String::new();
+    for (idx, part) in parts.iter().enumerate() {
+        if idx > 0 {
+            out.push(';');
+        }
+        out.push_str(&String::from_utf8_lossy(part));
+    }
+    out.trim().to_string()
+}
+
+fn join_osc_bytes(parts: &[&[u8]]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for (idx, part) in parts.iter().enumerate() {
+        if idx > 0 {
+            out.push(b';');
+        }
+        out.extend_from_slice(part);
+    }
+    out
 }
 
 impl Term {
@@ -2052,16 +2332,14 @@ impl Term {
         }
         let row_i = usize::from(row);
         let col_i = usize::from(col);
-        let line = &self.screen().lines[row_i];
+        let fg = self.pen.fg.pack();
+        let bg = self.pen.bg.pack();
+        let flags = self.pen.flags;
+        let line = &mut self.screen_mut().lines[row_i];
         if line.cells[col_i].flags & (WIDE | SPACER) != 0 || !line.links.is_empty() {
             return false;
         }
-        self.screen_mut().lines[row_i].cells[col_i] = Cell {
-            cp: byte,
-            fg: self.pen.fg.pack(),
-            bg: self.pen.bg.pack(),
-            flags: self.pen.flags,
-        };
+        line.cells[col_i] = Cell { cp: byte, fg, bg, flags };
         self.cursor.col = col + 1;
         self.mark(row);
         true
@@ -2075,7 +2353,7 @@ struct Glyph {
 }
 
 fn glyphs(cells: &[Cell]) -> Vec<Glyph> {
-    let mut glyphs = Vec::new();
+    let mut glyphs = Vec::with_capacity(cells.len());
     let mut col = 0u16;
     for cell in cells {
         if cell.flags & SPACER != 0 {
@@ -3119,6 +3397,50 @@ mod tests {
         let mut term = Term::new(8, 2);
         term.advance(b"\x1b]2;Rustty\x07");
         assert_eq!(term.title, "Rustty");
+    }
+
+    #[test]
+    fn parses_bell_osc_notifications_and_progress() {
+        let mut term = Term::new(40, 4);
+        // Standalone BEL sets bell, OSC-terminated BEL does not.
+        term.advance(b"\x1b]2;\xe2\xa0\x8b Claude Code\x07");
+        let sig = term.take_signals();
+        assert!(!sig.bell);
+        assert_eq!(sig.title.as_deref(), Some("⠋ Claude Code"));
+
+        term.advance(b"\x07");
+        let sig = term.take_signals();
+        assert!(sig.bell);
+
+        // OSC 9 text notification vs OSC 9;4 progress
+        term.advance(b"\x1b]9;Build finished\x1b\\");
+        term.advance(b"\x1b]9;4;1;65\x1b\\");
+        let sig = term.take_signals();
+        assert_eq!(sig.notifications, vec![TermNotification { title: None, body: "Build finished".into() }]);
+        assert_eq!(sig.progress, Some(TermProgress::Normal(65)));
+
+        term.advance(b"\x1b]9;4;3\x07");
+        assert_eq!(term.take_signals().progress, Some(TermProgress::Indeterminate));
+        term.advance(b"\x1b]9;4;0\x07");
+        assert_eq!(term.take_signals().progress, Some(TermProgress::Clear));
+
+        // OSC 777
+        term.advance(b"\x1b]777;notify;Codex;Tests passed\x1b\\");
+        let sig = term.take_signals();
+        assert_eq!(
+            sig.notifications,
+            vec![TermNotification { title: Some("Codex".into()), body: "Tests passed".into() }]
+        );
+
+        // OSC 99 multi-part with base64 body
+        term.advance(b"\x1b]99;i=job1:d=0:p=title;Claude\x1b\\");
+        assert!(term.take_signals().notifications.is_empty());
+        term.advance(b"\x1b]99;i=job1:d=1:p=body:e=1;RG9uZQ==\x1b\\");
+        let sig = term.take_signals();
+        assert_eq!(
+            sig.notifications,
+            vec![TermNotification { title: Some("Claude".into()), body: "Done".into() }]
+        );
     }
 
     #[test]

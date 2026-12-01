@@ -192,13 +192,7 @@ const PALETTE: [Rgb; 6] = [
 
 /// Dominant brand color sampled from each agent's SVG icon in `assets/agents/source/`.
 fn agent_color(agent: Agent) -> Rgb {
-    match agent {
-        Agent::Claude => Rgb::new(0xD9, 0x77, 0x57),      // claude.svg (#D97757)
-        Agent::Codex => Rgb::new(0x7A, 0x9D, 0xFF),       // codex.svg (#7A9DFF)
-        Agent::Antigravity => Rgb::new(0x31, 0x86, 0xFF), // antigravity.svg (#3186FF)
-        Agent::Cursor => Rgb::new(0x9E, 0xA6, 0xB2),      // cursor.svg metallic silver
-        Agent::Kiro => Rgb::new(0x9B, 0x5C, 0xFF),        // kiro.svg (#9B5CFF)
-    }
+    agent.color()
 }
 
 /// Lighter companion color from the same icon palette for the nested 5h sub-bar.
@@ -485,11 +479,7 @@ fn escape_json(value: &str) -> String {
 
 /// Default path of the optional JSON drop-in file (`~/.config/rustty/limits.json`).
 pub fn json_path() -> PathBuf {
-    let base = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
-        .unwrap_or_else(|| PathBuf::from(".config"));
-    base.join("rustty").join("limits.json")
+    crate::settings::config_dir().join("limits.json")
 }
 
 fn home_dir() -> Option<PathBuf> {

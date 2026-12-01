@@ -4,6 +4,8 @@ use std::collections::VecDeque;
 use std::io::Read;
 use std::path::Path;
 
+use crate::color::Rgb;
+
 pub const ICON_BASE: u32 = 0x11_0000;
 pub const SETTINGS_ICON: u32 = ICON_BASE + 5;
 pub const RUSTTY_ICON: u32 = ICON_BASE + 6;
@@ -21,6 +23,27 @@ pub enum Agent {
 impl Agent {
     pub const fn icon(self) -> u32 {
         ICON_BASE + self as u32
+    }
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Agent::Claude => "Claude",
+            Agent::Codex => "Codex",
+            Agent::Kiro => "Kiro",
+            Agent::Antigravity => "Antigravity",
+            Agent::Cursor => "Cursor",
+        }
+    }
+
+    /// Dominant brand color sampled from each agent's SVG icon, shared with AI Limits and tab status bars.
+    pub const fn color(self) -> Rgb {
+        match self {
+            Agent::Claude => Rgb::new(0xD9, 0x77, 0x57),      // claude.svg (#D97757)
+            Agent::Codex => Rgb::new(0x7A, 0x9D, 0xFF),       // codex.svg (#7A9DFF)
+            Agent::Antigravity => Rgb::new(0x31, 0x86, 0xFF), // antigravity.svg (#3186FF)
+            Agent::Cursor => Rgb::new(0x9E, 0xA6, 0xB2),      // cursor.svg metallic silver
+            Agent::Kiro => Rgb::new(0x9B, 0x5C, 0xFF),        // kiro.svg (#9B5CFF)
+        }
     }
 }
 

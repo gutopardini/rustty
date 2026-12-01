@@ -9,6 +9,8 @@
 #[cfg(not(target_os = "linux"))]
 compile_error!("Rustty builds on Linux only");
 
+mod activate;
+pub mod activity;
 pub mod agent;
 pub mod app;
 mod blur;
@@ -23,6 +25,7 @@ pub mod gpu;
 mod graphics;
 pub mod input;
 pub mod limits;
+mod notify;
 pub mod npu;
 pub mod pty;
 mod scope;

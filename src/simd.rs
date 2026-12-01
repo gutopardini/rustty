@@ -23,33 +23,10 @@ fn hash_words(mut hash: u64, bytes: &[u8]) -> u64 {
     hash
 }
 
-/// Stable hash of one line. The AVX2 path loads 32 bytes per iteration and
-/// reduces in the same order as the scalar path, so the NPU index does not
-/// depend on the CPU.
+/// Stable hash of one line. The mix is serial, so a wide load cannot overlap
+/// the multiplies. One scalar pass keeps the NPU index identical on every CPU.
 pub fn hash_cells(cells: &[Cell]) -> u64 {
-    let bytes: &[u8] = bytemuck::cast_slice(cells);
-    if is_x86_feature_detected!("avx2") {
-        unsafe { hash_avx2(bytes) }
-    } else {
-        hash_words(SEED, bytes)
-    }
-}
-
-#[target_feature(enable = "avx2")]
-unsafe fn hash_avx2(bytes: &[u8]) -> u64 {
-    use std::arch::x86_64::{_mm256_extract_epi64, _mm256_loadu_si256, __m256i};
-
-    let mut hash = SEED;
-    let mut offset = 0;
-    while offset + 32 <= bytes.len() {
-        let vector = unsafe { _mm256_loadu_si256(bytes[offset..].as_ptr().cast::<__m256i>()) };
-        hash = mix(hash, _mm256_extract_epi64(vector, 0) as u64);
-        hash = mix(hash, _mm256_extract_epi64(vector, 1) as u64);
-        hash = mix(hash, _mm256_extract_epi64(vector, 2) as u64);
-        hash = mix(hash, _mm256_extract_epi64(vector, 3) as u64);
-        offset += 32;
-    }
-    hash_words(hash, &bytes[offset..])
+    hash_words(SEED, bytemuck::cast_slice(cells))
 }
 
 #[cfg(test)]
@@ -58,7 +35,7 @@ mod tests {
     use crate::cell::Cell;
 
     #[test]
-    fn avx2_matches_scalar_when_available() {
+    fn hash_matches_the_word_mix_and_changes_with_length() {
         let cells: Vec<Cell> = (0..40)
             .map(|i| Cell {
                 cp: i,
@@ -68,11 +45,8 @@ mod tests {
             })
             .collect();
         let bytes: &[u8] = bytemuck::cast_slice(&cells);
-        let scalar = hash_words(SEED, bytes);
-        if is_x86_feature_detected!("avx2") {
-            assert_eq!(unsafe { hash_avx2(bytes) }, scalar);
-        }
-        assert_eq!(hash_cells(&cells), scalar);
+        assert_eq!(hash_cells(&cells), hash_words(SEED, bytes));
         assert_ne!(hash_cells(&cells[..10]), hash_cells(&cells));
+        assert_eq!(hash_cells(&[]), SEED);
     }
 }

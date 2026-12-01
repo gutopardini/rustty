@@ -88,10 +88,6 @@ impl Scheduler {
         }
     }
 
-    pub fn index_records(&self, records: Vec<[u8; 64]>) {
-        self.indexer().index_records(records);
-    }
-
     pub fn indexer(&self) -> Indexer {
         Indexer {
             tx: self.tx.clone(),

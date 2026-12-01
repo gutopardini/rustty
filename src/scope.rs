@@ -65,7 +65,7 @@ pub(crate) fn separate(pid: i32) -> io::Result<()> {
         if Instant::now() >= deadline {
             let _ = request.kill();
             let _ = request.wait();
-            return Err(io::Error::new(io::ErrorKind::TimedOut, "systemd demorou ao criar o scope"));
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "systemd timed out creating the scope"));
         }
         std::thread::sleep(Duration::from_millis(5));
     }

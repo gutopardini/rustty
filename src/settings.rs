@@ -1174,12 +1174,16 @@ fn paint_knob(
     zones.push(Zone { col: cols.saturating_sub(5), end: cols, row, action: up });
 }
 
-fn config_path() -> PathBuf {
+pub fn config_dir() -> PathBuf {
     let base = std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
         .unwrap_or_else(|| PathBuf::from(".config"));
-    base.join("rustty").join("ui.conf")
+    base.join("rustty")
+}
+
+fn config_path() -> PathBuf {
+    config_dir().join("ui.conf")
 }
 
 fn fit(text: &str, width: usize) -> String {

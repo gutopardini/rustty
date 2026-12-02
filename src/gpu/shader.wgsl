@@ -214,27 +214,34 @@ fn fs(in: VsOut) -> @location(0) vec4<f32> {
         let painted = in.bg * (1.0 - icon.a) + icon;
         return mix(unpack_color(u.composer_accent), painted, tab_cover(in.local, in.flags));
     }
-    let coverage = textureSampleLevel(atlas, atlas_samp, in.uv, 0.0).r;
-    var ink = select(0.0, coverage, in.slot != 0u);
-    let tall = (in.flags & 512u) != 0u;
-    if (u._reserved != 0u || tall) {
-        let height = select(u.cell_h, 2.0 * u.cell_h, tall);
-        let glyph_h = select(f32(u._reserved), u.cell_h, tall);
-        let top = floor((height - glyph_h) * 0.5);
-        let pixel_y = in.local.y * height;
-        if (pixel_y < top || pixel_y >= top + glyph_h) {
-            ink = 0.0;
+    var ink = 0.0;
+    if (in.slot != 0u) {
+        ink = textureSampleLevel(atlas, atlas_samp, in.uv, 0.0).r;
+    }
+    if (ink > 0.0) {
+        let tall = (in.flags & 512u) != 0u;
+        if (u._reserved != 0u || tall) {
+            let height = select(u.cell_h, 2.0 * u.cell_h, tall);
+            let glyph_h = select(f32(u._reserved), u.cell_h, tall);
+            let top = floor((height - glyph_h) * 0.5);
+            let pixel_y = in.local.y * height;
+            if (pixel_y < top || pixel_y >= top + glyph_h) {
+                ink = 0.0;
+            }
         }
     }
-    var bg = tab_color(in.bg, in.local, in.flags);
-    ink = ink * tab_cover(in.local, in.flags);
-    let fade_mode = (in.flags >> 11u) & 3u;
-    if (fade_mode == 1u) {
-        ink = ink * mix(1.0, 0.48, in.local.x);
-    } else if (fade_mode == 2u) {
-        ink = ink * mix(0.48, 0.04, in.local.x);
-    } else if (fade_mode == 3u) {
-        ink = ink * mix(1.0, 0.06, in.local.x);
+    let cover = tab_cover(in.local, in.flags);
+    var bg = select(mix(unpack_color(u.composer_accent), in.bg, cover), in.bg, cover >= 1.0);
+    ink = ink * cover;
+    if (ink > 0.0) {
+        let fade_mode = (in.flags >> 11u) & 3u;
+        if (fade_mode == 1u) {
+            ink = ink * mix(1.0, 0.48, in.local.x);
+        } else if (fade_mode == 2u) {
+            ink = ink * mix(0.48, 0.04, in.local.x);
+        } else if (fade_mode == 3u) {
+            ink = ink * mix(1.0, 0.06, in.local.x);
+        }
     }
     if (u.composer.z != 0u && (in.flags & (CURSOR_CELL | SELECTED | 1u)) == 0u) {
         let pad = vec2<f32>(u.pad_x, u.pad_y);

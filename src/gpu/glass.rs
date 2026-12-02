@@ -174,7 +174,9 @@ pub struct Glass {
     count: u32,
     /// Shapes from here on are drawn over the grid, under a dialog.
     overlay: u32,
-    written: Option<(Look, Vec<GlassShape>, usize)>,
+    written_look: Option<Look>,
+    written_shapes: Vec<GlassShape>,
+    written_overlay: usize,
 }
 
 impl Glass {
@@ -246,7 +248,17 @@ impl Glass {
                 wgpu::BindGroupEntry { binding: 1, resource: shapes.as_entire_binding() },
             ],
         });
-        Self { pipeline, look, shapes, bind, count: 0, overlay: 0, written: None }
+        Self {
+            pipeline,
+            look,
+            shapes,
+            bind,
+            count: 0,
+            overlay: 0,
+            written_look: None,
+            written_shapes: Vec::with_capacity(32),
+            written_overlay: 0,
+        }
     }
 
     /// Writes only when the shapes or the surface changed.
@@ -265,20 +277,25 @@ impl Glass {
         let shapes = &shapes[..shapes.len().min(MAX_SHAPES)];
         let overlay = overlay.min(shapes.len());
         let look = look(width, height, scale, light, tune);
-        if self
-            .written
-            .as_ref()
-            .is_some_and(|(old, old_shapes, old_overlay)| *old == look && old_shapes == shapes && *old_overlay == overlay)
-        {
+        let look_same = self.written_look == Some(look);
+        let shapes_same = self.written_shapes.as_slice() == shapes;
+        if look_same && shapes_same && self.written_overlay == overlay {
             return;
         }
-        queue.write_buffer(&self.look, 0, bytemuck::bytes_of(&look));
-        if !shapes.is_empty() {
-            queue.write_buffer(&self.shapes, 0, bytemuck::cast_slice(shapes));
+        if !look_same {
+            queue.write_buffer(&self.look, 0, bytemuck::bytes_of(&look));
+            self.written_look = Some(look);
+        }
+        if !shapes_same {
+            if !shapes.is_empty() {
+                queue.write_buffer(&self.shapes, 0, bytemuck::cast_slice(shapes));
+            }
+            self.written_shapes.clear();
+            self.written_shapes.extend_from_slice(shapes);
         }
         self.count = shapes.len() as u32;
         self.overlay = overlay as u32;
-        self.written = Some((look, shapes.to_vec(), overlay));
+        self.written_overlay = overlay;
     }
 
     /// The shapes under the bars and the grid.

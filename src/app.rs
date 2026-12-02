@@ -54,6 +54,95 @@ enum Wake {
     ActivateTab { tab_id: u64, token: Option<String> },
     OpenWith(OpenWithState),
     DroppedFiles(Vec<PathBuf>),
+    Poll(PollResult),
+}
+
+struct PollJob {
+    tabs: Vec<(u64, Option<i32>, i32)>,
+    screen_terms: Vec<Arc<Mutex<Term>>>,
+    check_fingerprint: bool,
+}
+
+#[derive(Debug)]
+struct PollResult {
+    tabs: Vec<(u64, bool, Option<Agent>)>,
+    captured_limit_persisted: bool,
+    fingerprint: Option<limits::Fingerprint>,
+}
+
+fn start_poll_worker(proxy: EventLoopProxy<Wake>) -> Option<std::sync::mpsc::SyncSender<PollJob>> {
+    let (tx, rx) = std::sync::mpsc::sync_channel::<PollJob>(1);
+    std::thread::Builder::new()
+        .name("rustty-poll".into())
+        .spawn(move || {
+            let mut last_screen_capture: Option<(String, u8, Option<u8>)> = None;
+            while let Ok(job) = rx.recv() {
+                let mut tabs = Vec::with_capacity(job.tabs.len());
+                for (id, fg_group, shell_pid) in job.tabs {
+                    let has_fg_job = fg_group.is_some_and(|group| group > 0 && group != shell_pid);
+                    let agent = fg_group.and_then(|group| agent::foreground(group, shell_pid));
+                    tabs.push((id, has_fg_job, agent));
+                }
+                let mut captured_limit_persisted = false;
+                if !job.screen_terms.is_empty() {
+                    let now_unix = SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    for term_arc in &job.screen_terms {
+                        let Ok(term) = term_arc.try_lock() else {
+                            continue;
+                        };
+                        let screen = term.recent_text(80);
+                        drop(term);
+                        if let Some(captured) = limits::parse_screen_limits(&screen, now_unix) {
+                            let key = (
+                                captured.id.clone(),
+                                captured.percent,
+                                captured.sub.as_ref().map(|sub| sub.percent),
+                            );
+                            if last_screen_capture.as_ref() != Some(&key) {
+                                last_screen_capture = Some(key);
+                                limits::persist_captured(&captured);
+                                captured_limit_persisted = true;
+                            }
+                            break;
+                        }
+                    }
+                }
+                let fingerprint = job.check_fingerprint.then(limits::sources_fingerprint);
+                if proxy
+                    .send_event(Wake::Poll(PollResult {
+                        tabs,
+                        captured_limit_persisted,
+                        fingerprint,
+                    }))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .ok()?;
+    Some(tx)
+}
+
+#[derive(Default)]
+struct FrameSlot {
+    ready: Option<Snapshot>,
+    spare: Option<Snapshot>,
+}
+
+impl FrameSlot {
+    fn take(&mut self) -> Option<Snapshot> {
+        self.ready.take()
+    }
+
+    fn recycle(&mut self, snap: Snapshot) {
+        if self.spare.is_none() {
+            self.spare = Some(snap);
+        }
+    }
 }
 
 struct Session {
@@ -63,8 +152,8 @@ struct Session {
     frame_pending: Arc<AtomicBool>,
     /// The window thread only draws this tab while it is in front.
     visible: Arc<AtomicBool>,
-    /// Latest grid, swapped in without the parser waiting on the GPU.
-    frames: Arc<Mutex<Option<Snapshot>>>,
+    /// Latest grid + recycled buffer, swapped in without the parser waiting on the GPU.
+    frames: Arc<Mutex<FrameSlot>>,
 }
 
 impl Session {
@@ -85,7 +174,7 @@ impl Session {
         let pending = Arc::clone(&frame_pending);
         let visible = Arc::new(AtomicBool::new(false));
         let shown = Arc::clone(&visible);
-        let frames = Arc::new(Mutex::new(None));
+        let frames = Arc::new(Mutex::new(FrameSlot::default()));
         let published = Arc::clone(&frames);
         let reader = std::thread::Builder::new()
             .name("rustty-pty".into())
@@ -147,6 +236,10 @@ impl Session {
     fn take_frame(&self) -> Option<Snapshot> {
         self.frames.lock().unwrap_or_else(|err| err.into_inner()).take()
     }
+
+    fn recycle_frame(&self, snap: Snapshot) {
+        self.frames.lock().unwrap_or_else(|err| err.into_inner()).recycle(snap);
+    }
 }
 
 enum Follow {
@@ -156,29 +249,34 @@ enum Follow {
     History(Option<u64>),
 }
 
-/// Moves a finished grid into the slot the window thread draws. The lock covers the swap only.
-fn publish_frame(term: &mut Term, frames: &Mutex<Option<Snapshot>>) -> bool {
+/// Moves a finished grid into the slot the window thread draws, reusing the spare buffer.
+fn publish_frame(term: &mut Term, frames: &Mutex<FrameSlot>) -> bool {
     let mut slot = frames.lock().unwrap_or_else(|err| err.into_inner());
-    if let Some(pending) = slot.as_ref() {
+    if let Some(pending) = slot.ready.as_ref() {
         term.keep_pending_damage(pending);
     }
-    let mut snap = term.snapshot();
-    if snap.suspended && let Some(ready) = slot.as_mut() {
+    let mut snap = slot.spare.take().unwrap_or_default();
+    term.snapshot_into(&mut snap);
+    if snap.suspended && let Some(ready) = slot.ready.as_mut() {
         // A partial synchronized update must leave the last complete frame drawable.
         if snap.title_changed {
-            ready.title = snap.title;
+            ready.title.clear();
+            ready.title.push_str(&snap.title);
             ready.title_changed = true;
         }
+        slot.spare = Some(snap);
         return true;
     }
     if (!snap.suspended && snap.changed) || snap.title_changed {
-        if !snap.title_changed && let Some(previous) = slot.as_mut().filter(|old| old.title_changed) {
+        if !snap.title_changed && let Some(previous) = slot.ready.as_mut().filter(|old| old.title_changed) {
             snap.title = std::mem::take(&mut previous.title);
             snap.title_changed = true;
         }
-        *slot = Some(snap);
+        slot.spare = slot.ready.replace(snap);
+    } else {
+        slot.spare = Some(snap);
     }
-    slot.is_some()
+    slot.ready.is_some()
 }
 
 impl Drop for Session {
@@ -199,7 +297,7 @@ fn pty_loop(
     proxy: EventLoopProxy<Wake>,
     frame_pending: Arc<AtomicBool>,
     visible: Arc<AtomicBool>,
-    frames: Arc<Mutex<Option<Snapshot>>>,
+    frames: Arc<Mutex<FrameSlot>>,
 ) {
     let mut buf = [0u8; 64 * 1024];
     let mut pending = Vec::new();
@@ -389,6 +487,10 @@ struct App {
     notifier: Notifier,
     /// True while this window has desktop focus.
     window_focused: bool,
+    /// True while the compositor reports the window as completely occluded/hidden.
+    window_occluded: bool,
+    /// Persistent background worker for `/proc` agent scans, screen quota capture, and file fingerprints.
+    poll_tx: Option<std::sync::mpsc::SyncSender<PollJob>>,
     status_anim_origin: Instant,
     status_anim_at: Option<Instant>,
     status_anim_dirty: bool,
@@ -428,7 +530,6 @@ struct App {
     limits_fingerprint: limits::Fingerprint,
     next_limits_probe: Instant,
     last_limits_cmd: Option<Instant>,
-    last_screen_capture: Option<(String, u8, Option<u8>)>,
     bar_hover: Option<tabs::BarHover>,
     tooltip_shown: bool,
     tooltip_at: Option<Instant>,
@@ -485,6 +586,10 @@ struct App {
     last_tab_click: Option<(Instant, usize)>,
     label_blink_on: bool,
     label_blink_at: Option<Instant>,
+    /// Reusable per-frame scratch buffers to avoid heap allocations inside `draw()`.
+    scratch_shapes: Vec<GlassShape>,
+    scratch_tab_statuses: Vec<TabStatus>,
+    scratch_tab_agents: Vec<Option<Agent>>,
 }
 
 impl App {
@@ -729,18 +834,42 @@ impl App {
         }
     }
 
-    fn refresh_agents(&mut self) {
+    fn request_poll(&mut self, check_fingerprint: bool) {
+        let Some(tx) = &self.poll_tx else {
+            return;
+        };
+        let active = self.active.min(self.tabs.len().saturating_sub(1));
+        let tabs: Vec<_> = self
+            .tabs
+            .iter()
+            .map(|tab| (tab.id, tab.session.pty.foreground_group(), tab.session.pty.shell_pid()))
+            .collect();
+        let mut screen_terms = Vec::new();
+        if self.ui.limits {
+            for (idx, tab) in self.tabs.iter().enumerate() {
+                if idx == active || tab.agent == Some(Agent::Antigravity) {
+                    screen_terms.push(Arc::clone(&tab.session.term));
+                }
+            }
+        }
+        let _ = tx.try_send(PollJob {
+            tabs,
+            screen_terms,
+            check_fingerprint,
+        });
+    }
+
+    fn apply_poll(&mut self, result: PollResult) {
         let now = Instant::now();
         let mut changed = false;
         let mut alerts = Vec::new();
         let active = self.active;
         let window_focused = self.window_focused;
-        for (index, tab) in self.tabs.iter_mut().enumerate() {
-            let pty = &tab.session.pty;
-            let fg_group = pty.foreground_group();
-            let shell_pid = pty.shell_pid();
-            let has_fg_job = fg_group.is_some_and(|group| group > 0 && group != shell_pid);
-            let agent = fg_group.and_then(|group| agent::foreground(group, shell_pid));
+        for (id, has_fg_job, agent) in result.tabs {
+            let Some(index) = self.tabs.iter().position(|tab| tab.id == id) else {
+                continue;
+            };
+            let tab = &mut self.tabs[index];
             if agent != tab.agent {
                 tab.agent = agent;
                 changed = true;
@@ -771,49 +900,16 @@ impl App {
             self.status_anim_dirty = true;
             self.redraw();
         }
-        self.scan_screen_limits();
-    }
-
-    /// Passively captures on-screen quota panels (such as Antigravity `agy /usage`) across open
-    /// tabs (including recent scrollback lines) and persists them to `~/.config/rustty/limits.json`.
-    fn scan_screen_limits(&mut self) {
-        if !self.ui.limits || self.tabs.is_empty() {
-            return;
+        let mut refresh_limits = result.captured_limit_persisted;
+        if let Some(fp) = result.fingerprint
+            && fp != self.limits_fingerprint
+        {
+            self.limits_fingerprint = fp;
+            refresh_limits = true;
         }
-        let now_unix = SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        let active = self.active.min(self.tabs.len() - 1);
-        let mut found = None;
-        for (idx, tab) in self.tabs.iter().enumerate() {
-            if idx != active && tab.agent != Some(Agent::Antigravity) {
-                continue;
-            }
-            let Ok(term) = tab.session.term.try_lock() else {
-                continue;
-            };
-            let screen = term.recent_text(80);
-            drop(term);
-            if let Some(captured) = limits::parse_screen_limits(&screen, now_unix) {
-                found = Some(captured);
-                break;
-            }
+        if refresh_limits && self.ui.limits {
+            self.refresh_limits(false);
         }
-        let Some(captured) = found else {
-            return;
-        };
-        let key = (
-            captured.id.clone(),
-            captured.percent,
-            captured.sub.as_ref().map(|sub| sub.percent),
-        );
-        if self.last_screen_capture.as_ref() == Some(&key) {
-            return;
-        }
-        self.last_screen_capture = Some(key);
-        limits::persist_captured(&captured);
-        self.refresh_limits(false);
     }
 
     /// Picks up glass keys edited in `ui.conf` while the window is open.
@@ -909,11 +1005,18 @@ impl App {
         gpu.set_clear(theme.bg);
         gpu.set_selection(selection);
         let tab_id = self.tabs[active].id;
-        if let Some(snap) = snap.as_ref().filter(|snap| !snap.suspended) {
-            gpu.upload(
-                &mut self.atlas, &self.face, snap, show_composer, theme.accent, scrollbar.track(),
-            );
-            self.presented_tab = Some(tab_id);
+        if let Some(snap) = snap {
+            if !snap.suspended {
+                gpu.upload(
+                    &mut self.atlas, &self.face, &snap, show_composer, theme.accent, scrollbar.track(),
+                );
+                self.presented_tab = Some(tab_id);
+            } else {
+                gpu.refresh_cached(
+                    show_composer && self.presented_tab == Some(tab_id), theme.accent, scrollbar.track(),
+                );
+            }
+            self.tabs[active].session.recycle_frame(snap);
         } else {
             gpu.refresh_cached(
                 show_composer && self.presented_tab == Some(tab_id), theme.accent, scrollbar.track(),
@@ -1147,16 +1250,19 @@ impl App {
             self.open_with_dirty = false;
         }
         let limits_health = self.limits_snap.health();
-        let tab_statuses: Vec<TabStatus> = self.tabs.iter().map(|tab| tab.activity.status()).collect();
-        let tab_agents: Vec<Option<Agent>> = self.tabs.iter().map(|tab| tab.agent).collect();
+        self.scratch_tab_statuses.clear();
+        self.scratch_tab_statuses.extend(self.tabs.iter().map(|tab| tab.activity.status()));
+        self.scratch_tab_agents.clear();
+        self.scratch_tab_agents.extend(self.tabs.iter().map(|tab| tab.agent));
         let secs = self.status_anim_origin.elapsed().as_secs_f32();
         let ping_pong = 0.5 - 0.5 * (secs * std::f32::consts::PI / STATUS_SWEEP_SECS).cos();
-        let mut shapes = Vec::with_capacity(24);
+        let shapes = &mut self.scratch_shapes;
+        shapes.clear();
         push_tab_bar_shapes(
-            &mut shapes,
+            shapes,
             &self.bar,
-            &tab_statuses,
-            &tab_agents,
+            &self.scratch_tab_statuses,
+            &self.scratch_tab_agents,
             ping_pong,
             self.bar_hover,
             size,
@@ -1169,7 +1275,7 @@ impl App {
         );
         if self.ui.glass {
             push_glass_title_shapes(
-                &mut shapes,
+                shapes,
                 &self.title_bar,
                 scrollbar.top,
                 self.face.cell_w().max(1),
@@ -1236,7 +1342,7 @@ impl App {
         } else if self.limits_open
             && let Some(popover) = &self.limits_popover
         {
-            push_limits_shapes(&mut shapes, popover, origin, cell, scale, theme, self.ui.glass, light, &tune);
+            push_limits_shapes(shapes, popover, origin, cell, scale, theme, self.ui.glass, light, &tune);
         } else if let Some(rect) = tooltip_card {
             let (card_rgb, card_alpha) = if self.ui.glass && !light {
                 (crate::color::Rgb::new(0x14, 0x17, 0x1E), tune.dialog.max(0.92))
@@ -1258,7 +1364,7 @@ impl App {
                 );
             }
         }
-        gpu.set_glass_shapes(&shapes, overlay, scale as f32, light, &tune);
+        gpu.set_glass_shapes(shapes, overlay, scale as f32, light, &tune);
         if let Err(err) = gpu.render(show_terminal && self.presented_tab == Some(tab_id)) {
             tracing::warn!(%err, "frame");
         }
@@ -1291,7 +1397,7 @@ impl App {
             return;
         }
         self.close_settings();
-        self.scan_screen_limits();
+        self.request_poll(false);
         self.limits_open = true;
         self.limits_dirty = true;
         self.limits_selected = None;
@@ -3532,6 +3638,12 @@ impl ApplicationHandler<Wake> for App {
                 self.fit();
                 self.redraw();
             }
+            WindowEvent::Occluded(occluded) => {
+                self.window_occluded = occluded;
+                if !occluded {
+                    self.redraw();
+                }
+            }
             WindowEvent::Focused(focused) => {
                 self.window_focused = focused;
                 if !focused {
@@ -3858,6 +3970,9 @@ impl ApplicationHandler<Wake> for App {
                     self.redraw();
                 }
             }
+            Wake::Poll(result) => {
+                self.apply_poll(result);
+            }
         }
     }
 
@@ -3883,16 +3998,14 @@ impl ApplicationHandler<Wake> for App {
         }
         let now = Instant::now();
         if now >= self.next_agent_scan {
-            self.refresh_agents();
             self.refresh_glass_tune();
-            if self.ui.limits && now >= self.next_limits_probe {
+            let check_fingerprint = if self.ui.limits && now >= self.next_limits_probe {
                 self.next_limits_probe = now + Duration::from_secs(30);
-                let fp = limits::sources_fingerprint();
-                if fp != self.limits_fingerprint {
-                    self.limits_fingerprint = fp;
-                    self.refresh_limits(false);
-                }
-            }
+                true
+            } else {
+                false
+            };
+            self.request_poll(check_fingerprint);
             self.next_agent_scan = now + Duration::from_secs(1);
         }
         let mut until = self.next_agent_scan;
@@ -3908,7 +4021,7 @@ impl ApplicationHandler<Wake> for App {
                 until = until.min(at);
             }
         }
-        if self.tab_edit.is_some() {
+        if self.tab_edit.is_some() && !self.window_occluded {
             match self.label_blink_at {
                 Some(at) if now >= at => {
                     self.label_blink_on = !self.label_blink_on;
@@ -3950,8 +4063,9 @@ impl ApplicationHandler<Wake> for App {
                 until = until.min(next_settle);
             }
         }
-        // Drive the ping-pong bar ONLY while at least one tab is working and the tab bar is shown.
-        if self.tabs.len() > 1 && self.has_ping_pong_tab() {
+        // Drive the ping-pong bar ONLY while at least one tab is working, the tab bar is shown,
+        // and the window is visible (not occluded/minimized).
+        if !self.window_occluded && self.tabs.len() > 1 && self.has_ping_pong_tab() {
             match self.status_anim_at {
                 Some(at) if now >= at => {
                     let next = now + STATUS_ANIM_TICK;
@@ -3998,6 +4112,7 @@ pub fn run() -> anyhow::Result<()> {
     let notifier = Notifier::start(move |tab_id, token| {
         let _ = notify_proxy.send_event(Wake::ActivateTab { tab_id, token });
     });
+    let poll_tx = start_poll_worker(proxy.clone());
     let npu = Scheduler::start();
     let mut app = App {
         tabs: Vec::new(),
@@ -4013,6 +4128,8 @@ pub fn run() -> anyhow::Result<()> {
         dnd: None,
         notifier,
         window_focused: true,
+        window_occluded: false,
+        poll_tx,
         status_anim_origin: Instant::now(),
         status_anim_at: None,
         status_anim_dirty: false,
@@ -4054,7 +4171,6 @@ pub fn run() -> anyhow::Result<()> {
         limits_fingerprint: limits::Fingerprint::default(),
         next_limits_probe: Instant::now() + Duration::from_secs(30),
         last_limits_cmd: None,
-        last_screen_capture: None,
         bar_hover: None,
         tooltip_shown: false,
         tooltip_at: None,
@@ -4100,6 +4216,9 @@ pub fn run() -> anyhow::Result<()> {
         last_tab_click: None,
         label_blink_on: true,
         label_blink_at: None,
+        scratch_shapes: Vec::with_capacity(32),
+        scratch_tab_statuses: Vec::with_capacity(8),
+        scratch_tab_agents: Vec::with_capacity(8),
     };
     app.open_tab().context("opening the pty")?;
     if app.ui.limits {
@@ -4252,7 +4371,7 @@ mod tests {
 
     #[test]
     fn synchronized_pet_replacement_keeps_the_complete_frame_visible() {
-        let frames = Mutex::new(None);
+        let frames = Mutex::new(super::FrameSlot::default());
         let mut term = Term::new(20, 8);
         term.advance(
             "\x1b[4;1H\x1b[48;2;45;47;51m\x1b[1m›\x1b[22m           \x1b[0m\x1b[4;3H".as_bytes(),
@@ -4285,7 +4404,7 @@ mod tests {
 
     #[test]
     fn coalesced_updates_keep_pending_rows_and_the_latest_cursor() {
-        let frames = Mutex::new(None);
+        let frames = Mutex::new(super::FrameSlot::default());
         let mut term = Term::new(20, 8);
         term.snapshot();
 

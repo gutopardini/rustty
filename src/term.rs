@@ -40,6 +40,10 @@ struct HyperlinkSpan {
 
 struct Line {
     cells: Vec<Cell>,
+    /// Upper bound of columns that may differ from `base_blank` (always `<= cells.len()`).
+    used: u16,
+    /// Blank cell value stored in every index `used..cells.len()`.
+    base_blank: Cell,
     /// True when output autowrapped from the end of this line onto the next line.
     wrapped: bool,
     /// Explicit OSC 8 hyperlink spans, sorted and non-overlapping. Empty on plain lines.
@@ -50,13 +54,22 @@ impl Line {
     fn new(cols: usize, blank: Cell) -> Self {
         Self {
             cells: vec![blank; cols],
+            used: 0,
+            base_blank: blank,
             wrapped: false,
             links: Vec::new(),
         }
     }
 
     fn fill(&mut self, blank: Cell) {
-        self.cells.fill(blank);
+        if self.base_blank == blank {
+            let end = usize::from(self.used).min(self.cells.len());
+            self.cells[..end].fill(blank);
+        } else {
+            self.cells.fill(blank);
+            self.base_blank = blank;
+        }
+        self.used = 0;
         self.wrapped = false;
         self.links.clear();
     }
@@ -227,6 +240,7 @@ impl Screen {
 }
 
 /// Snapshot of the visible area for rendering. Dirty rows avoid reuploading the whole grid.
+#[derive(Default)]
 pub struct Snapshot {
     pub cols: u16,
     pub rows: u16,
@@ -333,6 +347,7 @@ pub struct Term {
     /// Wheel sends cursor keys while the alternate screen is up.
     alt_scroll: bool,
     parser: Parser,
+    pub(crate) vte_ground_reached: bool,
     replies: Vec<u8>,
     bell_pending: bool,
     notifications: Vec<TermNotification>,
@@ -390,6 +405,7 @@ impl Term {
             mouse_pixels: false,
             alt_scroll: false,
             parser: Parser::default(),
+            vte_ground_reached: true,
             replies: Vec::new(),
             bell_pending: false,
             notifications: Vec::new(),
@@ -421,17 +437,21 @@ impl Term {
             for cell in &mut line.cells {
                 repaint(cell);
             }
+            repaint(&mut line.base_blank);
         }
         for line in &mut self.alt.lines {
             for cell in &mut line.cells {
                 repaint(cell);
             }
+            repaint(&mut line.base_blank);
         }
         for line in &mut self.scrollback {
             for cell in &mut line.cells {
                 repaint(cell);
             }
+            repaint(&mut line.base_blank);
         }
+        self.line_pool.clear();
         if self.pen.fg == self.default_fg {
             self.pen.fg = fg;
         }
@@ -792,71 +812,81 @@ impl Term {
     }
 
     pub fn snapshot(&mut self) -> Snapshot {
+        let mut out = Snapshot::default();
+        self.snapshot_into(&mut out);
+        out
+    }
+
+    /// Populates `out` with the visible frame, reusing its existing `Vec` capacities.
+    pub fn snapshot_into(&mut self, out: &mut Snapshot) {
         let title_changed = self.title_dirty;
         self.title_dirty = false;
+        out.cells.clear();
+        out.rows_dirty.clear();
+        out.images.clear();
+        out.title.clear();
         if self.suspend {
-            return Snapshot {
-                cols: self.cols,
-                rows: self.rows,
-                full: false,
-                cells: Vec::new(),
-                rows_dirty: Vec::new(),
-                images: Vec::new(),
-                cursor: None,
-                composer: None,
-                title: if title_changed { self.title.clone() } else { String::new() },
-                title_changed,
-                suspended: true,
-                changed: true,
-                content_changed: false,
-                scroll_top: 0.0,
-                scroll_h: 0.0,
-                view_top: self.view_top(),
-            };
+            out.cols = self.cols;
+            out.rows = self.rows;
+            out.full = false;
+            out.cursor = None;
+            out.composer = None;
+            if title_changed {
+                out.title.push_str(&self.title);
+            }
+            out.title_changed = title_changed;
+            out.suspended = true;
+            out.changed = true;
+            out.content_changed = false;
+            out.scroll_top = 0.0;
+            out.scroll_h = 0.0;
+            out.view_top = self.view_top();
+            return;
         }
 
         let show_history = self.view_offset > 0;
         let cursor = (self.cursor_visible && !show_history).then_some((self.cursor.col, self.cursor.row));
         let mut full = self.damage_all || show_history;
-        let mut dirty_rows = Vec::new();
+        let mut dirty_count = 0usize;
         if !full {
-            for (row, dirty) in self.dirty.iter().enumerate() {
-                if *dirty {
-                    dirty_rows.push(row as u16);
+            for &dirty in &self.dirty {
+                if dirty {
+                    dirty_count += 1;
                 }
             }
-            if dirty_rows.len() * 2 >= usize::from(self.rows) {
+            if dirty_count * 2 >= usize::from(self.rows) {
                 full = true;
             }
         }
         let content_changed = self.damage_all || if show_history {
             self.dirty.iter().any(|flag| *flag)
         } else {
-            !dirty_rows.is_empty()
+            dirty_count > 0
         };
         let cols = usize::from(self.cols);
-        let mut cells = Vec::new();
-        let mut rows_dirty = Vec::new();
         if full {
-            cells.reserve(cols * usize::from(self.rows));
-            for row in 0..self.rows {
-                self.append_visible(row, &mut cells);
+            let needed = cols * usize::from(self.rows);
+            if out.cells.capacity() < needed {
+                out.cells.reserve(needed - out.cells.len());
             }
-        } else {
-            rows_dirty.reserve(dirty_rows.len());
-            for row in dirty_rows {
-                let mut line = Vec::with_capacity(cols);
-                self.append_visible(row, &mut line);
-                rows_dirty.push((row, line));
+            for row in 0..self.rows {
+                self.append_visible(row, &mut out.cells);
+            }
+        } else if dirty_count > 0 {
+            out.rows_dirty.reserve(dirty_count.saturating_sub(out.rows_dirty.capacity()));
+            for (row, &dirty) in self.dirty.iter().enumerate() {
+                if dirty {
+                    let mut line = Vec::with_capacity(cols);
+                    self.append_visible(row as u16, &mut line);
+                    out.rows_dirty.push((row as u16, line));
+                }
             }
         }
-        let images = if show_history {
-            Vec::new()
-        } else {
-            self.screen().graphics.placements.iter().cloned().collect()
-        };
+        if !show_history {
+            out.images.extend(self.screen().graphics.placements.iter().cloned());
+        }
         let changed = full
-            || !rows_dirty.is_empty()
+            || !out.rows_dirty.is_empty()
             || title_changed
             || self.graphics_dirty
             || cursor != self.last_snapshot_cursor;
@@ -865,24 +895,21 @@ impl Term {
         self.damage_all = false;
         self.graphics_dirty = false;
         self.dirty.fill(false);
-        Snapshot {
-            cols: self.cols,
-            rows: self.rows,
-            full,
-            cells,
-            rows_dirty,
-            images,
-            cursor,
-            composer: self.codex_composer(),
-            title: if title_changed { self.title.clone() } else { String::new() },
-            title_changed,
-            suspended: false,
-            changed,
-            content_changed,
-            scroll_top,
-            scroll_h,
-            view_top: self.view_top(),
+        out.cols = self.cols;
+        out.rows = self.rows;
+        out.full = full;
+        out.cursor = cursor;
+        out.composer = self.codex_composer();
+        if title_changed {
+            out.title.push_str(&self.title);
         }
+        out.title_changed = title_changed;
+        out.suspended = false;
+        out.changed = changed;
+        out.content_changed = content_changed;
+        out.scroll_top = scroll_top;
+        out.scroll_h = scroll_h;
+        out.view_top = self.view_top();
     }
 
     /// Address or file path covering this cell of the visible screen.
@@ -1329,7 +1356,9 @@ impl Term {
     }
 
     fn write_cell(&mut self, row: u16, col: u16, cell: Cell) {
-        self.screen_mut().lines[usize::from(row)].cells[usize::from(col)] = cell;
+        let line = &mut self.screen_mut().lines[usize::from(row)];
+        line.cells[usize::from(col)] = cell;
+        line.used = line.used.max(col + 1);
         self.mark(row);
     }
 
@@ -1339,15 +1368,36 @@ impl Term {
         self.pending_wrap = false;
     }
 
-    fn carriage_return(&mut self) {
+    pub(crate) fn carriage_return(&mut self) {
         self.cursor.col = 0;
         self.pending_wrap = false;
     }
 
-    fn linefeed(&mut self) {
+    pub(crate) fn linefeed(&mut self) {
         let row = usize::from(self.cursor.row);
         self.screen_mut().lines[row].wrapped = false;
         self.linefeed_inner();
+    }
+
+    pub(crate) fn linefeed_output(&mut self) {
+        self.output_seen = true;
+        self.linefeed();
+    }
+
+    pub(crate) fn backspace(&mut self) {
+        if self.pending_wrap {
+            self.pending_wrap = false;
+        } else if self.cursor.col > 0 {
+            self.cursor.col -= 1;
+        }
+    }
+
+    pub(crate) fn ring_bell(&mut self) {
+        self.bell_pending = true;
+    }
+
+    pub(crate) fn tab_step(&mut self) {
+        self.tab_forward(1);
     }
 
     fn wrap_line(&mut self) {
@@ -1383,11 +1433,12 @@ impl Term {
         let up = lines > 0;
         if start == 0 && height == usize::from(rows) {
             self.scroll_screen(up, shift, cols, blank);
+            self.damage_all = true;
         } else {
             self.scroll_band(start, height, up, shift, cols, blank);
-        }
-        for row in top..=bot {
-            self.mark(row);
+            for row in top..=bot {
+                self.mark(row);
+            }
         }
     }
 
@@ -1399,8 +1450,7 @@ impl Term {
                 let Some(leaving) = self.screen_mut().lines.pop_front() else {
                     return;
                 };
-                let mut fresh = self.alloc_line();
-                fresh.cells.resize(cols, blank);
+                let fresh = self.alloc_line(cols, blank);
                 self.screen_mut().lines.push_back(fresh);
                 self.remember(leaving);
             }
@@ -1422,9 +1472,7 @@ impl Term {
         if keep_history {
             fresh.reserve(shift);
             for _ in 0..shift {
-                let mut line = self.alloc_line();
-                line.cells.resize(cols, blank);
-                fresh.push(line);
+                fresh.push(self.alloc_line(cols, blank));
             }
         }
         let mut leaving = Vec::new();
@@ -1455,21 +1503,26 @@ impl Term {
         }
     }
 
-    fn alloc_line(&mut self) -> Line {
-        let mut line = self.line_pool.pop().unwrap_or_else(|| Line {
-            cells: Vec::with_capacity(usize::from(self.cols)),
-            wrapped: false,
-            links: Vec::new(),
-        });
-        line.cells.clear();
-        line.wrapped = false;
-        line.links.clear();
-        line
+    fn alloc_line(&mut self, cols: usize, blank: Cell) -> Line {
+        if let Some(mut line) = self.line_pool.pop() {
+            if line.cells.len() == cols {
+                line.fill(blank);
+            } else {
+                line.cells.clear();
+                line.cells.resize(cols, blank);
+                line.base_blank = blank;
+                line.used = 0;
+                line.wrapped = false;
+                line.links.clear();
+            }
+            line
+        } else {
+            Line::new(cols, blank)
+        }
     }
 
     fn recycle(&mut self, mut line: Line) {
         if self.line_pool.len() < 128 {
-            line.cells.clear();
             line.wrapped = false;
             line.links.clear();
             self.line_pool.push(line);
@@ -1477,7 +1530,12 @@ impl Term {
     }
 
     fn remember(&mut self, line: Line) {
-        self.pending.push(crate::npu::pack_entry(&line.cells));
+        let used = if line.base_blank.cp == 0 && line.base_blank.flags == 0 {
+            usize::from(line.used).min(line.cells.len())
+        } else {
+            line.cells.len()
+        };
+        self.pending.push(crate::npu::pack_entry_bounded(&line.cells, used));
         self.scrollback.push_back(line);
         while self.scrollback.len() > MAX_SCROLLBACK {
             if let Some(old) = self.scrollback.pop_front() {
@@ -1510,6 +1568,13 @@ impl Term {
         let cols = self.cols;
         let line = &mut self.screen_mut().lines[usize::from(row)];
         line.cells[usize::from(from)..usize::from(end_col)].fill(blank);
+        if blank == line.base_blank {
+            if end_col >= line.used {
+                line.used = line.used.min(from);
+            }
+        } else {
+            line.used = line.used.max(end_col);
+        }
         line.clear_links(from, end_col);
         if end_col >= cols {
             line.wrapped = false;
@@ -1650,6 +1715,76 @@ impl Term {
         self.scroll_top = 0;
         self.scroll_bot = self.rows - 1;
         self.damage_all();
+    }
+
+    pub(crate) fn move_cup(&mut self, row_1: u16, col_1: u16) {
+        let mut row = if row_1 == 0 { 0 } else { row_1 - 1 };
+        let col = (if col_1 == 0 { 0 } else { col_1 - 1 }).min(self.cols - 1);
+        if self.origin_mode {
+            row = self.scroll_top.saturating_add(row).min(self.scroll_bot);
+        } else {
+            row = row.min(self.rows - 1);
+        }
+        self.move_to(row, col);
+    }
+
+    /// Fast-path SGR for plain `;`-separated numeric parameters (no `:` subparams).
+    pub(crate) fn sgr_flat(&mut self, codes: &[u16]) {
+        if codes.is_empty() {
+            self.pen = Pen::reset(self.default_fg, self.default_bg);
+            return;
+        }
+        let mut index = 0;
+        while index < codes.len() {
+            let code = codes[index];
+            match code {
+                0 => self.pen = Pen::reset(self.default_fg, self.default_bg),
+                1 => self.pen.flags |= BOLD,
+                2 => self.pen.flags |= DIM,
+                3 => self.pen.flags |= ITALIC,
+                4 => self.pen.flags |= UNDERLINE,
+                7 => self.pen.flags |= REVERSE,
+                22 => self.pen.flags &= !(BOLD | DIM),
+                23 => self.pen.flags &= !ITALIC,
+                24 => self.pen.flags &= !UNDERLINE,
+                27 => self.pen.flags &= !REVERSE,
+                30..=37 => self.pen.fg = color::ansi((code - 30) as u8),
+                40..=47 => self.pen.bg = color::ansi((code - 40) as u8),
+                90..=97 => self.pen.fg = color::ansi((code - 90 + 8) as u8),
+                100..=107 => self.pen.bg = color::ansi((code - 100 + 8) as u8),
+                39 => self.pen.fg = self.default_fg,
+                49 => self.pen.bg = self.default_bg,
+                38 | 48 => {
+                    let foreground = code == 38;
+                    let mode = codes.get(index + 1).copied().unwrap_or(0);
+                    if mode == 5 {
+                        let value = codes.get(index + 2).copied().unwrap_or(0);
+                        let rgb = color::indexed(value as u8);
+                        if foreground {
+                            self.pen.fg = rgb;
+                        } else {
+                            self.pen.bg = rgb;
+                        }
+                        index += 3;
+                        continue;
+                    } else if mode == 2 {
+                        let r = codes.get(index + 2).copied().unwrap_or(0);
+                        let g = codes.get(index + 3).copied().unwrap_or(0);
+                        let b = codes.get(index + 4).copied().unwrap_or(0);
+                        let rgb = Rgb::new(r as u8, g as u8, b as u8);
+                        if foreground {
+                            self.pen.fg = rgb;
+                        } else {
+                            self.pen.bg = rgb;
+                        }
+                        index += 5;
+                        continue;
+                    }
+                }
+                _ => {}
+            }
+            index += 1;
+        }
     }
 
     fn sgr(&mut self, params: &Params) {
@@ -1798,6 +1933,7 @@ impl Term {
 
 impl Perform for Term {
     fn print(&mut self, ch: char) {
+        self.vte_ground_reached = true;
         self.last_char = Some(ch);
         if self.put_ascii(ch) {
             return;
@@ -1813,19 +1949,14 @@ impl Perform for Term {
                 self.linefeed();
             }
             b'\r' => self.carriage_return(),
-            0x08 => {
-                if self.pending_wrap {
-                    self.pending_wrap = false;
-                } else if self.cursor.col > 0 {
-                    self.cursor.col -= 1;
-                }
-            }
+            0x08 => self.backspace(),
             b'\t' => self.tab_forward(1),
             _ => {}
         }
     }
 
     fn csi_dispatch(&mut self, params: &Params, intermediates: &[u8], ignore: bool, action: char) {
+        self.vte_ground_reached = true;
         if ignore {
             return;
         }
@@ -2052,6 +2183,7 @@ impl Perform for Term {
     }
 
     fn esc_dispatch(&mut self, intermediates: &[u8], ignore: bool, byte: u8) {
+        self.vte_ground_reached = true;
         if ignore || !intermediates.is_empty() {
             return;
         }
@@ -2080,7 +2212,10 @@ impl Perform for Term {
         }
     }
 
-    fn osc_dispatch(&mut self, params: &[&[u8]], _bell_terminated: bool) {
+    fn osc_dispatch(&mut self, params: &[&[u8]], bell_terminated: bool) {
+        if bell_terminated {
+            self.vte_ground_reached = true;
+        }
         if params.len() < 2 {
             return;
         }
@@ -2294,6 +2429,7 @@ impl Term {
         let line = &mut self.screen_mut().lines[usize::from(row)];
         line.cells.copy_within(col + n..cols, col);
         line.cells[cols - n..].fill(blank);
+        line.used = cols as u16;
         line.shift_links_left(col_u16, n as u16);
         line.wrapped = false;
         self.mark(row);
@@ -2313,9 +2449,54 @@ impl Term {
         let line = &mut self.screen_mut().lines[usize::from(row)];
         line.cells.copy_within(col..cols - n, col + n);
         line.cells[col..col + n].fill(blank);
+        line.used = cols_u16;
         line.shift_links_right(col_u16, n as u16, cols_u16);
         line.wrapped = false;
         self.mark(row);
+    }
+
+    /// Bulk fast-path for contiguous printable ASCII (`0x20..=0x7E`) in ground state.
+    #[inline]
+    pub(crate) fn put_ascii_bytes(&mut self, mut run: &[u8]) {
+        if run.is_empty() {
+            return;
+        }
+        if !self.pending_wrap && !self.insert_mode && self.hyperlink.is_none() {
+            let row = self.cursor.row;
+            let col = self.cursor.col;
+            let avail = usize::from(self.cols.saturating_sub(1)).saturating_sub(usize::from(col));
+            if avail > 0 {
+                let fg = self.pen.fg.pack();
+                let bg = self.pen.bg.pack();
+                let flags = self.pen.flags;
+                let row_i = usize::from(row);
+                let col_i = usize::from(col);
+                let line = &mut self.screen_mut().lines[row_i];
+                if line.links.is_empty() {
+                    let count = run.len().min(avail);
+                    let cells = &mut line.cells[col_i..col_i + count];
+                    let mut written = 0usize;
+                    for (dst, &b) in cells.iter_mut().zip(&run[..count]) {
+                        if dst.flags & (WIDE | SPACER) != 0 {
+                            break;
+                        }
+                        *dst = Cell { cp: u32::from(b), fg, bg, flags };
+                        written += 1;
+                    }
+                    if written > 0 {
+                        let new_col = col + written as u16;
+                        line.used = line.used.max(new_col);
+                        self.cursor.col = new_col;
+                        self.last_char = Some(run[written - 1] as char);
+                        self.mark(row);
+                        run = &run[written..];
+                    }
+                }
+            }
+        }
+        for &b in run {
+            self.print(b as char);
+        }
     }
 
     /// Common path: one-column ASCII, with no wrap and no wide glyph underneath.
@@ -2340,7 +2521,9 @@ impl Term {
             return false;
         }
         line.cells[col_i] = Cell { cp: byte, fg, bg, flags };
-        self.cursor.col = col + 1;
+        let new_col = col + 1;
+        line.used = line.used.max(new_col);
+        self.cursor.col = new_col;
         self.mark(row);
         true
     }
@@ -2801,6 +2984,7 @@ fn resize_screen(screen: &mut Screen, cols: u16, rows: u16, blank: Cell) {
     let same_width = cols == screen.cols;
     for row in 0..copy_rows {
         next.lines[row].cells[..copy_cols].copy_from_slice(&screen.lines[row].cells[..copy_cols]);
+        next.lines[row].used = copy_cols as u16;
         next.lines[row].wrapped = same_width && screen.lines[row].wrapped;
         let limit = copy_cols as u16;
         for span in &screen.lines[row].links {
@@ -3462,5 +3646,69 @@ mod tests {
         assert_eq!(term.cell(0, 9).cp, u32::from('\u{e0c6}'));
         assert_eq!(term.cell(0, 9).fg, color::ansi(2).pack());
         assert_eq!(term.cursor.col, 11);
+    }
+
+    #[test]
+    fn fast_path_matches_byte_by_byte_across_mixed_streams() {
+        let stream: &[u8] = concat!(
+            "hello world\r\n",
+            "\x1b[38;2;120;180;90m\x1b[1mbold green\x1b[0m normal\r\n",
+            "\x1b[48;5;17mbg256\x1b[38:2::200:100:50m subparam\x1b[m\r\n",
+            "wide: 你好世界 and overwrite\x1b[4;7HXY\r\n",
+            "\x1b]0;Title BEL\x07\x1b]2;Title ST\x1b\\",
+            "\x1b]8;;https://example.com\x07link\x1b]8;;\x07 tail\r\n",
+            "\x1b[1;1H\x1b[4hINS\x1b[4l\x1b[2;3f\x1b[0K",
+            "wrapping line 0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ\r\n",
+            "café — naïve — 日本語 — \x08\t\x07end\r\n",
+            "\x1b_Ga=q,t=d,i=7,s=1,v=1,f=24;AAAA\x1b\\after-apc\r\n",
+        )
+        .as_bytes();
+
+        let run_chunked = |chunk_size: usize| {
+            let mut term = Term::new(24, 6);
+            for chunk in stream.chunks(chunk_size) {
+                term.advance(chunk);
+            }
+            let snap = term.snapshot();
+            let replies = term.take_replies();
+            let records = term.take_index_records();
+            (snap.cells, snap.cursor, snap.title, replies, records)
+        };
+
+        let full = run_chunked(stream.len());
+        for chunk in [1, 2, 3, 5, 7, 13] {
+            let sliced = run_chunked(chunk);
+            assert_eq!(sliced.0, full.0, "cells diverged at chunk size {chunk}");
+            assert_eq!(sliced.1, full.1, "cursor diverged at chunk size {chunk}");
+            assert_eq!(sliced.2, full.2, "title diverged at chunk size {chunk}");
+            assert_eq!(sliced.3, full.3, "replies diverged at chunk size {chunk}");
+            assert_eq!(sliced.4, full.4, "NPU records diverged at chunk size {chunk}");
+        }
+    }
+
+    #[test]
+    fn snapshot_into_reuses_buffer_and_matches_snapshot() {
+        let mut a = Term::new(40, 10);
+        let mut b = Term::new(40, 10);
+        let mut reused = Snapshot::default();
+        for i in 0..25 {
+            let line = format!("line {i:02} hello rustty\r\n");
+            a.advance(line.as_bytes());
+            b.advance(line.as_bytes());
+            let fresh = a.snapshot();
+            b.snapshot_into(&mut reused);
+            assert_eq!(reused.full, fresh.full);
+            assert_eq!(reused.cells, fresh.cells);
+            assert_eq!(reused.rows_dirty, fresh.rows_dirty);
+            assert_eq!(reused.cursor, fresh.cursor);
+            assert_eq!(reused.changed, fresh.changed);
+            assert_eq!(reused.content_changed, fresh.content_changed);
+        }
+        let ptr_before = reused.cells.as_ptr();
+        let cap_before = reused.cells.capacity();
+        b.advance(b"another full scroll\r\n");
+        b.snapshot_into(&mut reused);
+        assert_eq!(reused.cells.as_ptr(), ptr_before, "snapshot_into reallocated cells buffer");
+        assert_eq!(reused.cells.capacity(), cap_before);
     }
 }

@@ -521,8 +521,11 @@ pub struct Atlas {
     cursor_y: u32,
     row_h: u32,
     next_slot: u32,
+    ascii: [u32; 128],
+    ascii_bold: [u32; 128],
     map: HashMap<(u32, u32), u32>,
     rects: Vec<GlyphRect>,
+    rects_uploaded: usize,
     uploads: Vec<GlyphUpload>,
     rects_dirty: bool,
     generation: u64,
@@ -541,6 +544,8 @@ impl Atlas {
             cursor_y: 1,
             row_h: 0,
             next_slot: 1,
+            ascii: [0; 128],
+            ascii_bold: [0; 128],
             map: HashMap::new(),
             rects: vec![GlyphRect {
                 x: 0,
@@ -548,6 +553,7 @@ impl Atlas {
                 w: 0,
                 h: 0,
             }],
+            rects_uploaded: 0,
             uploads: Vec::new(),
             rects_dirty: true,
             generation: 1,
@@ -573,22 +579,25 @@ impl Atlas {
         self.cursor_y = 1;
         self.row_h = self.cell_h;
         self.next_slot = 1;
+        self.ascii.fill(0);
+        self.ascii_bold.fill(0);
         self.map.clear();
         self.rects.truncate(1);
         self.rects[0] = GlyphRect { x: 0, y: 0, w: 0, h: 0 };
+        self.rects_uploaded = 0;
         self.uploads.clear();
         self.rects_dirty = true;
         self.generation = self.generation.wrapping_add(1);
     }
 
     pub fn sync_cell(&mut self, cell_w: u32, cell_h: u32) {
-        if self.cell_w == cell_w && self.cell_h == cell_h && self.generation > 0 && self.map.is_empty()
-        {
+        let empty = self.next_slot == 1;
+        if self.cell_w == cell_w && self.cell_h == cell_h && self.generation > 0 && empty {
             self.cell_w = cell_w;
             self.cell_h = cell_h;
             return;
         }
-        if self.cell_w == cell_w && self.cell_h == cell_h && !self.map.is_empty() {
+        if self.cell_w == cell_w && self.cell_h == cell_h && !empty {
             return;
         }
         self.cell_w = cell_w.max(1);
@@ -597,6 +606,8 @@ impl Atlas {
         self.cursor_y = 1;
         self.row_h = self.cell_h;
         self.next_slot = 1;
+        self.ascii.fill(0);
+        self.ascii_bold.fill(0);
         self.map.clear();
         self.rects.truncate(1);
         self.rects[0] = GlyphRect {
@@ -605,6 +616,7 @@ impl Atlas {
             w: 0,
             h: 0,
         };
+        self.rects_uploaded = 0;
         self.uploads.clear();
         self.rects_dirty = true;
         self.generation = self.generation.wrapping_add(1);
@@ -621,17 +633,34 @@ impl Atlas {
         }
     }
 
+    #[inline]
     pub fn prepare(&mut self, face: &Face, cp: u32, flags: u32) -> u32 {
         if cp == 0 || cp == u32::from(b' ') {
             return 0;
         }
         let wide = flags & WIDE != 0;
         let bold = flags & BOLD != 0;
+        if cp < 128 && !wide {
+            let slot = if bold {
+                self.ascii_bold[cp as usize]
+            } else {
+                self.ascii[cp as usize]
+            };
+            if slot != 0 {
+                return slot;
+            }
+            return self.insert_glyph(face, cp, bold, false);
+        }
         let key_flags = (flags & BOLD) | if wide { WIDE } else { 0 };
         let key = (cp, key_flags);
-        if let Some(slot) = self.map.get(&key) {
-            return *slot;
+        if let Some(&slot) = self.map.get(&key) {
+            return slot;
         }
+        self.insert_glyph(face, cp, bold, wide)
+    }
+
+    #[cold]
+    fn insert_glyph(&mut self, face: &Face, cp: u32, bold: bool, wide: bool) -> u32 {
         if self.next_slot >= Self::MAX_SLOTS {
             self.reset_pack();
         }
@@ -651,7 +680,16 @@ impl Atlas {
         };
         let slot = self.next_slot;
         self.next_slot += 1;
-        self.map.insert(key, slot);
+        if cp < 128 && !wide {
+            if bold {
+                self.ascii_bold[cp as usize] = slot;
+            } else {
+                self.ascii[cp as usize] = slot;
+            }
+        } else {
+            let key_flags = if bold { BOLD } else { 0 } | if wide { WIDE } else { 0 };
+            self.map.insert((cp, key_flags), slot);
+        }
         self.rects.push(GlyphRect {
             x,
             y,
@@ -673,9 +711,20 @@ impl Atlas {
         std::mem::take(&mut self.uploads)
     }
 
+    pub fn dirty_rects(&mut self) -> Option<(usize, &[GlyphRect])> {
+        if !self.rects_dirty {
+            return None;
+        }
+        self.rects_dirty = false;
+        let start = self.rects_uploaded.min(self.rects.len());
+        self.rects_uploaded = self.rects.len();
+        (start < self.rects.len()).then_some((start, &self.rects[start..]))
+    }
+
     pub fn rects_if_dirty(&mut self) -> Option<&[GlyphRect]> {
         if self.rects_dirty {
             self.rects_dirty = false;
+            self.rects_uploaded = self.rects.len();
             Some(&self.rects)
         } else {
             None
@@ -687,8 +736,11 @@ impl Atlas {
         self.cursor_y = 1;
         self.row_h = self.cell_h;
         self.next_slot = 1;
+        self.ascii.fill(0);
+        self.ascii_bold.fill(0);
         self.map.clear();
         self.rects.truncate(1);
+        self.rects_uploaded = 0;
         self.generation = self.generation.wrapping_add(1);
         self.rects_dirty = true;
     }
@@ -976,5 +1028,54 @@ mod tests {
             assert!(row[..split].iter().all(|pixel| *pixel == 255));
             assert!(row[split..].iter().all(|pixel| *pixel == 0));
         }
+    }
+
+    #[test]
+    fn atlas_ascii_cache_and_delta_rects_survive_discard_and_sync() {
+        let face = Face::load(15.0).expect("font");
+        let mut atlas = Atlas::new(face.cell_w(), face.cell_h());
+        let a_reg = atlas.prepare(&face, u32::from('A'), 0);
+        let a_bold = atlas.prepare(&face, u32::from('A'), BOLD);
+        let cjk = atlas.prepare(&face, u32::from('你'), WIDE);
+        assert_ne!(a_reg, 0);
+        assert_ne!(a_bold, 0);
+        assert_ne!(a_reg, a_bold);
+        assert_ne!(cjk, 0);
+        // Cache hits return identical slots and produce no new uploads.
+        let _ = atlas.take_uploads();
+        assert_eq!(atlas.prepare(&face, u32::from('A'), 0), a_reg);
+        assert_eq!(atlas.prepare(&face, u32::from('A'), BOLD), a_bold);
+        assert_eq!(atlas.prepare(&face, u32::from('你'), WIDE), cjk);
+        assert!(atlas.take_uploads().is_empty());
+
+        // First dirty_rects flushes from 0 (including slot 0 + 3 glyphs).
+        let (start, rects) = atlas.dirty_rects().expect("initial rects");
+        assert_eq!(start, 0);
+        assert_eq!(rects.len(), 4);
+        assert!(atlas.dirty_rects().is_none());
+
+        // Inserting one more glyph flushes only the delta slice.
+        let b_reg = atlas.prepare(&face, u32::from('B'), 0);
+        assert_eq!(b_reg, 4);
+        let (start, rects) = atlas.dirty_rects().expect("delta rects");
+        assert_eq!(start, 4);
+        assert_eq!(rects.len(), 1);
+
+        // discard resets both ASCII fast tables and delta cursor.
+        let gen_before = atlas.generation();
+        atlas.discard();
+        assert_ne!(atlas.generation(), gen_before);
+        let a_again = atlas.prepare(&face, u32::from('A'), 0);
+        assert_eq!(a_again, 1);
+        let (start, rects) = atlas.dirty_rects().expect("post-discard rects");
+        assert_eq!(start, 0);
+        assert_eq!(rects.len(), 2);
+
+        // sync_cell with new dimensions resets everything cleanly.
+        atlas.sync_cell(face.cell_w() + 1, face.cell_h());
+        assert_eq!(atlas.prepare(&face, u32::from('A'), BOLD), 1);
+        let (start, rects) = atlas.dirty_rects().expect("post-sync rects");
+        assert_eq!(start, 0);
+        assert_eq!(rects.len(), 2);
     }
 }

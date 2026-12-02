@@ -251,10 +251,17 @@ fn maybe_submit_graph(device: &Device, queue: &device::CommandQueue, ring: &devi
     }
 }
 
+#[cfg(test)]
 pub(crate) fn pack_entry(line: &[Cell]) -> [u8; ENTRY_BYTES] {
+    pack_entry_bounded(line, line.len())
+}
+
+/// Like [`pack_entry`], when the caller guarantees all cells at `used..` have `cp == 0 && flags == 0`.
+pub(crate) fn pack_entry_bounded(line: &[Cell], used: usize) -> [u8; ENTRY_BYTES] {
     // A row is `cols` cells wide. The tail is blank padding; hashing it made a
     // fast dump spend more time on zeros than on the text that left the screen.
-    let end = line
+    let bound = used.min(line.len());
+    let end = line[..bound]
         .iter()
         .rposition(|cell| cell.cp != 0 || cell.flags != 0)
         .map_or(0, |index| index + 1);
@@ -264,19 +271,25 @@ pub(crate) fn pack_entry(line: &[Cell]) -> [u8; ENTRY_BYTES] {
     let mut filled = 0usize;
     let mut first = 0u32;
     for cell in &line[..end] {
-        if cell.cp == 0 {
+        let cp = cell.cp;
+        if cp == 0 {
             continue;
         }
         ink = ink.saturating_add(1);
         if first == 0 {
-            first = cell.cp;
+            first = cp;
         }
-        if let Some(ch) = char::from_u32(cell.cp) {
-            let mut buf = [0u8; 4];
-            let encoded = ch.encode_utf8(&mut buf);
-            if filled + encoded.len() <= preview.len() {
-                preview[filled..filled + encoded.len()].copy_from_slice(encoded.as_bytes());
-                filled += encoded.len();
+        if filled < preview.len() {
+            if cp < 0x80 {
+                preview[filled] = cp as u8;
+                filled += 1;
+            } else if let Some(ch) = char::from_u32(cp) {
+                let mut buf = [0u8; 4];
+                let encoded = ch.encode_utf8(&mut buf);
+                if filled + encoded.len() <= preview.len() {
+                    preview[filled..filled + encoded.len()].copy_from_slice(encoded.as_bytes());
+                    filled += encoded.len();
+                }
             }
         }
     }
@@ -333,5 +346,17 @@ mod tests {
         assert_eq!(wide_entry[..8], short_entry[..8]);
         assert_eq!(u16::from_le_bytes(wide_entry[8..10].try_into().unwrap()), 200);
         assert_eq!(&wide_entry[16..17], b"A");
+    }
+
+    #[test]
+    fn pack_entry_bounded_matches_full_scan_past_preview_limit() {
+        let text = "abcdefghijklmnopqrstuvwxyz0123456789 café — 日本語 — tail past 48 bytes!";
+        let mut line: Vec<Cell> = text
+            .chars()
+            .map(|ch| Cell { cp: u32::from(ch), fg: 7, bg: 1, flags: 0 })
+            .collect();
+        let used = line.len();
+        line.resize(200, Cell::blank(0, 0));
+        assert_eq!(pack_entry_bounded(&line, used), pack_entry(&line));
     }
 }

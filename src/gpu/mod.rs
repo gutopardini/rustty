@@ -46,6 +46,7 @@ pub struct Renderer {
     queue: wgpu::Queue,
     config: wgpu::SurfaceConfiguration,
     pipeline: wgpu::RenderPipeline,
+    opaque_pipeline: wgpu::RenderPipeline,
     images: Option<Images>,
     bind_layout: wgpu::BindGroupLayout,
     bind: wgpu::BindGroup,
@@ -90,6 +91,8 @@ pub struct Renderer {
     glass_layer: Option<Glass>,
     selection: (u32, u32),
     presented: Option<Presented>,
+    overlay_gpu: Vec<GpuCell>,
+    upload_scratch: Vec<u8>,
 }
 
 #[derive(Clone, Copy)]
@@ -268,33 +271,37 @@ impl Renderer {
             bind_group_layouts: &[Some(&bind_layout)],
             immediate_size: 0,
         });
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("rustty-cells"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                buffers: &[],
-            },
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    // An opaque cell replaces what is under it, as before. A see-through
-                    // cell in glass mode leaves the glass and the window tint visible.
-                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            multiview_mask: None,
-            cache: None,
-        });
+        let make_pipeline = |label: &str, blend: Option<wgpu::BlendState>| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs"),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    buffers: &[],
+                },
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs"),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format,
+                        blend,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        // Blended pipeline for glass mode and transparent overlays/bars.
+        let pipeline = make_pipeline("rustty-cells", Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING));
+        // Blend-free pipeline for the opaque grid and titlebar to avoid framebuffer read-modify-write.
+        let opaque_pipeline = make_pipeline("rustty-cells-opaque", None);
 
         let uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("uniforms"),
@@ -447,6 +454,7 @@ impl Renderer {
             queue,
             config,
             pipeline,
+            opaque_pipeline,
             images: None,
             bind_layout,
             bind,
@@ -488,6 +496,8 @@ impl Renderer {
             glass_layer: None,
             selection: (0, 0),
             presented: None,
+            overlay_gpu: Vec::new(),
+            upload_scratch: Vec::new(),
         };
         renderer.clear_atlas();
         Ok(renderer)
@@ -662,11 +672,13 @@ impl Renderer {
         transparent_bg: bool,
     ) {
         let max_cells = confirm::MAX_CELLS.max(crate::limits::MAX_CELLS);
-        let cells: Vec<_> = source
-            .iter()
-            .take(max_cells)
-            .map(|cell| resolve(atlas, face, cell))
-            .collect();
+        self.overlay_gpu.clear();
+        self.overlay_gpu.extend(
+            source
+                .iter()
+                .take(max_cells)
+                .map(|cell| resolve(atlas, face, cell)),
+        );
         self.flush_atlas(atlas);
 
         let layer = self.dialog.get_or_insert_with(|| {
@@ -720,8 +732,8 @@ impl Renderer {
             ..bytemuck::Zeroable::zeroed()
         };
         self.queue.write_buffer(&layer.uniforms, 0, bytemuck::bytes_of(&uniforms));
-        self.queue.write_buffer(&layer.cells, 0, bytemuck::cast_slice(&cells));
-        layer.count = cells.len() as u32;
+        self.queue.write_buffer(&layer.cells, 0, bytemuck::cast_slice(&self.overlay_gpu));
+        layer.count = self.overlay_gpu.len() as u32;
     }
 
     pub fn stamp(&mut self, atlas: &mut Atlas, face: &Face, col: u16, row: u16, width: u16, cells: &[crate::cell::Cell]) {
@@ -1035,16 +1047,19 @@ impl Renderer {
         if let Some(glass) = self.glass_layer.as_ref() {
             glass.draw(&mut pass);
         }
-        pass.set_pipeline(&self.pipeline);
+        let grid_pipeline = if self.glass.is_none() { &self.opaque_pipeline } else { &self.pipeline };
         if self.title_count > 0 {
+            pass.set_pipeline(grid_pipeline);
             pass.set_bind_group(0, &self.title_bind, &[]);
             pass.draw(0..6, 0..self.title_count + 1);
         }
         if self.bar_count > 0 {
+            pass.set_pipeline(&self.pipeline);
             pass.set_bind_group(0, &self.bar_bind, &[]);
             pass.draw(0..6, 0..self.bar_count + 1);
         }
         if count > 0 {
+            pass.set_pipeline(grid_pipeline);
             pass.set_bind_group(0, &self.bind, &[]);
             pass.draw(0..6, 0..count);
         }
@@ -1060,9 +1075,9 @@ impl Renderer {
         }
         if let Some(glass) = self.glass_layer.as_ref() {
             glass.draw_overlay(&mut pass);
-            pass.set_pipeline(&self.pipeline);
         }
         if let Some(dialog) = &self.dialog {
+            pass.set_pipeline(&self.pipeline);
             pass.set_bind_group(0, &dialog.bind, &[]);
             pass.draw(0..6, 0..dialog.count);
         }
@@ -1194,7 +1209,7 @@ impl Renderer {
             if upload.w == 0 || upload.h == 0 {
                 continue;
             }
-            let (data, bytes_per_row) = pad_rows(&upload.pixels, upload.w, upload.h);
+            let bytes_per_row = pad_rows_into(&upload.pixels, upload.w, upload.h, &mut self.upload_scratch);
             self.queue.write_texture(
                 wgpu::TexelCopyTextureInfo {
                     texture: &self.atlas_tex,
@@ -1206,7 +1221,7 @@ impl Renderer {
                     },
                     aspect: wgpu::TextureAspect::All,
                 },
-                &data,
+                &self.upload_scratch,
                 wgpu::TexelCopyBufferLayout {
                     offset: 0,
                     bytes_per_row: Some(bytes_per_row),
@@ -1219,9 +1234,10 @@ impl Renderer {
                 },
             );
         }
-        if let Some(rects) = atlas.rects_if_dirty() {
+        if let Some((start, rects)) = atlas.dirty_rects() {
+            let offset = (start * std::mem::size_of::<GlyphRect>()) as u64;
             self.queue
-                .write_buffer(&self.glyph_buf, 0, bytemuck::cast_slice(rects));
+                .write_buffer(&self.glyph_buf, offset, bytemuck::cast_slice(rects));
         }
     }
 
@@ -1280,15 +1296,17 @@ fn resolve(atlas: &mut Atlas, face: &Face, cell: &crate::cell::Cell) -> GpuCell 
     }
 }
 
-fn pad_rows(pixels: &[u8], width: u32, height: u32) -> (Vec<u8>, u32) {
+fn pad_rows_into(pixels: &[u8], width: u32, height: u32, data: &mut Vec<u8>) -> u32 {
     let bytes_per_row = (width as usize).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize) as u32;
-    let mut data = vec![0u8; bytes_per_row as usize * height as usize];
+    let total = bytes_per_row as usize * height as usize;
+    data.clear();
+    data.resize(total, 0);
     for y in 0..height as usize {
         let src = y * width as usize;
         let dst = y * bytes_per_row as usize;
         data[dst..dst + width as usize].copy_from_slice(&pixels[src..src + width as usize]);
     }
-    (data, bytes_per_row)
+    bytes_per_row
 }
 
 fn buffer_entry(

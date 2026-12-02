@@ -120,15 +120,26 @@ fn over(top: vec4<f32>, under: vec4<f32>) -> vec4<f32> {
     return top + under * (1.0 - top.a);
 }
 
-// Outline of a gear, as a signed distance: teeth around a ring with a hole in the middle.
-fn gear_distance(p: vec2<f32>, center: vec2<f32>, radius: f32) -> f32 {
+// Analytical coverage of a gear: teeth around a ring with a hole in the middle.
+// Uses the exact polar gradient magnitude instead of screen-space derivatives so it
+// can run only inside the gear branch without penalizing every other shape.
+fn gear_cover_at(p: vec2<f32>, center: vec2<f32>, radius: f32) -> f32 {
     let v = p - center;
     let r = length(v);
     let angle = atan2(v.y, v.x);
-    let tooth = clamp((cos(8.0 * angle) + 0.1) * 2.4, 0.0, 1.0);
+    let raw = (cos(8.0 * angle) + 0.1) * 2.4;
+    let tooth = clamp(raw, 0.0, 1.0);
     let outer = r - radius * mix(0.74, 1.0, tooth);
     let hole = radius * 0.34 - r;
-    return max(outer, hole);
+    if (hole >= outer) {
+        return clamp(0.5 - hole, 0.0, 1.0);
+    }
+    var grad = 1.0;
+    if (raw > 0.0 && raw < 1.0) {
+        let dtheta = 4.992 * radius * sin(8.0 * angle) / max(r, 0.001);
+        grad = sqrt(1.0 + dtheta * dtheta);
+    }
+    return clamp(0.5 - outer / grad, 0.0, 1.0);
 }
 
 fn segment_distance(p: vec2<f32>, a: vec2<f32>, b: vec2<f32>) -> f32 {
@@ -239,19 +250,7 @@ fn fs(in: VsOut) -> @location(0) vec4<f32> {
     let p = in.pos.xy;
     let half = shape.rect.zw * 0.5;
     let center = shape.rect.xy + half;
-    let r = min(shape.radius, min(half.x, half.y));
-    let d = sd_round(p, center, half, r);
-    let cover = clamp(0.5 - d, 0.0, 1.0);
-    let n = outline_normal(p, center, half, r);
     let light = look.light > 0.5;
-    // Measured before any branch: derivatives need every pixel of the quad.
-    let g = gear_distance(p, center, min(half.x, half.y) * 0.50);
-    let gear_cover = clamp(0.5 - g / max(fwidth(g), 0.001), 0.0, 1.0);
-    let g_flat = gear_distance(p, center, min(half.x, half.y) * 0.68);
-    let gear_flat_cover = clamp(0.5 - g_flat / max(fwidth(g_flat), 0.001), 0.0, 1.0);
-    // 0 at the top edge of the shape, 1 at the bottom.
-    let t = clamp((p.y - shape.rect.y) / max(shape.rect.w, 1.0), 0.0, 1.0);
-    let depth = -d;
 
     if (shape.kind == TAB_STRIP) {
         let y_top = shape.rect.y;
@@ -375,6 +374,13 @@ fn fs(in: VsOut) -> @location(0) vec4<f32> {
         return out;
     }
 
+    let r = min(shape.radius, min(half.x, half.y));
+    let d = sd_round(p, center, half, r);
+    let cover = clamp(0.5 - d, 0.0, 1.0);
+    // 0 at the top edge of the shape, 1 at the bottom.
+    let t = clamp((p.y - shape.rect.y) / max(shape.rect.w, 1.0), 0.0, 1.0);
+    let depth = -d;
+
     if (shape.kind == TAB_HOVER) {
         var out = vec4<f32>(0.0);
         if (shape.lit > 0.005) {
@@ -429,6 +435,7 @@ fn fs(in: VsOut) -> @location(0) vec4<f32> {
         if (icon == 1u) {
             let ink_col = select(vec3<f32>(look.ink), shape.tint.rgb, shape.tint.a > 0.0);
             let base_a = select(look.ink_alpha, shape.tint.a, shape.tint.a > 0.0);
+            let gear_flat_cover = gear_cover_at(p, center, min(half.x, half.y) * 0.68);
             let a = gear_flat_cover * clamp(base_a + shape.lit * 0.12, 0.0, 1.0);
             return over(vec4<f32>(ink_col * a, a), out);
         }
@@ -528,6 +535,7 @@ fn fs(in: VsOut) -> @location(0) vec4<f32> {
     if (shape.kind == PILL) {
         // The selected tab is sunk into the glass: darker than the capsule, shaded at the
         // top where the rim casts on it, and a faint light along its lower edge.
+        let n = outline_normal(p, center, half, r);
         var tint = select(vec3<f32>(0.0), vec3<f32>(1.0), light);
         var body_a = mix(look.pill_top, look.pill_bottom, t);
         let soft = clamp(0.5 - d / max(look.pill_soft * s, 0.001), 0.0, 1.0);
@@ -561,6 +569,7 @@ fn fs(in: VsOut) -> @location(0) vec4<f32> {
     color = over(vec4<f32>(body * cover), color);
 
     // Inner shadow under the top rim, so the capsule reads as a groove.
+    let n = outline_normal(p, center, half, r);
     let inner_top = (1.0 - smoothstep(0.0, max(look.groove * s, 0.001), depth)) * pow(max(-n.y, 0.0), 1.5) * look.groove_strength;
     color = over(vec4<f32>(0.0, 0.0, 0.0, inner_top * cover), color);
 
@@ -576,10 +585,12 @@ fn fs(in: VsOut) -> @location(0) vec4<f32> {
         let mark = layers_icon(p, center, side * 0.80, icon, light);
         color = over(mark, color);
     } else if (icon != 0u) {
-        var mark = gear_cover;
+        var mark: f32;
         if (icon >= 2u) {
             let side = 2.0 * min(half.x, half.y);
             mark = clamp(0.5 - control_distance(icon, p, center, side), 0.0, 1.0);
+        } else {
+            mark = gear_cover_at(p, center, min(half.x, half.y) * 0.50);
         }
         let ink = look.ink + shape.lit * look.ink_lit;
         let a = mark * look.ink_alpha;

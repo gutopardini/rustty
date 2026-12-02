@@ -477,7 +477,7 @@ fn build_bar_shapes(
                 .with_radius(radius)
                 .with_icon(active_x0)
                 .with_lit(active_x1)
-                .with_tint(Rgb::new(0x00, 0x00, 0x00), 0.34),
+                .with_tint(Rgb::new(0x00, 0x00, 0x00), 0.48),
         );
         let div_h = (tab_h * 0.48).max(8.0);
         let div_y = bar_y + (tab_h - div_h) * 0.5;

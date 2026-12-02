@@ -3267,7 +3267,7 @@ fn push_tab_bar_shapes(
         .unwrap_or((0.0, 0.0));
     let radius = (9.0 * s).min(tab_h * 0.36).min(active_x0.max(4.0 * s));
     let (strip_rgb, strip_alpha) = if glass {
-        let alpha = if light { 0.11 } else { 0.34 };
+        let alpha = if light { 0.16 } else { 0.48 };
         (crate::color::Rgb::new(0x00, 0x00, 0x00), alpha)
     } else {
         (theme.bar, 1.0)

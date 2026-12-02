@@ -10,7 +10,7 @@ use crate::agent::Agent;
 use crate::cell::{
     AGENT_ICON, BOLD, Cell, DIM, FADE_END, FADE_SINGLE, FADE_START, REVERSE, SPACER, WIDE,
 };
-use crate::color::Theme;
+use crate::color::{Rgb, Theme};
 
 /// Chrome-inspired maximum width of a single tab in columns before it stops stretching.
 pub const MAX_TAB_COLS: usize = 22;
@@ -104,7 +104,7 @@ pub(crate) fn render_bar_in(
     active: usize,
     cols: u16,
     theme: Theme,
-    _glass: bool,
+    glass: bool,
     track: Option<(u16, u16)>,
     edit: Option<LabelEdit<'_>>,
     custom: &[bool],
@@ -160,6 +160,9 @@ pub(crate) fn render_bar_in(
         let attention_tab = !active_tab && attention.get(index).copied().unwrap_or(false);
         let fg = if active_tab || hovered_tab || attention_tab {
             theme.fg.pack()
+        } else if glass {
+            let amount = if is_light_bg(theme.bg) { 0.14 } else { 0.28 };
+            blend_rgb(theme.tab_fg, theme.bar, amount).pack()
         } else {
             theme.tab_fg.pack()
         };
@@ -743,6 +746,17 @@ fn without_status(title: &str) -> &str {
     }
 }
 
+fn is_light_bg(bg: Rgb) -> bool {
+    0.2126 * f32::from(bg.r) + 0.7152 * f32::from(bg.g) + 0.0722 * f32::from(bg.b) > 128.0
+}
+
+fn blend_rgb(a: Rgb, b: Rgb, t: f32) -> Rgb {
+    let mix = |x: u8, y: u8| -> u8 {
+        (f32::from(x) + (f32::from(y) - f32::from(x)) * t).round().clamp(0.0, 255.0) as u8
+    };
+    Rgb::new(mix(a.r, b.r), mix(a.g, b.g), mix(a.b, b.b))
+}
+
 pub(crate) fn paint(cells: &mut [Cell], text: &str, fg: u32, bg: u32, flags: u32) {
     let mut col = 0;
     for ch in text.chars() {
@@ -901,6 +915,19 @@ mod tests {
             .find(|cell| cell.cp == u32::from('b'))
             .expect("title");
         assert_eq!(active_text.fg, theme.fg.pack());
+        let inactive_text = bar.cells[usize::from(bar.spans[0].start)..usize::from(bar.spans[0].end)]
+            .iter()
+            .find(|cell| cell.cp == u32::from('a'))
+            .expect("inactive title");
+        assert_ne!(inactive_text.fg, theme.fg.pack());
+        assert_ne!(inactive_text.fg, theme.tab_fg.pack());
+        // Opaque mode keeps theme.tab_fg unchanged for inactive tabs.
+        let opaque = render_bar(&titles, &[], 1, 80, theme, false);
+        let opaque_inactive = opaque.cells[usize::from(opaque.spans[0].start)..usize::from(opaque.spans[0].end)]
+            .iter()
+            .find(|cell| cell.cp == u32::from('a'))
+            .expect("opaque inactive title");
+        assert_eq!(opaque_inactive.fg, theme.tab_fg.pack());
     }
 
     #[test]

@@ -262,14 +262,17 @@ fn fs(in: VsOut) -> @location(0) vec4<f32> {
         let y_bot = max(y_end - bottom_pad, y_top + 2.0);
         let x0 = shape.icon;
         let x1 = shape.lit;
+        let has_active = x1 > x0 + 2.0;
         var d_active = p.y - y_top;
-        if (x1 > x0 + 2.0) {
-            let rad = min(shape.radius, min((x1 - x0) * 0.35, (y_bot - y_top) * 0.45));
+        var body_d = 1e6;
+        var rad = 0.0;
+        if (has_active) {
+            rad = min(shape.radius, min((x1 - x0) * 0.35, (y_bot - y_top) * 0.45));
             let cx = (x0 + x1) * 0.5;
             let hx = (x1 - x0) * 0.5;
             let bx = abs(p.x - cx) - (hx - rad);
             let by = p.y - (y_bot - rad);
-            let body_d = length(max(vec2<f32>(bx, by), vec2<f32>(0.0))) + min(max(bx, by), 0.0) - rad;
+            body_d = length(max(vec2<f32>(bx, by), vec2<f32>(0.0))) + min(max(bx, by), 0.0) - rad;
             let dl = vec2<f32>(p.x - (x0 - rad), (y_top + rad) - p.y);
             let d_left_bar = length(max(dl, vec2<f32>(0.0))) + min(max(dl.x, dl.y), 0.0) - rad;
             let dr = vec2<f32>((x1 + rad) - p.x, (y_top + rad) - p.y);
@@ -281,10 +284,40 @@ fn fs(in: VsOut) -> @location(0) vec4<f32> {
         let bar_cover = clamp(d_active + 0.5, 0.0, 1.0) * top_clip;
         let bar_a = shape.tint.a * bar_cover;
         var out = vec4<f32>(shape.tint.rgb * bar_a, bar_a);
-        let rim_w = 1.0 * s;
+
+        let glass_on = shape.tint.a < 0.99;
+        let active_v = clamp((p.y - y_top) / max(y_bot - y_top, 1.0), 0.0, 1.0);
+        if (glass_on && has_active) {
+            let active_cover = clamp(0.5 - d_active, 0.0, 1.0) * top_clip;
+            let wing = smoothstep(-max(rad, 1.0), 0.0, min(p.x - x0, x1 - p.x));
+            let frost_base = select(mix(0.11, 0.19, active_v), mix(0.42, 0.58, active_v), light);
+            let frost_a = frost_base * mix(0.28, 1.0, wing) * active_cover;
+            out = over(vec4<f32>(vec3<f32>(frost_a), frost_a), out);
+
+            let inner_d = max(-body_d, 0.0);
+            let bot_sheen = smoothstep(0.45, 1.0, active_v)
+                * (1.0 - smoothstep(0.0, 8.0 * s, inner_d))
+                * clamp(0.5 - body_d, 0.0, 1.0)
+                * top_clip;
+            let sheen_a = bot_sheen * select(0.14, 0.18, light);
+            out = over(vec4<f32>(vec3<f32>(sheen_a), sheen_a), out);
+        }
+
+        let on_active = select(
+            0.0,
+            smoothstep(y_top + 0.5 * s, y_top + 3.0 * s, p.y),
+            glass_on && has_active,
+        );
+        let rim_w = mix(1.0 * s, 1.35 * s, on_active);
         let rim = (1.0 - smoothstep(0.0, rim_w, abs(d_active))) * top_clip;
         let rim_tint = select(vec3<f32>(1.0), vec3<f32>(0.0), light);
-        let rim_a = rim * select(0.11, 0.13, light);
+        let base_rim = select(0.11, 0.13, light);
+        let active_rim = select(
+            mix(0.32, 0.52, smoothstep(0.35, 1.0, active_v)),
+            mix(0.22, 0.30, smoothstep(0.35, 1.0, active_v)),
+            light,
+        );
+        let rim_a = rim * mix(base_rim, active_rim, on_active);
         out = over(vec4<f32>(rim_tint * rim_a, rim_a), out);
         return out;
     }

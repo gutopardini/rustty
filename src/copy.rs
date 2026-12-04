@@ -1323,11 +1323,12 @@ fn detect_ruled_blocks<'a, F>(
             idx = bot_idx + 1;
             continue;
         }
-        // Full-width horizontal dividers (`---` between Markdown sections) typically wrap unindented
-        // prose/headings; require either a compact code rule (<= 32 cols) or indented interior code.
+        // Full-width horizontal dividers (composer borders, status strips, Markdown `<hr>`)
+        // are UI layout separators, never copyable code fences.
+        let full_width_divider = rule_len + 4 >= usize::from(cols);
         let compact_rule = rule_len <= 32 && rule_len * 2 < usize::from(cols);
         let indented_interior = min_interior_indent > rule_col && min_interior_indent != usize::MAX;
-        if !compact_rule && !indented_interior {
+        if full_width_divider || (!compact_rule && !indented_interior) {
             idx += 1;
             continue;
         }
@@ -1338,7 +1339,10 @@ fn detect_ruled_blocks<'a, F>(
         let right = ((max_end + 4).max(rule_col + 24) as u16).min(cols);
         let rect = [left, vis_top, right, vis_bottom];
 
+        let below_live_cursor_footer =
+            cursor.is_some_and(|(_, crow)| vis_top > crow && vis_bottom >= rows.saturating_sub(2));
         let valid = non_empty >= 1
+            && !below_live_cursor_footer
             && vis_bottom.saturating_sub(vis_top) >= 2
             && !is_too_tall_for_card(vis_top, vis_bottom, rows)
             && !rect_contains_cursor(rect, cursor)

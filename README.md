@@ -144,6 +144,7 @@ Planned features and open areas for feedback and contributions:
 
 - **Chrome-style tab & session restore:** reopen recently closed tabs and automatically restore open windows, tabs, custom labels, and working directories after an abrupt close or crash.
 - **NPU scrollback search:** run scrollback search on the Intel NPU once a compiled `RTY1` command buffer graph is integrated.
+- **Voice dictation & local NPU/GPU transcription:** add a top-bar microphone toggle (plus keyboard shortcut) with PipeWire audio capture, a live GPU waveform pill, and local speech-to-text (Whisper on the Intel NPU via OpenVINO, with Vulkan GPU/CPU or configurable backend fallback) that inserts editable text directly into the active AI CLI or shell via bracketed paste.
 
 ## Install
 

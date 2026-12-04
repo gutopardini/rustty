@@ -4099,6 +4099,19 @@ mod tests {
 
         let blocks = term.visible_copy_blocks();
         assert!(blocks.is_empty(), "expected no blocks, got: {blocks:?}");
+
+        // Full-width horizontal dividers around a TUI task/status bar must NOT become a copy card.
+        let mut tui = Term::new(80, 10);
+        let hr = "─".repeat(80);
+        tui.advance(
+            format!(
+                "\r\n\r\n> \r\n{hr}\r\n  • [15:32:30] dnf search intel-npu running\r\n{hr}\r\n? for shortcuts"
+            )
+            .as_bytes(),
+        );
+        tui.advance(b"\x1b[3;3H");
+        let tui_blocks = tui.visible_copy_blocks();
+        assert!(tui_blocks.is_empty(), "expected no footer task card, got: {tui_blocks:?}");
     }
 
     #[test]

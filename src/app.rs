@@ -27,7 +27,7 @@ use crate::dnd::{Dnd, DndEvent};
 use crate::clipboard::{self, Clipboard};
 use crate::color::{self, Theme};
 use crate::confirm::{self, Choice, Dialog};
-use crate::copy::{BlockKind, CopyBlock};
+use crate::copy::{BlockKind, CopyBlock, TranscriptBlock, TranscriptCache};
 use crate::font::{Atlas, Face};
 use crate::gpu::{
     GlassShape, Renderer, GLASS_BAR, GLASS_BLOCK_CARD, GLASS_BUTTON, GLASS_COPY_BUTTON,
@@ -68,6 +68,7 @@ struct PollJob {
 #[derive(Debug)]
 struct PollResult {
     tabs: Vec<(u64, bool, Option<Agent>)>,
+    transcript_blocks: Vec<(Agent, Arc<Vec<TranscriptBlock>>)>,
     captured_limit_persisted: bool,
     fingerprint: Option<limits::Fingerprint>,
 }
@@ -78,13 +79,24 @@ fn start_poll_worker(proxy: EventLoopProxy<Wake>) -> Option<std::sync::mpsc::Syn
         .name("rustty-poll".into())
         .spawn(move || {
             let mut last_screen_capture: Option<(String, u8, Option<u8>)> = None;
+            let mut transcripts = TranscriptCache::default();
             while let Ok(job) = rx.recv() {
                 let mut tabs = Vec::with_capacity(job.tabs.len());
+                let mut seen_agents: Vec<Agent> = Vec::new();
                 for (id, fg_group, shell_pid) in job.tabs {
                     let has_fg_job = fg_group.is_some_and(|group| group > 0 && group != shell_pid);
                     let agent = fg_group.and_then(|group| agent::foreground(group, shell_pid));
+                    if let Some(a) = agent
+                        && !seen_agents.contains(&a)
+                    {
+                        seen_agents.push(a);
+                    }
                     tabs.push((id, has_fg_job, agent));
                 }
+                let transcript_blocks: Vec<(Agent, Arc<Vec<TranscriptBlock>>)> = seen_agents
+                    .into_iter()
+                    .map(|agent| (agent, Arc::new(transcripts.blocks_for_agent(agent))))
+                    .collect();
                 let mut captured_limit_persisted = false;
                 if !job.screen_terms.is_empty() {
                     let now_unix = SystemTime::now()
@@ -116,6 +128,7 @@ fn start_poll_worker(proxy: EventLoopProxy<Wake>) -> Option<std::sync::mpsc::Syn
                 if proxy
                     .send_event(Wake::Poll(PollResult {
                         tabs,
+                        transcript_blocks,
                         captured_limit_persisted,
                         fingerprint,
                     }))
@@ -880,6 +893,8 @@ impl App {
         let mut alerts = Vec::new();
         let active = self.active;
         let window_focused = self.window_focused;
+        let empty_transcript: Arc<Vec<TranscriptBlock>> = Arc::new(Vec::new());
+        let mut active_blocks_updated = false;
         for (id, has_fg_job, agent) in result.tabs {
             let Some(index) = self.tabs.iter().position(|tab| tab.id == id) else {
                 continue;
@@ -888,6 +903,28 @@ impl App {
             if agent != tab.agent {
                 tab.agent = agent;
                 changed = true;
+            }
+            let blocks = agent
+                .and_then(|a| {
+                    result
+                        .transcript_blocks
+                        .iter()
+                        .find(|(ta, _)| *ta == a)
+                        .map(|(_, list)| Arc::clone(list))
+                })
+                .unwrap_or_else(|| Arc::clone(&empty_transcript));
+            if let Ok(mut term) = tab.session.term.try_lock()
+                && term.set_transcript_blocks(blocks)
+                && index == active
+            {
+                self.copy_blocks = term.visible_copy_blocks();
+                if self.copy_hover_card.is_some_and(|i| i >= self.copy_blocks.len()) {
+                    self.copy_hover_card = None;
+                }
+                if self.copy_hover_btn.is_some_and(|i| i >= self.copy_blocks.len()) {
+                    self.copy_hover_btn = None;
+                }
+                active_blocks_updated = true;
             }
             let focused = window_focused && index == active;
             let (status_changed, alert) = tab.activity.on_poll(has_fg_job, focused, now);
@@ -910,9 +947,14 @@ impl App {
         for (index, alert) in alerts {
             self.emit_tab_alert(index, &alert);
         }
-        if changed {
-            self.bar_dirty = true;
-            self.status_anim_dirty = true;
+        if changed || active_blocks_updated {
+            if changed {
+                self.bar_dirty = true;
+                self.status_anim_dirty = true;
+            }
+            if active_blocks_updated {
+                self.blocks_dirty = true;
+            }
             self.redraw();
         }
         let mut refresh_limits = result.captured_limit_persisted;
@@ -3396,7 +3438,12 @@ fn copy_block_layout(
     let grid_y1 = origin.1 + f32::from(grid_rows) * cell.1;
     let (pad_x, pad_y) = match block.kind {
         BlockKind::Boxed | BlockKind::Shaded => (2.0 * s, 1.0 * s),
-        BlockKind::Quoted | BlockKind::Fenced | BlockKind::Ruled | BlockKind::Code => (6.0 * s, 3.0 * s),
+        BlockKind::Transcript
+        | BlockKind::Quoted
+        | BlockKind::Fenced
+        | BlockKind::Ruled
+        | BlockKind::Code
+        | BlockKind::Toned => (6.0 * s, 3.0 * s),
     };
     let x0 = (origin.0 + f32::from(block.rect[0]) * cell.0 - pad_x).max(grid_x0);
     let y0 = (origin.1 + f32::from(block.rect[1]) * cell.1 - pad_y).max(grid_y0);

@@ -6,7 +6,9 @@ use vte::{Params, Perform};
 
 use crate::cell::{Cell, BOLD, DIM, ITALIC, REVERSE, SPACER, UNDERLINE, WIDE};
 use crate::color::{self, Rgb, DEFAULT_BG, DEFAULT_FG};
-use crate::copy::{BlockKind, CopyBlock, LineView, RawLine, detect_blocks, smart_unwrap};
+use crate::copy::{
+    BlockKind, CopyBlock, LineView, RawLine, TranscriptBlock, detect_blocks, smart_unwrap,
+};
 use crate::graphics::{decode_job, DecodeJob, Graphics, Image, Parser, Placement, Prepared, Update};
 
 const MAX_SCROLLBACK: usize = 10_000;
@@ -362,6 +364,7 @@ pub struct Term {
     progress_pending: Option<TermProgress>,
     signal_title: Option<String>,
     clipboard_pending: Option<String>,
+    transcript_blocks: Arc<Vec<TranscriptBlock>>,
     output_seen: bool,
     osc99_draft: Option<Osc99Draft>,
     cols: u16,
@@ -421,6 +424,7 @@ impl Term {
             progress_pending: None,
             signal_title: None,
             clipboard_pending: None,
+            transcript_blocks: Arc::new(Vec::new()),
             output_seen: false,
             osc99_draft: None,
             cols,
@@ -1309,7 +1313,17 @@ impl Term {
         smart_unwrap(&raw_lines, false)
     }
 
-    /// Detects Level-A visually delimited copyable blocks on the current viewport.
+    /// Updates the cached transcript blocks for this tab's active AI agent.
+    /// Returns `true` when the list changed.
+    pub fn set_transcript_blocks(&mut self, blocks: Arc<Vec<TranscriptBlock>>) -> bool {
+        if *self.transcript_blocks == *blocks {
+            return false;
+        }
+        self.transcript_blocks = blocks;
+        true
+    }
+
+    /// Detects visually delimited and transcript-matched copyable blocks on the current viewport.
     pub fn visible_copy_blocks(&self) -> Vec<CopyBlock> {
         let composer = self.codex_composer();
         self.detect_visible_copy_blocks(composer)
@@ -1333,6 +1347,7 @@ impl Term {
             self.default_bg.pack(),
             composer,
             cursor,
+            &self.transcript_blocks,
             |idx| {
                 self.line_at(idx).map(|line| LineView {
                     cells: &line.cells,
@@ -1343,9 +1358,14 @@ impl Term {
     }
 
     /// Extracts clean, clipboard-ready text for a detected [`CopyBlock`].
-    /// Strips borders/fences/quote gutters and applies smart reflow for prose blocks while
-    /// preserving explicit line breaks for code blocks.
+    /// Transcript-matched blocks return the exact original unwrapped text; grid-detected blocks
+    /// strip borders/fences/quote gutters and apply smart reflow for prose.
     pub fn copy_block_text(&self, block: &CopyBlock) -> String {
+        if let Some(idx) = block.transcript_index
+            && let Some(tb) = self.transcript_blocks.get(usize::from(idx))
+        {
+            return tb.content.clone();
+        }
         let (mut start_line, mut end_line) = block.lines;
         if matches!(block.kind, BlockKind::Boxed | BlockKind::Fenced | BlockKind::Ruled) {
             if end_line <= start_line + 1 {
@@ -4168,5 +4188,145 @@ mod tests {
             term.copy_block_text(&blocks[1]),
             "echo \"testando card\"\nprintf \"ok\""
         );
+    }
+
+    #[test]
+    fn matches_claude_plain_fenced_block_via_transcript_and_visual_tone_fallback() {
+        // Exact Claude Code pattern: intro line in default fg, then an unbordered plain fenced
+        // message rendered in a uniform softer fg with indented wrapped lines.
+        let mut term = Term::new(110, 16);
+        term.advance(
+            concat!(
+                "• Segue a mensagem para mandar no Teams.\r\n",
+                "\r\n",
+                "  \x1b[38;2;166;176;192mTurco, atualização da fila de conciliação (VSUS-2174).\x1b[0m\r\n",
+                "\r\n",
+                "  \x1b[38;2;166;176;192m1. Juliana: cobrança duplicada.\x1b[0m\r\n",
+                "     \x1b[38;2;166;176;192mNesses três casos, a Pagar.me tentou cancelar a cobrança e falhou. Só o suporte da\x1b[0m\r\n",
+                "  \x1b[38;2;166;176;192mPagar.me consegue estornar.\x1b[0m\r\n",
+                "\r\n",
+                "  \x1b[38;2;166;176;192mVocê consegue abrir o chamado? Se não for com você, me diz quem faz.\x1b[0m\r\n",
+                "\r\n",
+                "\x1b[2mCooked for 18s · done 10:56 AM\x1b[0m\r\n",
+            )
+            .as_bytes(),
+        );
+
+        // 1. Even WITHOUT any transcript JSONL, visual toned-block detection wraps the exact
+        // message (excluding intro and footer) and smart-unwraps the wrapped indented line.
+        let toned = term.visible_copy_blocks();
+        assert_eq!(toned.len(), 1, "toned blocks: {toned:?}");
+        assert_eq!(toned[0].kind, BlockKind::Toned);
+        assert_eq!(toned[0].rect[1], 2);
+        assert_eq!(toned[0].rect[3], 9);
+        assert!(
+            term.copy_block_text(&toned[0])
+                .contains("Só o suporte da Pagar.me consegue estornar."),
+            "got: {}",
+            term.copy_block_text(&toned[0])
+        );
+
+        // 2. WITH a Claude JSONL transcript entry, BlockKind::Transcript matches with highest
+        // priority and returns the exact original unwrapped Markdown block.
+        let jsonl = r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Segue a mensagem.\n\n```\nTurco, atualização da fila de conciliação (VSUS-2174).\n\n1. Juliana: cobrança duplicada.\n   Nesses três casos, a Pagar.me tentou cancelar a cobrança e falhou. Só o suporte da Pagar.me consegue estornar.\n\nVocê consegue abrir o chamado? Se não for com você, me diz quem faz.\n```"}]}}"#;
+        let parsed = crate::copy::parse_transcript_jsonl_blocks(jsonl);
+        assert_eq!(parsed.len(), 1);
+        assert!(term.set_transcript_blocks(Arc::new(parsed)));
+
+        let matched = term.visible_copy_blocks();
+        assert_eq!(matched.len(), 1, "matched blocks: {matched:?}");
+        assert_eq!(matched[0].kind, BlockKind::Transcript);
+        assert_eq!(matched[0].rect[1], 2);
+        assert_eq!(matched[0].rect[3], 9);
+        assert_eq!(
+            term.copy_block_text(&matched[0]),
+            concat!(
+                "Turco, atualização da fila de conciliação (VSUS-2174).\n\n",
+                "1. Juliana: cobrança duplicada.\n",
+                "   Nesses três casos, a Pagar.me tentou cancelar a cobrança e falhou. Só o suporte da Pagar.me consegue estornar.\n\n",
+                "Você consegue abrir o chamado? Se não for com você, me diz quem faz."
+            )
+        );
+    }
+
+    #[test]
+    fn matches_codex_untagged_fenced_block_with_short_greeting_and_closing() {
+        let mut term = Term::new(60, 14);
+        // Simulate Codex rendering a plain untagged fenced block wrapped onto narrower terminal rows
+        // with zero borders, zero background, and default fg color.
+        term.advance(
+            concat!(
+                "• Segue a mensagem pronta:\r\n",
+                "\r\n",
+                "  Pessoal, bom dia!\r\n",
+                "\r\n",
+                "  Concluí a análise do problema reportado e identifiquei a\r\n",
+                "  causa da divergência.\r\n",
+                "\r\n",
+                "  A correção já foi implementada e validada em ambiente de\r\n",
+                "  desenvolvimento.\r\n",
+                "\r\n",
+                "  Obrigado!\r\n",
+            )
+            .as_bytes(),
+        );
+        let codex_jsonl = r#"{"type":"event_msg","payload":{"type":"task_complete","last_agent_message":"Segue a mensagem pronta:\n\n```\nPessoal, bom dia!\n\nConcluí a análise do problema reportado e identifiquei a causa da divergência.\n\nA correção já foi implementada e validada em ambiente de desenvolvimento.\n\nObrigado!\n```"}}"#;
+        let parsed = crate::copy::parse_transcript_jsonl_blocks(codex_jsonl);
+        assert_eq!(parsed.len(), 1);
+        assert!(!parsed[0].is_code);
+        assert!(term.set_transcript_blocks(Arc::new(parsed)));
+
+        let blocks = term.visible_copy_blocks();
+        assert_eq!(blocks.len(), 1, "blocks: {blocks:?}");
+        assert_eq!(blocks[0].kind, BlockKind::Transcript);
+        assert_eq!(blocks[0].rect[1], 2);
+        assert_eq!(blocks[0].rect[3], 11);
+        assert_eq!(
+            term.copy_block_text(&blocks[0]),
+            concat!(
+                "Pessoal, bom dia!\n\n",
+                "Concluí a análise do problema reportado e identifiquei a causa da divergência.\n\n",
+                "A correção já foi implementada e validada em ambiente de desenvolvimento.\n\n",
+                "Obrigado!"
+            )
+        );
+    }
+
+    #[test]
+    fn matches_codex_plain_multiline_reply_without_fences_or_quotes() {
+        let mut term = Term::new(110, 16);
+        // Exact Codex screen output from a plain reply (no backticks, no quotes, emojis absent
+        // in font, `• ` prefix on line 0).
+        term.advance(
+            concat!(
+                "• Olá, pessoal. Todos\r\n",
+                "\r\n",
+                "  PR aguardando review — ajusta [funcionalidade] para corrigir [problema] e permitir [resultado esperado].\r\n",
+                "\r\n",
+                "    [Chave da task] · [Título da task]\r\n",
+                "    [Componente]: [repositório] — PR [número]\r\n",
+                "    Task: [chave da task]\r\n",
+                "\r\n",
+                "  Links:\r\n",
+                "\r\n",
+                "  • PR: [link completo da PR]\r\n",
+                "  • Task: [link completo da task]\r\n",
+            )
+            .as_bytes(),
+        );
+        let codex_jsonl = r#"{"type":"event_msg","payload":{"type":"task_complete","last_agent_message":"Olá, pessoal. Todos\n\nPR aguardando review — ajusta [funcionalidade] para corrigir [problema] e permitir [resultado esperado].\n\n🔍 [Chave da task] · [Título da task]  \n🔗 [Componente]: [repositório] — PR [número]  \n📋 Task: [chave da task]\n\nLinks:\n\n• PR: [link completo da PR]  \n• Task: [link completo da task]"}}"#;
+        let parsed = crate::copy::parse_transcript_jsonl_blocks(codex_jsonl);
+        assert_eq!(parsed.len(), 1);
+        assert!(term.set_transcript_blocks(Arc::new(parsed)));
+
+        let blocks = term.visible_copy_blocks();
+        assert_eq!(blocks.len(), 1, "blocks: {blocks:?}");
+        assert_eq!(blocks[0].kind, BlockKind::Transcript);
+        assert_eq!(blocks[0].rect[1], 0);
+        assert_eq!(blocks[0].rect[3], 12);
+        let copied = term.copy_block_text(&blocks[0]);
+        assert!(copied.starts_with("Olá, pessoal. Todos\n\nPR aguardando review"));
+        assert!(copied.contains("🔍 [Chave da task]"));
+        assert!(copied.ends_with("• Task: [link completo da task]"));
     }
 }

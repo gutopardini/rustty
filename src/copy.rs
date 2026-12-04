@@ -8,9 +8,16 @@
 //!    fenced code blocks, shaded background cards, and Markdown blockquotes) so the renderer
 //!    can wrap them in a rounded card with a one-click Copy button.
 
+use std::collections::HashMap;
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use unicode_width::UnicodeWidthChar;
 
-use crate::cell::{Cell, SPACER, WIDE};
+use crate::agent::Agent;
+use crate::cell::{Cell, DIM, SPACER, WIDE};
 
 /// Maximum number of visible copy cards emitted per frame.
 pub const MAX_COPY_BLOCKS: usize = 16;
@@ -18,13 +25,18 @@ pub const MAX_COPY_BLOCKS: usize = 16;
 /// Maximum lines scanned above or below the viewport to capture a partially scrolled block.
 pub const BLOCK_SCAN_LIMIT: usize = 128;
 
+const TRANSCRIPT_TAIL_BYTES: u64 = 192 * 1024;
+const MAX_TRANSCRIPT_BLOCKS: usize = 24;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BlockKind {
+    /// Exact fenced/quoted block matched against the active local AI session transcript.
+    Transcript,
     /// Box-bordered container (`╭─╮` / `┌─┐` / `╔═╗` … `╰─╯` / `└─┘` / `╚═╝`).
     Boxed,
     /// Distinct non-default background card (code block or highlighted message card).
     Shaded,
-    /// Markdown blockquote / callout (`│ `, `┃ `, `▎ `, `▏ `, `▍ `).
+    /// Markdown blockquote / callout (`│ `, `┃ `, `▎ `, `▏ `, `▍ `, `| `).
     Quoted,
     /// Literal fenced block (` ```lang ` … ` ``` `).
     Fenced,
@@ -34,6 +46,24 @@ pub enum BlockKind {
     /// Indented syntax-highlighted code block (distinct non-default syntax colors, bounded by
     /// blank lines or unindented prose), as rendered by `agy`, Claude Code, and Codex.
     Code,
+    /// Indented uniform non-default-tone block (e.g. Claude Code plain fenced text block).
+    Toned,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TranscriptBlock {
+    /// Original unwrapped text inside the Markdown fenced block or blockquote.
+    pub content: String,
+    /// True for code blocks; false for prose/text/message blocks.
+    pub is_code: bool,
+    /// Normalized leading signature of the first non-empty line (no whitespace, lowercase).
+    pub first_sig: String,
+    /// Normalized leading signature across the start of the block (handles short lines like `"Bom dia!"`).
+    pub head_sig: String,
+    /// Normalized trailing signature of the last non-empty line (no whitespace, lowercase).
+    pub last_sig: String,
+    /// Normalized trailing signature across the end of the block (handles short lines like `"Obrigado!"` / `"}"`).
+    pub tail_sig: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -48,6 +78,8 @@ pub struct CopyBlock {
     /// True for code blocks (preserve explicit line breaks; only join soft-wraps and strip chrome).
     /// False for prose/quote blocks (apply smart hard-wrap reflow for chat/Teams).
     pub is_code: bool,
+    /// Index into `Term`'s cached `TranscriptBlock` list when matched via `BlockKind::Transcript`.
+    pub transcript_index: Option<u16>,
 }
 
 /// One visual row prepared for [`smart_unwrap`].
@@ -407,9 +439,11 @@ fn should_join_hard_wrap(
         return false;
     }
 
-    // Continuation lines must match the paragraph indent or active hanging-list indent.
+    // Continuation lines match the paragraph indent, active hanging-list indent, or drop back
+    // to the outer block margin after an indented first line hits the wrap edge.
     let indent_ok = next.indent == cur.indent
         || next.indent == active_body_indent
+        || next.indent < cur.indent
         || (cur.partial_start && next.indent <= cur.indent + 4);
     if !indent_ok {
         return false;
@@ -680,6 +714,7 @@ pub fn detect_blocks<'a, F>(
     default_bg: u32,
     composer: Option<[u16; 4]>,
     cursor: Option<(u16, u16)>,
+    transcript_blocks: &[TranscriptBlock],
     get_line: F,
 ) -> Vec<CopyBlock>
 where
@@ -691,6 +726,21 @@ where
     let vis_end = (vis_start + usize::from(rows)).min(total_lines);
     let mut blocks: Vec<CopyBlock> = Vec::new();
 
+    if !transcript_blocks.is_empty() {
+        detect_transcript_blocks(
+            vis_start,
+            vis_end,
+            total_lines,
+            abs_base,
+            cols,
+            rows,
+            composer,
+            cursor,
+            transcript_blocks,
+            &get_line,
+            &mut blocks,
+        );
+    }
     detect_fenced_blocks(
         vis_start,
         vis_end,
@@ -754,6 +804,20 @@ where
         &mut blocks,
     );
     detect_syntax_code_blocks(
+        vis_start,
+        vis_end,
+        total_lines,
+        abs_base,
+        cols,
+        rows,
+        default_fg,
+        default_bg,
+        composer,
+        cursor,
+        &get_line,
+        &mut blocks,
+    );
+    detect_toned_blocks(
         vis_start,
         vis_end,
         total_lines,
@@ -1076,6 +1140,7 @@ fn detect_boxed_blocks<'a, F>(
                 inner_cols: ((left + 1) as u16, (right - 1) as u16),
                 kind: BlockKind::Boxed,
                 is_code,
+                transcript_index: None,
             });
         }
         idx = bot_idx + 1;
@@ -1179,6 +1244,7 @@ fn detect_fenced_blocks<'a, F>(
                 inner_cols: (0, cols),
                 kind: BlockKind::Fenced,
                 is_code,
+                transcript_index: None,
             });
         }
         idx = bot_idx + 1;
@@ -1288,6 +1354,7 @@ fn detect_ruled_blocks<'a, F>(
                 inner_cols: (0, cols),
                 kind: BlockKind::Ruled,
                 is_code,
+                transcript_index: None,
             });
             idx = bot_idx + 1;
         } else {
@@ -1466,6 +1533,7 @@ fn detect_shaded_blocks<'a, F>(
             inner_cols: (left as u16, (right as u16).min(cols)),
             kind: BlockKind::Shaded,
             is_code,
+            transcript_index: None,
         });
         row = next_row;
     }
@@ -1610,6 +1678,7 @@ fn detect_quoted_blocks<'a, F>(
                 inner_cols: (0, cols),
                 kind: BlockKind::Quoted,
                 is_code: false,
+                transcript_index: None,
             });
         }
         row = next_row;
@@ -1805,10 +1874,788 @@ fn detect_syntax_code_blocks<'a, F>(
                 inner_cols: (0, cols),
                 kind: BlockKind::Code,
                 is_code: true,
+                transcript_index: None,
             });
         }
         row = next_row;
     }
+}
+
+/// Visual fallback for plain untagged code/message blocks (e.g. Claude Code / Codex fenced
+/// text blocks rendered without borders or background, using a uniform muted/distinct tone).
+fn uniform_non_default_tone(
+    cells: &[Cell],
+    default_fg: u32,
+    default_bg: u32,
+) -> Option<(usize, usize, (u32, bool))> {
+    let (start, end) = content_bounds(cells, 0, cells.len())?;
+    if start < 2 || start > 12 {
+        return None;
+    }
+    if cells[start..end].iter().any(|c| c.bg != default_bg) {
+        return None;
+    }
+    let text = line_slice_text(cells, start, end);
+    let trimmed = text.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with("❯ ")
+        || trimmed.starts_with("› ")
+        || matches!(trimmed.chars().next(), Some('⚠' | '△' | '▲' | '◦' | '●' | '⏺' | '▸' | '⎿'))
+    {
+        return None;
+    }
+    let mut tone_counts: Vec<((u32, bool), usize)> = Vec::new();
+    let mut total = 0usize;
+    for cell in &cells[start..end] {
+        if is_blank_cell(*cell) {
+            continue;
+        }
+        total += 1;
+        let tone = (cell.fg, (cell.flags & DIM) != 0);
+        if let Some(entry) = tone_counts.iter_mut().find(|(t, _)| *t == tone) {
+            entry.1 += 1;
+        } else if tone_counts.len() < 4 {
+            tone_counts.push((tone, 1));
+        }
+    }
+    if total == 0 {
+        return None;
+    }
+    let &(dominant_tone, count) = tone_counts.iter().max_by_key(|(_, c)| *c)?;
+    // Require a uniform tone distinct from plain `(default_fg, false)`.
+    if dominant_tone == (default_fg, false) || count * 10 < total * 9 {
+        return None;
+    }
+    Some((start, end, dominant_tone))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn detect_toned_blocks<'a, F>(
+    vis_start: usize,
+    vis_end: usize,
+    total_lines: usize,
+    abs_base: u64,
+    cols: u16,
+    rows: u16,
+    default_fg: u32,
+    default_bg: u32,
+    composer: Option<[u16; 4]>,
+    cursor: Option<(u16, u16)>,
+    get_line: &F,
+    out: &mut Vec<CopyBlock>,
+) where
+    F: Fn(usize) -> Option<LineView<'a>>,
+{
+    let mut row = 0usize;
+    let vis_rows = vis_end.saturating_sub(vis_start);
+    while row < vis_rows {
+        let idx = vis_start + row;
+        let Some(view) = get_line(idx) else {
+            row += 1;
+            continue;
+        };
+        let Some((_, _, tone)) = uniform_non_default_tone(view.cells, default_fg, default_bg) else {
+            row += 1;
+            continue;
+        };
+
+        let matches_tone = |cells: &[Cell]| -> bool {
+            uniform_non_default_tone(cells, default_fg, default_bg)
+                .is_some_and(|(_, _, t)| t == tone)
+        };
+
+        let mut abs_top = idx;
+        let min_top = idx.saturating_sub(BLOCK_SCAN_LIMIT);
+        while abs_top > min_top {
+            let Some(prev) = get_line(abs_top - 1) else { break };
+            if matches_tone(prev.cells) {
+                abs_top -= 1;
+            } else if content_bounds(prev.cells, 0, prev.cells.len()).is_none()
+                && abs_top >= min_top + 2
+                && get_line(abs_top - 2).is_some_and(|p2| matches_tone(p2.cells))
+            {
+                abs_top -= 2;
+            } else {
+                break;
+            }
+        }
+        let mut abs_bot = idx;
+        let max_bot = (idx + BLOCK_SCAN_LIMIT).min(total_lines.saturating_sub(1));
+        while abs_bot < max_bot {
+            let Some(next) = get_line(abs_bot + 1) else { break };
+            if matches_tone(next.cells) {
+                abs_bot += 1;
+            } else if content_bounds(next.cells, 0, next.cells.len()).is_none()
+                && abs_bot + 2 <= max_bot
+                && get_line(abs_bot + 2).is_some_and(|n2| matches_tone(n2.cells))
+            {
+                abs_bot += 2;
+            } else {
+                break;
+            }
+        }
+
+        let vis_top = abs_top.saturating_sub(vis_start) as u16;
+        let vis_bottom = ((abs_bot + 1).min(vis_end).saturating_sub(vis_start)) as u16;
+        let next_row = usize::from(vis_bottom).max(row + 1);
+
+        let blank_above = abs_top == 0
+            || get_line(abs_top - 1)
+                .is_none_or(|v| content_bounds(v.cells, 0, v.cells.len()).is_none());
+        let blank_below = abs_bot + 1 >= total_lines
+            || get_line(abs_bot + 1)
+                .is_none_or(|v| content_bounds(v.cells, 0, v.cells.len()).is_none());
+        if !blank_above || !blank_below {
+            row = next_row;
+            continue;
+        }
+
+        let mut non_empty = 0usize;
+        let mut min_left = usize::MAX;
+        let mut max_end = 0usize;
+        for cur in abs_top..=abs_bot {
+            if let Some(v) = get_line(cur) {
+                if let Some((start, end)) = content_bounds(v.cells, 0, v.cells.len()) {
+                    non_empty += 1;
+                    min_left = min_left.min(start);
+                    max_end = max_end.max(end);
+                }
+            }
+        }
+        if non_empty < 2 || min_left == usize::MAX {
+            row = next_row;
+            continue;
+        }
+        let left = min_left.saturating_sub(1) as u16;
+        let right = ((max_end + 6).max(usize::from(left) + 28) as u16).min(cols);
+        let rect = [left, vis_top, right, vis_bottom];
+
+        let valid = vis_bottom.saturating_sub(vis_top) >= 2
+            && !is_too_tall_for_card(vis_top, vis_bottom, rows)
+            && !rect_contains_cursor(rect, cursor)
+            && composer.is_none_or(|c| !rects_overlap(rect, c))
+            && !overlaps_any(rect, out);
+
+        if valid {
+            let is_code = looks_like_code_cells(abs_top, abs_bot, 0, usize::from(cols), get_line);
+            out.push(CopyBlock {
+                rect,
+                lines: (abs_base + abs_top as u64, abs_base + abs_bot as u64),
+                inner_cols: (0, cols),
+                kind: BlockKind::Toned,
+                is_code,
+                transcript_index: None,
+            });
+        }
+        row = next_row;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Local AI session transcript matching (Claude, Codex, Antigravity, Cursor)
+// ---------------------------------------------------------------------------
+
+fn normalize_sig(text: &str) -> String {
+    let mut s = text.trim();
+    for prefix in [
+        "│ ", "| ", "┃ ", "▎ ", "▏ ", "▍ ", "> ", "• ", "● ", "⏺ ", "- ", "* ",
+    ] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            s = rest.trim_start();
+            break;
+        }
+    }
+    if let Some(inner) = s.strip_prefix('│').and_then(|rest| rest.strip_suffix('│')) {
+        s = inner;
+    }
+    s.chars()
+        .filter(|ch| {
+            ch.is_alphanumeric()
+                || matches!(
+                    ch,
+                    '.' | ',' | ':' | ';' | '!' | '?' | '-' | '_' | '/' | '(' | ')' | '[' | ']'
+                )
+        })
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+fn head_sig(line: &str) -> String {
+    normalize_sig(line).chars().take(32).collect()
+}
+
+fn tail_sig(line: &str) -> String {
+    let norm = normalize_sig(line);
+    let chars: Vec<char> = norm.chars().collect();
+    let start = chars.len().saturating_sub(32);
+    chars[start..].iter().collect()
+}
+
+fn concat_norms_forward(norms: &[String], start: usize, min_chars: usize) -> String {
+    let mut out = String::new();
+    let mut chars = 0usize;
+    for s in norms.iter().skip(start).take(8) {
+        if s.is_empty() {
+            continue;
+        }
+        out.push_str(s);
+        chars += s.chars().count();
+        if chars >= min_chars {
+            break;
+        }
+    }
+    out
+}
+
+fn concat_norms_backward(norms: &[String], start: usize, end: usize, min_chars: usize) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    let mut chars = 0usize;
+    let lo = end.saturating_sub(7).max(start);
+    for s in norms[lo..=end].iter().rev() {
+        if s.is_empty() {
+            continue;
+        }
+        parts.push(s.as_str());
+        chars += s.chars().count();
+        if chars >= min_chars {
+            break;
+        }
+    }
+    let mut out = String::new();
+    for part in parts.into_iter().rev() {
+        out.push_str(part);
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn detect_transcript_blocks<'a, F>(
+    vis_start: usize,
+    vis_end: usize,
+    total_lines: usize,
+    abs_base: u64,
+    cols: u16,
+    rows: u16,
+    composer: Option<[u16; 4]>,
+    cursor: Option<(u16, u16)>,
+    transcript_blocks: &[TranscriptBlock],
+    get_line: &F,
+    out: &mut Vec<CopyBlock>,
+) where
+    F: Fn(usize) -> Option<LineView<'a>>,
+{
+    let scan_lo = vis_start.saturating_sub(BLOCK_SCAN_LIMIT);
+    let scan_hi = (vis_end + BLOCK_SCAN_LIMIT).min(total_lines);
+    if scan_hi <= scan_lo {
+        return;
+    }
+    let count = scan_hi - scan_lo;
+    let mut norms: Vec<String> = Vec::with_capacity(count);
+    for idx in scan_lo..scan_hi {
+        let s = get_line(idx)
+            .map(|v| normalize_sig(&line_slice_text(v.cells, 0, v.cells.len())))
+            .unwrap_or_default();
+        norms.push(s);
+    }
+
+    for (tb_idx, tb) in transcript_blocks.iter().enumerate() {
+        let head_len = tb.head_sig.chars().count();
+        let tail_len = tb.tail_sig.chars().count();
+        if tb.first_sig.is_empty() || tb.last_sig.is_empty() || head_len < 10 || tail_len < 10 {
+            continue;
+        }
+        let mut matched: Option<(usize, usize)> = None;
+        // Prefer the most recent matching occurrence on screen.
+        for start_rel in (0..count).rev() {
+            let abs_start = scan_lo + start_rel;
+            if abs_start >= vis_end || norms[start_rel].is_empty() {
+                continue;
+            }
+            let first_ok = norms[start_rel].starts_with(&tb.first_sig)
+                || tb.first_sig.starts_with(&norms[start_rel]);
+            if !first_ok {
+                continue;
+            }
+            let combined_head = concat_norms_forward(&norms, start_rel, head_len);
+            if !combined_head.starts_with(&tb.head_sig) {
+                continue;
+            }
+            let max_end_rel = (start_rel + BLOCK_SCAN_LIMIT).min(count - 1);
+            for end_rel in start_rel..=max_end_rel {
+                if norms[end_rel].is_empty() {
+                    continue;
+                }
+                let last_ok = norms[end_rel].ends_with(&tb.last_sig)
+                    || tb.last_sig.ends_with(&norms[end_rel]);
+                if !last_ok {
+                    continue;
+                }
+                let combined_tail = concat_norms_backward(&norms, start_rel, end_rel, tail_len);
+                if combined_tail.ends_with(&tb.tail_sig) {
+                    let abs_end = scan_lo + end_rel;
+                    if abs_end >= vis_start {
+                        matched = Some((abs_start, abs_end));
+                    }
+                    break;
+                }
+            }
+            if matched.is_some() {
+                break;
+            }
+        }
+        let Some((abs_top, abs_bot)) = matched else {
+            continue;
+        };
+        let vis_top = abs_top.saturating_sub(vis_start) as u16;
+        let vis_bottom = ((abs_bot + 1).min(vis_end).saturating_sub(vis_start)) as u16;
+        if vis_bottom <= vis_top {
+            continue;
+        }
+        // Compute tight horizontal bounds across visible rows of the matched block.
+        let mut min_left = usize::MAX;
+        let mut max_end = 0usize;
+        let v_lo = abs_top.max(vis_start);
+        let v_hi = abs_bot.min(vis_end.saturating_sub(1));
+        for cur in v_lo..=v_hi {
+            if let Some(v) = get_line(cur) {
+                if let Some((start, end)) = content_bounds(v.cells, 0, v.cells.len()) {
+                    min_left = min_left.min(start);
+                    max_end = max_end.max(end);
+                }
+            }
+        }
+        if min_left == usize::MAX {
+            continue;
+        }
+        let left = min_left.saturating_sub(1) as u16;
+        let right = ((max_end + 6).max(usize::from(left) + 28) as u16).min(cols);
+        let rect = [left, vis_top, right, vis_bottom];
+
+        // Allow tall messages up to 92% of viewport height for exact transcript matches.
+        let too_tall = rows >= 12
+            && usize::from(vis_bottom.saturating_sub(vis_top)) * 100 >= usize::from(rows) * 92;
+        if too_tall
+            || rect_contains_cursor(rect, cursor)
+            || composer.is_some_and(|c| rects_overlap(rect, c))
+            || overlaps_any(rect, out)
+        {
+            continue;
+        }
+        out.push(CopyBlock {
+            rect,
+            lines: (abs_base + abs_top as u64, abs_base + abs_bot as u64),
+            inner_cols: (0, cols),
+            kind: BlockKind::Transcript,
+            is_code: tb.is_code,
+            transcript_index: Some(tb_idx as u16),
+        });
+    }
+}
+
+/// Extracts fenced blocks (```` ```lang ... ``` ````) and blockquotes (`> ...`) from a Markdown
+/// reply. When a reply contains neither and is a clean multi-line message (e.g. a drafted Teams
+/// message from Codex or Claude without backticks), the reply itself is emitted as a copy block.
+pub fn extract_markdown_blocks(markdown: &str, out: &mut Vec<TranscriptBlock>) {
+    let before = out.len();
+    let lines: Vec<&str> = markdown.lines().collect();
+    let mut i = 0;
+    while i < lines.len() {
+        let trimmed = lines[i].trim_start();
+        if trimmed.starts_with("```") {
+            let lang = trimmed.trim_start_matches('`').trim().to_ascii_lowercase();
+            if !lang.contains('`') {
+                let start = i + 1;
+                let mut end = None;
+                let mut j = start;
+                while j < lines.len() {
+                    let t = lines[j].trim();
+                    if t.len() >= 3 && t.bytes().all(|b| b == b'`') {
+                        end = Some(j);
+                        break;
+                    }
+                    j += 1;
+                }
+                if let Some(close) = end {
+                    let body = lines[start..close].join("\n");
+                    let body = body.trim_matches('\n').to_string();
+                    let is_code = classify_lang_tag(&lang).unwrap_or(!lang.is_empty());
+                    push_transcript_block(body, is_code, out);
+                    i = close + 1;
+                    continue;
+                }
+            }
+        }
+        if trimmed.starts_with("> ") || trimmed == ">" {
+            let start = i;
+            while i < lines.len() {
+                let t = lines[i].trim_start();
+                if t.starts_with("> ") || t == ">" {
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            let body = lines[start..i]
+                .iter()
+                .map(|l| {
+                    let t = l.trim_start();
+                    t.strip_prefix("> ").unwrap_or_else(|| t.strip_prefix('>').unwrap_or(t))
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+                .trim_matches('\n')
+                .to_string();
+            push_transcript_block(body, false, out);
+            continue;
+        }
+        i += 1;
+    }
+
+    // Whole-message fallback: if the assistant drafted a multi-line message directly without
+    // fences or blockquotes (common in Codex and Claude), emit the full reply cleanly.
+    if out.len() == before {
+        let non_empty_count = lines.iter().filter(|l| !l.trim().is_empty()).count();
+        if non_empty_count >= 2 && lines.len() <= 45 {
+            let cleaned = lines
+                .iter()
+                .map(|l| l.trim_end())
+                .collect::<Vec<_>>()
+                .join("\n")
+                .trim_matches('\n')
+                .to_string();
+            if cleaned.chars().count() >= 40 {
+                push_transcript_block(cleaned, false, out);
+            }
+        }
+    }
+}
+
+fn push_transcript_block(content: String, is_code: bool, out: &mut Vec<TranscriptBlock>) {
+    let non_empty: Vec<&str> = content.lines().filter(|l| !l.trim().is_empty()).collect();
+    let (Some(&first_line), Some(&last_line)) = (non_empty.first(), non_empty.last()) else {
+        return;
+    };
+    let first_sig = head_sig(first_line);
+    let last_sig = tail_sig(last_line);
+    let mut head_combined = String::new();
+    for line in &non_empty {
+        head_combined.push_str(&normalize_sig(line));
+        if head_combined.chars().count() >= 32 {
+            break;
+        }
+    }
+    let head_sig: String = head_combined.chars().take(32).collect();
+    let mut tail_parts: Vec<String> = Vec::new();
+    let mut tail_chars = 0usize;
+    for line in non_empty.iter().rev() {
+        let norm = normalize_sig(line);
+        tail_chars += norm.chars().count();
+        tail_parts.push(norm);
+        if tail_chars >= 32 {
+            break;
+        }
+    }
+    let mut tail_combined = String::new();
+    for part in tail_parts.into_iter().rev() {
+        tail_combined.push_str(&part);
+    }
+    let tail_vec: Vec<char> = tail_combined.chars().collect();
+    let tail_start = tail_vec.len().saturating_sub(32);
+    let tail_sig: String = tail_vec[tail_start..].iter().collect();
+
+    if first_sig.is_empty() || last_sig.is_empty() || head_sig.chars().count() < 10 || tail_sig.chars().count() < 10 {
+        return;
+    }
+    if out.iter().any(|b| b.head_sig == head_sig && b.tail_sig == tail_sig) {
+        return;
+    }
+    out.push(TranscriptBlock {
+        content,
+        is_code,
+        first_sig,
+        head_sig,
+        last_sig,
+        tail_sig,
+    });
+}
+
+/// Extracts recent Markdown fenced, quoted, or plain multi-line blocks from assistant entries
+/// in a JSONL transcript tail.
+pub fn parse_transcript_jsonl_blocks(text: &str) -> Vec<TranscriptBlock> {
+    let mut blocks = Vec::new();
+    let mut assistant_lines_seen = 0usize;
+    for line in text.lines().rev() {
+        if blocks.len() >= MAX_TRANSCRIPT_BLOCKS || assistant_lines_seen >= 24 {
+            break;
+        }
+        let is_assistant = line.contains("\"last_agent_message\"")
+            || line.contains("\"type\":\"assistant\"")
+            || line.contains("\"role\":\"model\"")
+            || (line.contains("\"role\":\"assistant\"")
+                && !line.contains("\"type\":\"user\"")
+                && !line.contains("\"type\":\"attachment\""));
+        if !is_assistant {
+            continue;
+        }
+        if !line.contains("```") && !line.contains("\\n") {
+            continue;
+        }
+        assistant_lines_seen += 1;
+        for field in extract_json_text_fields(line) {
+            extract_markdown_blocks(&field, &mut blocks);
+            if blocks.len() >= MAX_TRANSCRIPT_BLOCKS {
+                break;
+            }
+        }
+    }
+    blocks
+}
+
+fn extract_json_text_fields(line: &str) -> Vec<String> {
+    let mut results = Vec::new();
+    let bytes = line.as_bytes();
+    let mut pos = 0;
+    while pos < bytes.len() {
+        let rest = &line[pos..];
+        let candidates = [
+            (rest.find("\"text\""), 6),
+            (rest.find("\"message\""), 9),
+            (rest.find("\"last_agent_message\""), 20),
+        ];
+        let Some((rel, key_len)) = candidates
+            .into_iter()
+            .filter_map(|(pos_opt, len)| pos_opt.map(|p| (p, len)))
+            .min_by_key(|(p, _)| *p)
+        else {
+            break;
+        };
+        let mut cursor = pos + rel + key_len;
+        while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+            cursor += 1;
+        }
+        if cursor >= bytes.len() || bytes[cursor] != b':' {
+            pos = pos + rel + key_len;
+            continue;
+        }
+        cursor += 1;
+        while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+            cursor += 1;
+        }
+        if cursor >= bytes.len() || bytes[cursor] != b'"' {
+            pos = cursor;
+            continue;
+        }
+        if let Some((unescaped, end)) = parse_json_string(line, cursor) {
+            if unescaped.contains("```") || unescaped.contains('\n') {
+                results.push(unescaped);
+            }
+            pos = end;
+        } else {
+            pos = cursor + 1;
+        }
+    }
+    results
+}
+
+fn parse_json_string(src: &str, quote_pos: usize) -> Option<(String, usize)> {
+    let bytes = src.as_bytes();
+    if bytes.get(quote_pos) != Some(&b'"') {
+        return None;
+    }
+    let mut out = String::new();
+    let mut i = quote_pos + 1;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => return Some((out, i + 1)),
+            b'\\' => {
+                i += 1;
+                let esc = *bytes.get(i)?;
+                match esc {
+                    b'"' => out.push('"'),
+                    b'\\' => out.push('\\'),
+                    b'/' => out.push('/'),
+                    b'n' => out.push('\n'),
+                    b'r' => out.push('\r'),
+                    b't' => out.push('\t'),
+                    b'b' => out.push('\u{0008}'),
+                    b'f' => out.push('\u{000c}'),
+                    b'u' => {
+                        let hex = src.get(i + 1..i + 5)?;
+                        let code = u16::from_str_radix(hex, 16).ok()?;
+                        i += 4;
+                        if (0xD800..=0xDBFF).contains(&code) {
+                            if bytes.get(i + 1) == Some(&b'\\') && bytes.get(i + 2) == Some(&b'u') {
+                                if let Some(low_hex) = src.get(i + 3..i + 7)
+                                    && let Ok(low) = u16::from_str_radix(low_hex, 16)
+                                    && (0xDC00..=0xDFFF).contains(&low)
+                                {
+                                    let combined = 0x10000
+                                        + (((u32::from(code) - 0xD800) << 10)
+                                            | (u32::from(low) - 0xDC00));
+                                    if let Some(ch) = char::from_u32(combined) {
+                                        out.push(ch);
+                                    }
+                                    i += 6;
+                                }
+                            }
+                        } else if let Some(ch) = char::from_u32(u32::from(code)) {
+                            out.push(ch);
+                        }
+                    }
+                    other => out.push(other as char),
+                }
+                i += 1;
+            }
+            _ => {
+                let ch = src[i..].chars().next()?;
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+    }
+    None
+}
+
+/// Caches parsed transcript blocks by `(path, mtime, len)` so background polls do zero disk I/O
+/// when session JSONL files have not changed.
+#[derive(Default)]
+pub struct TranscriptCache {
+    files: HashMap<PathBuf, ((SystemTime, u64), Vec<TranscriptBlock>)>,
+}
+
+impl TranscriptCache {
+    pub fn blocks_for_agent(&mut self, agent: Agent) -> Vec<TranscriptBlock> {
+        let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
+            return Vec::new();
+        };
+        let paths = recent_agent_files(&home, agent, 3);
+        let mut combined = Vec::new();
+        for path in paths {
+            let Ok(meta) = std::fs::metadata(&path) else { continue };
+            let stamp = (meta.modified().unwrap_or(UNIX_EPOCH), meta.len());
+            let cached = match self.files.get(&path) {
+                Some((prev_stamp, blocks)) if *prev_stamp == stamp => blocks.clone(),
+                _ => {
+                    let parsed = read_tail(&path)
+                        .map(|tail| parse_transcript_jsonl_blocks(&tail))
+                        .unwrap_or_default();
+                    self.files.insert(path, (stamp, parsed.clone()));
+                    parsed
+                }
+            };
+            for block in cached {
+                if combined.len() >= MAX_TRANSCRIPT_BLOCKS {
+                    break;
+                }
+                if !combined
+                    .iter()
+                    .any(|b: &TranscriptBlock| b.head_sig == block.head_sig && b.tail_sig == block.tail_sig)
+                {
+                    combined.push(block);
+                }
+            }
+        }
+        combined
+    }
+}
+
+fn read_tail(path: &Path) -> Option<String> {
+    let mut file = File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    let start = len.saturating_sub(TRANSCRIPT_TAIL_BYTES);
+    if start > 0 {
+        file.seek(SeekFrom::Start(start)).ok()?;
+    }
+    let mut buf = Vec::with_capacity((len - start) as usize);
+    file.read_to_end(&mut buf).ok()?;
+    Some(String::from_utf8_lossy(&buf).into_owned())
+}
+
+fn recent_agent_files(home: &Path, agent: Agent, limit: usize) -> Vec<PathBuf> {
+    let mut candidates: Vec<(SystemTime, PathBuf)> = Vec::new();
+    match agent {
+        Agent::Claude => {
+            let projects = home.join(".claude").join("projects");
+            if let Ok(dirs) = std::fs::read_dir(projects) {
+                for dir in dirs.flatten() {
+                    if !dir.path().is_dir() {
+                        continue;
+                    }
+                    collect_jsonl_in_dir(&dir.path(), &mut candidates);
+                }
+            }
+        }
+        Agent::Codex => {
+            let sessions = home.join(".codex").join("sessions");
+            if let Some(year) = max_numeric_subdir(&sessions)
+                && let Some(month) = max_numeric_subdir(&year)
+                && let Some(day) = max_numeric_subdir(&month)
+            {
+                collect_jsonl_in_dir(&day, &mut candidates);
+            }
+        }
+        Agent::Antigravity => {
+            let brain = home.join(".gemini").join("antigravity-cli").join("brain");
+            if let Ok(dirs) = std::fs::read_dir(brain) {
+                for dir in dirs.flatten() {
+                    let log = dir.path().join(".system_generated").join("logs").join("transcript.jsonl");
+                    if let Ok(meta) = std::fs::metadata(&log)
+                        && meta.is_file()
+                    {
+                        candidates.push((meta.modified().unwrap_or(UNIX_EPOCH), log));
+                    }
+                }
+            }
+        }
+        Agent::Cursor => {
+            let projects = home.join(".cursor").join("projects");
+            if let Ok(dirs) = std::fs::read_dir(projects) {
+                for dir in dirs.flatten() {
+                    let transcripts = dir.path().join("agent-transcripts");
+                    if let Ok(sessions) = std::fs::read_dir(transcripts) {
+                        for session in sessions.flatten() {
+                            if session.path().is_dir() {
+                                collect_jsonl_in_dir(&session.path(), &mut candidates);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Agent::Kiro => {}
+    }
+    candidates.sort_by(|a, b| b.0.cmp(&a.0));
+    candidates.into_iter().take(limit).map(|(_, p)| p).collect()
+}
+
+fn collect_jsonl_in_dir(dir: &Path, out: &mut Vec<(SystemTime, PathBuf)>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+            continue;
+        }
+        if let Ok(meta) = entry.metadata()
+            && meta.is_file()
+        {
+            out.push((meta.modified().unwrap_or(UNIX_EPOCH), path));
+        }
+    }
+}
+
+fn max_numeric_subdir(dir: &Path) -> Option<PathBuf> {
+    std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .filter_map(|e| {
+            let meta = e.metadata().ok()?;
+            let num: u32 = e.file_name().to_str()?.parse().ok()?;
+            meta.is_dir().then(|| (num, e.path()))
+        })
+        .max_by_key(|(n, _)| *n)
+        .map(|(_, p)| p)
 }
 
 #[cfg(test)]

@@ -346,19 +346,34 @@ fn fs(in: VsOut) -> @location(0) vec4<f32> {
         let hot_col = min(base_col * 1.24 + vec3<f32>(0.10), vec3<f32>(1.0));
 
         if (mode == 0u) {
-            // Done / Attention: full-width static accent bar + gentle upward glow wash.
-            let b_half = vec2<f32>(half.x, bar_h * 0.5);
+            // Done / Attention: centered ~50% luminous bar with feathered ends + soft Gaussian
+            // upward glow that fades out cleanly before the tab edges (no boxy corners).
+            let dist_mid = abs(u - 0.5) * 2.0;
+            let bar_w = clamp(shape.rect.z * 0.52, 22.0 * s, shape.rect.z * 0.72);
+            let b_half = vec2<f32>(bar_w * 0.5, bar_h * 0.48);
             let d_bar = sd_round(p, vec2<f32>(center.x, bar_y), b_half, b_half.y);
             let bar_cover = clamp(0.5 - d_bar, 0.0, 1.0) * clip;
-            let wash_h = max(shape.rect.w * 0.42, 4.0 * s);
-            let glow_a = exp(-max(dist_bot - bar_h * 0.4, 0.0) / wash_h)
-                * select(0.18, 0.11, light)
+            let bar_u = clamp(abs(p.x - center.x) / max(b_half.x, 1.0), 0.0, 1.0);
+            let bar_taper = 1.0 - smoothstep(0.45, 1.0, bar_u);
+
+            let horiz_glow = exp(-pow(dist_mid / 0.52, 2.0)) * (1.0 - smoothstep(0.75, 1.0, dist_mid));
+            let wash_h = max(shape.rect.w * 0.44, 4.0 * s);
+            let glow_a = exp(-max(dist_bot - bar_h * 0.35, 0.0) / wash_h)
+                * select(0.24, 0.14, light)
                 * glow_mult
-                * edge_soft
+                * horiz_glow
                 * clip;
             var out = vec4<f32>(base_col * glow_a, glow_a);
-            let bar_col = mix(base_col, hot_col, 0.35 + 0.30 * (1.0 - abs(u * 2.0 - 1.0)));
-            let bar_a = bar_cover * select(0.95, 0.90, light);
+
+            let halo_a = exp(-max(d_bar, 0.0) / (5.5 * s))
+                * select(0.22, 0.11, light)
+                * glow_mult
+                * (1.0 - smoothstep(0.65, 1.0, dist_mid))
+                * clip;
+            out = over(vec4<f32>(base_col * halo_a, halo_a), out);
+
+            let bar_col = mix(base_col, hot_col, 0.25 + 0.55 * (1.0 - bar_u));
+            let bar_a = bar_cover * bar_taper * select(0.95, 0.90, light);
             out = over(vec4<f32>(bar_col * bar_a, bar_a), out);
             return out;
         }

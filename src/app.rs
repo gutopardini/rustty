@@ -27,12 +27,14 @@ use crate::dnd::{Dnd, DndEvent};
 use crate::clipboard::{self, Clipboard};
 use crate::color::{self, Theme};
 use crate::confirm::{self, Choice, Dialog};
+use crate::copy::{BlockKind, CopyBlock};
 use crate::font::{Atlas, Face};
 use crate::gpu::{
-    GlassShape, Renderer, GLASS_BAR, GLASS_BUTTON, GLASS_DIVIDER, GLASS_DOT, GLASS_LIMITS_CARD,
-    GLASS_LIMITS_ICON, GLASS_SHEET, GLASS_TAB_HOVER, GLASS_TAB_STATUS, GLASS_TAB_STRIP,
-    GLASS_TOOLTIP, ICON_CLOSE, ICON_LIMITS_CRIT, ICON_LIMITS_OK, ICON_LIMITS_WARN, ICON_MAXIMIZE,
-    ICON_MINIMIZE, ICON_PLUS, ICON_RESTORE,
+    GlassShape, Renderer, GLASS_BAR, GLASS_BLOCK_CARD, GLASS_BUTTON, GLASS_COPY_BUTTON,
+    GLASS_DIVIDER, GLASS_DOT, GLASS_LIMITS_CARD, GLASS_LIMITS_ICON, GLASS_SHEET, GLASS_TAB_HOVER,
+    GLASS_TAB_STATUS, GLASS_TAB_STRIP, GLASS_TOOLTIP, ICON_CHECK, ICON_CLOSE, ICON_COPY,
+    ICON_LIMITS_CRIT, ICON_LIMITS_OK, ICON_LIMITS_WARN, ICON_MAXIMIZE, ICON_MINIMIZE, ICON_PLUS,
+    ICON_RESTORE,
 };
 use crate::input::{self, Input};
 use crate::limits::{self, Health as LimitsHealth, Popover, PopoverHit};
@@ -590,6 +592,14 @@ struct App {
     scratch_shapes: Vec<GlassShape>,
     scratch_tab_statuses: Vec<TabStatus>,
     scratch_tab_agents: Vec<Option<Agent>>,
+    /// Level-A copyable blocks currently visible on the active tab, plus cached pixel rects.
+    copy_blocks: Vec<CopyBlock>,
+    copy_block_rects: Vec<([f32; 4], [f32; 4])>,
+    copy_hover_card: Option<usize>,
+    copy_hover_btn: Option<usize>,
+    /// Active checkmark confirmation `(tab_id, block_lines, expires_at)`.
+    copy_feedback: Option<(u64, (u64, u64), Instant)>,
+    blocks_dirty: bool,
 }
 
 impl App {
@@ -733,6 +743,11 @@ impl App {
         self.tooltip_shown = false;
         self.tooltip_at = None;
         self.clear_selection();
+        self.copy_blocks.clear();
+        self.copy_block_rects.clear();
+        self.copy_hover_card = None;
+        self.copy_hover_btn = None;
+        self.blocks_dirty = true;
         let tab_id = self.tabs[index].id;
         self.tabs[index].activity.clear_attention();
         self.notifier.dismiss(tab_id);
@@ -977,6 +992,7 @@ impl App {
             self.confirm_dirty || (self.confirm_close && (self.bar_dirty || terminal_dirty));
         let animate_status = std::mem::replace(&mut self.status_anim_dirty, false);
         let draw_open_with = self.open_with_dirty;
+        let draw_blocks = std::mem::replace(&mut self.blocks_dirty, false);
         if snap.is_none()
             && !self.bar_dirty
             && !stamp_panel
@@ -984,6 +1000,7 @@ impl App {
             && !paint_selection
             && !animate_status
             && !draw_open_with
+            && !draw_blocks
         {
             return;
         }
@@ -1007,6 +1024,14 @@ impl App {
         let tab_id = self.tabs[active].id;
         if let Some(snap) = snap {
             if !snap.suspended {
+                self.copy_blocks.clear();
+                self.copy_blocks.extend_from_slice(&snap.copy_blocks);
+                if self.copy_hover_card.is_some_and(|i| i >= self.copy_blocks.len()) {
+                    self.copy_hover_card = None;
+                }
+                if self.copy_hover_btn.is_some_and(|i| i >= self.copy_blocks.len()) {
+                    self.copy_hover_btn = None;
+                }
                 gpu.upload(
                     &mut self.atlas, &self.face, &snap, show_composer, theme.accent, scrollbar.track(),
                 );
@@ -1295,6 +1320,70 @@ impl App {
             shapes.push(sheet(rect, origin, cell, 0.0, scale, theme, tune.sheet, tune.radius));
         }
         let overlay = shapes.len();
+        self.copy_block_rects.clear();
+        let show_copy_blocks = show_terminal
+            && !self.limits_open
+            && self.open_with.is_none()
+            && self.tab_edit.is_none()
+            && self.presented_tab == Some(tab_id)
+            && !self.copy_blocks.is_empty();
+        if show_copy_blocks {
+            let accent = self.tabs[active].agent.map_or(theme.accent, Agent::color);
+            let now = Instant::now();
+            let active_feedback = self
+                .copy_feedback
+                .filter(|(fb_tab, _, at)| *fb_tab == tab_id && now < *at)
+                .map(|(_, lines, _)| lines);
+            let s = scale as f32;
+            let btn_bg = if light {
+                crate::color::Rgb::new(0xF3, 0xF5, 0xF9)
+            } else {
+                crate::color::Rgb::new(0x1E, 0x22, 0x2C)
+            };
+            let btn_alpha = if self.ui.glass { 0.86 } else { 0.92 };
+            for (index, block) in self.copy_blocks.iter().enumerate() {
+                let (card, btn) = copy_block_layout(
+                    *block,
+                    origin,
+                    cell,
+                    self.grid_cols,
+                    self.grid_rows,
+                    scale,
+                );
+                self.copy_block_rects.push((card, btn));
+                let is_copied = active_feedback == Some(block.lines);
+                let is_btn_hot = self.copy_hover_btn == Some(index);
+                let is_card_hot = is_btn_hot || self.copy_hover_card == Some(index);
+                let card_lit = if is_copied {
+                    1.0
+                } else if is_card_hot {
+                    0.5
+                } else {
+                    0.0
+                };
+                shapes.push(
+                    GlassShape::new(card[0], card[1], card[2], card[3], GLASS_BLOCK_CARD)
+                        .with_radius(10.0 * s)
+                        .with_tint(accent, 1.0)
+                        .with_lit(card_lit)
+                        .with_icon(if self.ui.glass { 1.0 } else { 0.0 }),
+                );
+                let btn_lit = if is_btn_hot {
+                    1.0
+                } else if is_card_hot {
+                    0.45
+                } else {
+                    0.0
+                };
+                shapes.push(
+                    GlassShape::new(btn[0], btn[1], btn[2], btn[3], GLASS_COPY_BUTTON)
+                        .with_radius(6.5 * s)
+                        .with_tint(btn_bg, btn_alpha)
+                        .with_lit(btn_lit)
+                        .with_icon(if is_copied { ICON_CHECK } else { ICON_COPY }),
+                );
+            }
+        }
         if !self.ui.glass {
             // In opaque mode, draw both the AI limits layers and settings gear as matched,
             // centered vector icons on top of the title bar with the same optical size.
@@ -2573,7 +2662,7 @@ impl App {
         if self.tab_edit.is_some() && !self.rename_click() && !self.place_label_cursor() {
             self.cancel_label_edit();
         }
-        if self.try_scroll_drag() || self.on_bar_press() || self.begin_selection() {
+        if self.try_copy_block_click() || self.try_scroll_drag() || self.on_bar_press() || self.begin_selection() {
             return;
         }
         self.on_click();
@@ -2726,6 +2815,60 @@ impl App {
         }
     }
 
+    fn copy_block_hit(&self, x: f64, y: f64) -> (Option<usize>, Option<usize>) {
+        if self.ui.open
+            || self.limits_open
+            || self.confirm_close
+            || self.open_with.is_some()
+            || self.tab_edit.is_some()
+            || self.selecting
+        {
+            return (None, None);
+        }
+        let (px, py) = (x as f32, y as f32);
+        let mut card_hit = None;
+        let mut btn_hit = None;
+        for (index, (card, btn)) in self.copy_block_rects.iter().enumerate() {
+            if rect_contains(*btn, px, py) {
+                btn_hit = Some(index);
+                card_hit = Some(index);
+                break;
+            }
+            if card_hit.is_none() && rect_contains(*card, px, py) {
+                card_hit = Some(index);
+            }
+        }
+        (card_hit, btn_hit)
+    }
+
+    fn try_copy_block_click(&mut self) -> bool {
+        let Some((x, y)) = self.cursor else {
+            return false;
+        };
+        let (_, Some(index)) = self.copy_block_hit(x, y) else {
+            return false;
+        };
+        let Some(&block) = self.copy_blocks.get(index) else {
+            return false;
+        };
+        if self.tabs.is_empty() {
+            return false;
+        }
+        let active = self.active.min(self.tabs.len() - 1);
+        let tab_id = self.tabs[active].id;
+        let text = {
+            let term = self.tabs[active].session.term.lock().unwrap_or_else(|err| err.into_inner());
+            term.copy_block_text(&block)
+        };
+        if !text.is_empty() {
+            self.clipboard.set(&text, false);
+            self.copy_feedback = Some((tab_id, block.lines, Instant::now() + COPY_FEEDBACK));
+            self.blocks_dirty = true;
+            self.redraw();
+        }
+        true
+    }
+
     fn copy_selection(&mut self) {
         let Some((anchor, focus)) = self.selection else {
             return;
@@ -2735,15 +2878,15 @@ impl App {
         }
         let active = self.active.min(self.tabs.len() - 1);
         // A busy parser holds the grid only for one chunk. Waiting for it beats losing the copy.
-        let text = {
+        let (raw, copied) = {
             let term = self.tabs[active].session.term.lock().unwrap_or_else(|err| err.into_inner());
-            term.selected_text(anchor, focus)
+            (term.selected_text(anchor, focus), term.selected_text_smart(anchor, focus))
         };
-        self.selection_text = Some(text.clone());
-        if text.is_empty() {
+        self.selection_text = Some(raw);
+        if copied.is_empty() {
             return;
         }
-        self.clipboard.set(&text, true);
+        self.clipboard.set(&copied, true);
     }
 
     fn paste(&mut self, primary: bool) {
@@ -3232,6 +3375,53 @@ fn push_limits_shapes(
 }
 
 const TOOLTIP_DELAY: Duration = Duration::from_millis(180);
+const COPY_FEEDBACK: Duration = Duration::from_millis(1200);
+
+fn rect_contains(rect: [f32; 4], x: f32, y: f32) -> bool {
+    x >= rect[0] && x <= rect[0] + rect[2] && y >= rect[1] && y <= rect[1] + rect[3]
+}
+
+fn copy_block_layout(
+    block: CopyBlock,
+    origin: (f32, f32),
+    cell: (f32, f32),
+    grid_cols: u16,
+    grid_rows: u16,
+    scale: f64,
+) -> ([f32; 4], [f32; 4]) {
+    let s = scale as f32;
+    let grid_x0 = origin.0;
+    let grid_y0 = origin.1;
+    let grid_x1 = origin.0 + f32::from(grid_cols) * cell.0;
+    let grid_y1 = origin.1 + f32::from(grid_rows) * cell.1;
+    let (pad_x, pad_y) = match block.kind {
+        BlockKind::Boxed | BlockKind::Shaded => (2.0 * s, 1.0 * s),
+        BlockKind::Quoted | BlockKind::Fenced | BlockKind::Ruled | BlockKind::Code => (6.0 * s, 3.0 * s),
+    };
+    let x0 = (origin.0 + f32::from(block.rect[0]) * cell.0 - pad_x).max(grid_x0);
+    let y0 = (origin.1 + f32::from(block.rect[1]) * cell.1 - pad_y).max(grid_y0);
+    let x1 = (origin.0 + f32::from(block.rect[2]) * cell.0 + pad_x).min(grid_x1);
+    let y1 = (origin.1 + f32::from(block.rect[3]) * cell.1 + pad_y).min(grid_y1);
+    let card = [x0.round(), y0.round(), (x1 - x0).max(2.0).round(), (y1 - y0).max(2.0).round()];
+
+    let inset = (5.0 * s).round();
+    let single_row = card[3] <= cell.1 * 1.65;
+    let max_btn = if single_row {
+        (card[3] - 2.0 * s).max(16.0 * s)
+    } else {
+        (card[3] - 4.0 * s).max(16.0 * s)
+    };
+    let btn_size = (cell.1 * 1.15).clamp(22.0 * s, 28.0 * s).min(max_btn).round();
+    let btn_x = (card[0] + card[2] - btn_size - inset).max(card[0] + 2.0 * s).round();
+    let btn_y = if single_row {
+        (card[1] + (card[3] - btn_size) * 0.5).round()
+    } else {
+        (card[1] + card[3] - btn_size - inset)
+            .max(card[1] + 2.0 * s)
+            .round()
+    };
+    (card, [btn_x, btn_y, btn_size, btn_size])
+}
 
 /// Builds the Chrome-style bottom tab bar shapes (strip + inverted concave active tab,
 /// hover highlight, close circle hover, vertical dividers, and the `+` new-tab button).
@@ -3786,6 +3976,16 @@ impl ApplicationHandler<Wake> for App {
                         self.autoscroll_at = Some(Instant::now() + AUTOSCROLL_TICK);
                     }
                 }
+                let (next_card_hover, next_btn_hover) = self.copy_block_hit(position.x, position.y);
+                let copy_hover_changed =
+                    next_card_hover != self.copy_hover_card || next_btn_hover != self.copy_hover_btn;
+                if copy_hover_changed {
+                    self.copy_hover_card = next_card_hover;
+                    self.copy_hover_btn = next_btn_hover;
+                    self.blocks_dirty = true;
+                    self.redraw();
+                }
+                let on_copy_btn = next_btn_hover.is_some();
                 let on_label = self.tab_drag.is_none() && self.hovering_label_edit(position.x, position.y);
                 let on_bar_btn = self.tab_drag.is_none()
                     && matches!(
@@ -3799,6 +3999,8 @@ impl ApplicationHandler<Wake> for App {
                         .is_some();
                 let on_top_btn = self.limits_hot || self.settings_hot;
                 let bar_cursor = on_label
+                    || on_copy_btn
+                    || copy_hover_changed
                     || on_bar_btn
                     || on_popover_hit
                     || on_top_btn
@@ -3807,7 +4009,7 @@ impl ApplicationHandler<Wake> for App {
                     self.link_cell = cell;
                     let icon = if on_label {
                         CursorIcon::Text
-                    } else if on_bar_btn || on_popover_hit || on_top_btn {
+                    } else if on_copy_btn || on_bar_btn || on_popover_hit || on_top_btn {
                         CursorIcon::Pointer
                     } else if cell.is_some() && self.link_at(position.x, position.y).is_some() {
                         CursorIcon::Pointer
@@ -3830,8 +4032,15 @@ impl ApplicationHandler<Wake> for App {
                 self.tooltip_at = None;
                 let cleared_settings = std::mem::replace(&mut self.settings_hot, false);
                 let cleared_limits = std::mem::replace(&mut self.limits_hot, false);
-                if cleared_bar || cleared_tip || cleared_settings || cleared_limits {
-                    self.bar_dirty = true;
+                let cleared_copy =
+                    self.copy_hover_card.take().is_some() || self.copy_hover_btn.take().is_some();
+                if cleared_bar || cleared_tip || cleared_settings || cleared_limits || cleared_copy {
+                    if cleared_bar || cleared_tip || cleared_settings || cleared_limits {
+                        self.bar_dirty = true;
+                    }
+                    if cleared_copy {
+                        self.blocks_dirty = true;
+                    }
                     self.redraw();
                 }
             }
@@ -3914,6 +4123,9 @@ impl ApplicationHandler<Wake> for App {
                         self.tabs[index].title = title.clone();
                         title_updated = true;
                     }
+                }
+                if let Some(clip) = &signals.clipboard {
+                    self.clipboard.set(clip, false);
                 }
                 let focused = self.window_focused && index == self.active;
                 let (status_changed, alert) =
@@ -4042,6 +4254,15 @@ impl ApplicationHandler<Wake> for App {
                 self.tooltip_at = None;
                 self.tooltip_shown = true;
                 self.bar_dirty = true;
+                self.redraw();
+            } else {
+                until = until.min(at);
+            }
+        }
+        if let Some((_, _, at)) = self.copy_feedback {
+            if now >= at {
+                self.copy_feedback = None;
+                self.blocks_dirty = true;
                 self.redraw();
             } else {
                 until = until.min(at);
@@ -4219,6 +4440,12 @@ pub fn run() -> anyhow::Result<()> {
         scratch_shapes: Vec::with_capacity(32),
         scratch_tab_statuses: Vec::with_capacity(8),
         scratch_tab_agents: Vec::with_capacity(8),
+        copy_blocks: Vec::new(),
+        copy_block_rects: Vec::new(),
+        copy_hover_card: None,
+        copy_hover_btn: None,
+        copy_feedback: None,
+        blocks_dirty: false,
     };
     app.open_tab().context("opening the pty")?;
     if app.ui.limits {

@@ -6,11 +6,13 @@ use vte::{Params, Perform};
 
 use crate::cell::{Cell, BOLD, DIM, ITALIC, REVERSE, SPACER, UNDERLINE, WIDE};
 use crate::color::{self, Rgb, DEFAULT_BG, DEFAULT_FG};
+use crate::copy::{BlockKind, CopyBlock, LineView, RawLine, detect_blocks, smart_unwrap};
 use crate::graphics::{decode_job, DecodeJob, Graphics, Image, Parser, Placement, Prepared, Update};
 
 const MAX_SCROLLBACK: usize = 10_000;
 const MAX_LINK_WRAP_LINES: usize = 64;
 const MAX_OSC8_URI_LEN: usize = 8192;
+const MAX_OSC52_BYTES: usize = 2 * 1024 * 1024;
 
 #[derive(Clone, Copy)]
 struct Pen {
@@ -250,6 +252,7 @@ pub struct Snapshot {
     pub(crate) images: Vec<Placement>,
     pub cursor: Option<(u16, u16)>,
     pub(crate) composer: Option<[u16; 4]>,
+    pub(crate) copy_blocks: Vec<CopyBlock>,
     pub title: String,
     pub title_changed: bool,
     pub suspended: bool,
@@ -286,12 +289,17 @@ pub struct TermSignals {
     pub notifications: Vec<TermNotification>,
     pub progress: Option<TermProgress>,
     pub title: Option<String>,
+    pub clipboard: Option<String>,
     pub output: bool,
 }
 
 impl TermSignals {
     pub fn has_urgent(&self) -> bool {
-        self.bell || !self.notifications.is_empty() || self.progress.is_some() || self.title.is_some()
+        self.bell
+            || !self.notifications.is_empty()
+            || self.progress.is_some()
+            || self.title.is_some()
+            || self.clipboard.is_some()
     }
 }
 
@@ -353,6 +361,7 @@ pub struct Term {
     notifications: Vec<TermNotification>,
     progress_pending: Option<TermProgress>,
     signal_title: Option<String>,
+    clipboard_pending: Option<String>,
     output_seen: bool,
     osc99_draft: Option<Osc99Draft>,
     cols: u16,
@@ -411,6 +420,7 @@ impl Term {
             notifications: Vec::new(),
             progress_pending: None,
             signal_title: None,
+            clipboard_pending: None,
             output_seen: false,
             osc99_draft: None,
             cols,
@@ -634,6 +644,7 @@ impl Term {
             notifications: std::mem::take(&mut self.notifications),
             progress: self.progress_pending.take(),
             title: self.signal_title.take(),
+            clipboard: self.clipboard_pending.take(),
             output: std::mem::replace(&mut self.output_seen, false),
         }
     }
@@ -824,6 +835,7 @@ impl Term {
         out.cells.clear();
         out.rows_dirty.clear();
         out.images.clear();
+        out.copy_blocks.clear();
         out.title.clear();
         if self.suspend {
             out.cols = self.cols;
@@ -899,7 +911,9 @@ impl Term {
         out.rows = self.rows;
         out.full = full;
         out.cursor = cursor;
-        out.composer = self.codex_composer();
+        let composer = self.codex_composer();
+        out.composer = composer;
+        out.copy_blocks.extend(self.detect_visible_copy_blocks(composer));
         if title_changed {
             out.title.push_str(&self.title);
         }
@@ -1250,6 +1264,155 @@ impl Term {
         lines.join("\n")
     }
 
+    /// Smart-unwrapped text between two absolute positions `(col, line)` for clipboard copying.
+    /// Joins terminal soft-wraps, strips shared box/quote chrome, and reflows TUI hard-wrapped
+    /// prose paragraphs while preserving code, lists, headings, and intentional line breaks.
+    pub fn selected_text_smart(&self, anchor: (u16, u64), focus: (u16, u64)) -> String {
+        let last_col = self.cols.max(1) - 1;
+        let cols_usize = usize::from(self.cols.max(1));
+        let (lo, hi) = if (anchor.1, anchor.0) <= (focus.1, focus.0) { (anchor, focus) } else { (focus, anchor) };
+        let mut raw_lines = Vec::with_capacity((hi.1 - lo.1 + 1) as usize);
+        let mut cells = Vec::with_capacity(cols_usize);
+        for line in lo.1..=hi.1 {
+            let from = if line == lo.1 { lo.0.min(last_col) } else { 0 };
+            let to = if line == hi.1 { hi.0.min(last_col) } else { last_col };
+            cells.clear();
+            let wrapped = self.append_line_wrapped(line, &mut cells);
+            let soft_wrapped = wrapped && line < hi.1 && to == last_col;
+            let mut text = String::new();
+            let mut slice_len = cells.len();
+            // Drop the trailing padding cell inserted before a wide glyph that wrapped to the next line.
+            if soft_wrapped && slice_len > 0 && cells[slice_len - 1].is_empty() {
+                slice_len -= 1;
+            }
+            for glyph in glyphs(&cells[..slice_len]) {
+                if glyph.end < from || glyph.start > to {
+                    continue;
+                }
+                text.push(glyph.ch);
+            }
+            if !soft_wrapped {
+                while text.ends_with(' ') {
+                    text.pop();
+                }
+            }
+            let (indent, content_end) = full_line_metrics(&cells);
+            raw_lines.push(RawLine {
+                text,
+                soft_wrapped,
+                indent,
+                content_end,
+                region_width: cols_usize,
+                partial_start: line == lo.1 && from > 0,
+            });
+        }
+        smart_unwrap(&raw_lines, false)
+    }
+
+    /// Detects Level-A visually delimited copyable blocks on the current viewport.
+    pub fn visible_copy_blocks(&self) -> Vec<CopyBlock> {
+        let composer = self.codex_composer();
+        self.detect_visible_copy_blocks(composer)
+    }
+
+    fn detect_visible_copy_blocks(&self, composer: Option<[u16; 4]>) -> Vec<CopyBlock> {
+        if self.suspend {
+            return Vec::new();
+        }
+        let history = self.scrollback.len();
+        let vis_start = history.saturating_sub(self.view_offset);
+        let total = self.total_lines();
+        let cursor = (self.cursor_visible && self.view_offset == 0).then_some((self.cursor.col, self.cursor.row));
+        detect_blocks(
+            vis_start,
+            total,
+            self.dropped,
+            self.cols,
+            self.rows,
+            self.default_fg.pack(),
+            self.default_bg.pack(),
+            composer,
+            cursor,
+            |idx| {
+                self.line_at(idx).map(|line| LineView {
+                    cells: &line.cells,
+                    wrapped: line.wrapped,
+                })
+            },
+        )
+    }
+
+    /// Extracts clean, clipboard-ready text for a detected [`CopyBlock`].
+    /// Strips borders/fences/quote gutters and applies smart reflow for prose blocks while
+    /// preserving explicit line breaks for code blocks.
+    pub fn copy_block_text(&self, block: &CopyBlock) -> String {
+        let (mut start_line, mut end_line) = block.lines;
+        if matches!(block.kind, BlockKind::Boxed | BlockKind::Fenced | BlockKind::Ruled) {
+            if end_line <= start_line + 1 {
+                return String::new();
+            }
+            start_line += 1;
+            end_line -= 1;
+        }
+        let from = block.inner_cols.0.min(self.cols.saturating_sub(1));
+        let to_excl = block.inner_cols.1.min(self.cols);
+        if to_excl <= from {
+            return String::new();
+        }
+        let to = to_excl - 1;
+        let region_width = usize::from(to_excl - from);
+        let mut raw_lines = Vec::with_capacity((end_line - start_line + 1) as usize);
+        let mut cells = Vec::with_capacity(usize::from(self.cols));
+
+        for line in start_line..=end_line {
+            cells.clear();
+            let wrapped = self.append_line_wrapped(line, &mut cells);
+            let soft_wrapped = wrapped && line < end_line && to == self.cols.saturating_sub(1);
+            let mut slice_end = usize::from(to_excl).min(cells.len());
+            if soft_wrapped && slice_end > usize::from(from) && cells[slice_end - 1].is_empty() {
+                slice_end -= 1;
+            }
+            let slice = &cells[usize::from(from)..slice_end];
+            let mut text = String::new();
+            for glyph in glyphs(slice) {
+                text.push(glyph.ch);
+            }
+            if !soft_wrapped {
+                while text.ends_with(' ') {
+                    text.pop();
+                }
+            }
+            // Skip decorative horizontal divider lines inside boxed cards (`├───┤`).
+            if block.kind == BlockKind::Boxed
+                && !text.trim().is_empty()
+                && text.trim().chars().all(|c| matches!(c, '─' | '═' | '━' | ' '))
+            {
+                continue;
+            }
+            let (indent, content_end) = full_line_metrics(slice);
+            raw_lines.push(RawLine {
+                text,
+                soft_wrapped,
+                indent,
+                content_end,
+                region_width,
+                partial_start: false,
+            });
+        }
+
+        // Trim empty padding rows at the top and bottom of the card.
+        while raw_lines.first().is_some_and(|l| l.text.trim().is_empty()) {
+            raw_lines.remove(0);
+        }
+        while raw_lines.last().is_some_and(|l| l.text.trim().is_empty()) {
+            raw_lines.pop();
+        }
+        if raw_lines.is_empty() {
+            return String::new();
+        }
+        smart_unwrap(&raw_lines, block.is_code)
+    }
+
     /// Plain text of the recent viewport and scrollback tail (up to `max_lines` lines), used to
     /// capture on-screen quota summaries (e.g. `agy /usage`) even if they scroll up slightly.
     pub fn recent_text(&self, max_lines: usize) -> String {
@@ -1289,21 +1452,31 @@ impl Term {
 
     /// Cells of an absolute line. A line that was trimmed or lies past the screen reads blank.
     fn append_line(&self, line: u64, dst: &mut Vec<Cell>) {
+        let _ = self.append_line_wrapped(line, dst);
+    }
+
+    fn append_line_wrapped(&self, line: u64, dst: &mut Vec<Cell>) -> bool {
         let cols = usize::from(self.cols);
         let blank = Cell::blank(self.default_fg.pack(), self.default_bg.pack());
         let history = self.scrollback.len();
         let index = line.checked_sub(self.dropped).and_then(|index| usize::try_from(index).ok());
         match index {
             Some(index) if index < history => {
-                let src = &self.scrollback[index].cells;
-                let n = src.len().min(cols);
-                dst.extend_from_slice(&src[..n]);
+                let row = &self.scrollback[index];
+                let n = row.cells.len().min(cols);
+                dst.extend_from_slice(&row.cells[..n]);
                 dst.resize(dst.len() + (cols - n), blank);
+                row.wrapped
             }
             Some(index) if index - history < usize::from(self.rows) => {
-                dst.extend_from_slice(&self.screen().lines[index - history].cells);
+                let row = &self.screen().lines[index - history];
+                dst.extend_from_slice(&row.cells);
+                row.wrapped
             }
-            _ => dst.resize(dst.len() + cols, blank),
+            _ => {
+                dst.resize(dst.len() + cols, blank);
+                false
+            }
         }
     }
 
@@ -2252,6 +2425,10 @@ impl Perform for Term {
             self.handle_osc99(params);
             return;
         }
+        if params[0] == b"52" {
+            self.handle_osc52(params);
+            return;
+        }
         if params[0] == b"777" {
             self.handle_osc777(params);
         }
@@ -2289,6 +2466,31 @@ impl Term {
         let body = join_osc_text(&params[1..]);
         if !body.is_empty() {
             self.notifications.push(TermNotification { title: None, body });
+        }
+    }
+
+    fn handle_osc52(&mut self, params: &[&[u8]]) {
+        if params.len() < 3 {
+            return;
+        }
+        let target = params[1];
+        if !target.is_empty() && !target.iter().any(|&b| matches!(b, b'c' | b'p' | b's')) {
+            return;
+        }
+        let raw = join_osc_bytes(&params[2..]);
+        if raw.is_empty() || raw == b"?" || raw.len() > MAX_OSC52_BYTES * 2 {
+            return;
+        }
+        let clean: Vec<u8> = raw.into_iter().filter(|b| !b.is_ascii_whitespace()).collect();
+        use base64::Engine;
+        let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(&clean) else {
+            return;
+        };
+        if decoded.len() > MAX_OSC52_BYTES {
+            return;
+        }
+        if let Ok(text) = String::from_utf8(decoded) {
+            self.clipboard_pending = Some(text);
         }
     }
 
@@ -2775,6 +2977,19 @@ struct FrameLine {
 
 fn is_blank_cell(cell: Cell) -> bool {
     (cell.cp == 0 || cell.cp == u32::from(b' ')) && (cell.flags & (WIDE | SPACER) == 0)
+}
+
+fn full_line_metrics(cells: &[Cell]) -> (usize, usize) {
+    let Some(first) = cells.iter().position(|c| !is_blank_cell(*c)) else {
+        return (0, 0);
+    };
+    let last = cells.iter().rposition(|c| !is_blank_cell(*c)).unwrap_or(first);
+    let end = if cells[last].flags & WIDE != 0 {
+        (last + 2).min(cells.len())
+    } else {
+        last + 1
+    };
+    (first, end)
 }
 
 fn is_vertical_border(cell: Cell) -> bool {
@@ -3710,5 +3925,248 @@ mod tests {
         b.snapshot_into(&mut reused);
         assert_eq!(reused.cells.as_ptr(), ptr_before, "snapshot_into reallocated cells buffer");
         assert_eq!(reused.cells.capacity(), cap_before);
+    }
+
+    #[test]
+    fn osc52_decodes_clipboard_and_ignores_queries() {
+        let mut term = Term::new(40, 4);
+        // Query must be ignored (write-only OSC 52).
+        term.advance(b"\x1b]52;c;?\x07");
+        assert_eq!(term.take_signals().clipboard, None);
+        // Valid UTF-8 payload ("texto").
+        term.advance(b"\x1b]52;c;dGV4dG8=\x07");
+        let signals = term.take_signals();
+        assert!(signals.has_urgent());
+        assert_eq!(signals.clipboard.as_deref(), Some("texto"));
+        // Invalid base64 is safely ignored.
+        term.advance(b"\x1b]52;c;!!!not-base64!!!\x1b\\");
+        assert_eq!(term.take_signals().clipboard, None);
+    }
+
+    #[test]
+    fn selected_text_smart_joins_soft_wraps_and_tui_prose() {
+        // 1. Terminal autowrap (soft wrap) joins seamlessly with no newline.
+        let mut soft = Term::new(20, 4);
+        soft.advance(b"https://example.com/long-path/page");
+        assert_eq!(
+            soft.selected_text_smart((0, 0), (19, 1)),
+            "https://example.com/long-path/page"
+        );
+
+        // 2. TUI hard-wrapped prose inside a wider terminal reflows for Teams.
+        let mut tui = Term::new(90, 6);
+        tui.advance(
+            concat!(
+                "  ● Pessoal, terminamos o deploy da API v2 em produção agora pouco e todos\r\n",
+                "    os testes de smoke passaram sem nenhum erro.\r\n",
+            )
+            .as_bytes(),
+        );
+        assert_eq!(
+            tui.selected_text_smart((0, 0), (89, 1)),
+            "Pessoal, terminamos o deploy da API v2 em produção agora pouco e todos os testes de smoke passaram sem nenhum erro."
+        );
+    }
+
+    #[test]
+    fn detects_level_a_copy_blocks_and_extracts_clean_text() {
+        let mut term = Term::new(80, 20);
+        // 1. Boxed code block (rows 0..4)
+        term.advance(
+            concat!(
+                "  ╭─ bash ───────────────────────────────────────────────╮\r\n",
+                "  │ printf \"\\033]52;c;%s\\007\" \"dGV4dG8=\"                 │\r\n",
+                "  │ echo \"ok\"                                            │\r\n",
+                "  ╰──────────────────────────────────────────────────────╯\r\n",
+                "\r\n",
+            )
+            .as_bytes(),
+        );
+        // 2. Shaded code card (rows 5..8)
+        term.advance(
+            concat!(
+                "  \x1b[48;2;36;40;50m cargo build --release                  \x1b[0m\r\n",
+                "  \x1b[48;2;36;40;50m cargo test                             \x1b[0m\r\n",
+                "\r\n",
+            )
+            .as_bytes(),
+        );
+        // 3. Markdown blockquote (rows 8..10)
+        term.advance(
+            concat!(
+                "  │ Pessoal, finalizamos a migração do banco de dados de staging e o\r\n",
+                "  │ ambiente já está liberado para os testes do time.\r\n",
+                "\r\n",
+            )
+            .as_bytes(),
+        );
+        // 4. Literal fenced text block (rows 11..15)
+        term.advance(
+            concat!(
+                "  ```text\r\n",
+                "  Bom dia time! Segue o resumo da entrega de hoje com todos os itens\r\n",
+                "  validados em homologação.\r\n",
+                "  ```\r\n",
+                "\r\n",
+            )
+            .as_bytes(),
+        );
+
+        let blocks = term.visible_copy_blocks();
+        assert_eq!(blocks.len(), 4, "blocks: {blocks:?}");
+        assert_eq!(blocks[0].kind, BlockKind::Boxed);
+        assert!(blocks[0].is_code);
+        assert_eq!(
+            term.copy_block_text(&blocks[0]),
+            "printf \"\\033]52;c;%s\\007\" \"dGV4dG8=\"\necho \"ok\""
+        );
+
+        assert_eq!(blocks[1].kind, BlockKind::Shaded);
+        assert!(blocks[1].is_code);
+        assert_eq!(
+            term.copy_block_text(&blocks[1]),
+            "cargo build --release\ncargo test"
+        );
+
+        assert_eq!(blocks[2].kind, BlockKind::Quoted);
+        assert!(!blocks[2].is_code);
+        assert_eq!(
+            term.copy_block_text(&blocks[2]),
+            "Pessoal, finalizamos a migração do banco de dados de staging e o ambiente já está liberado para os testes do time."
+        );
+
+        assert_eq!(blocks[3].kind, BlockKind::Fenced);
+        assert!(!blocks[3].is_code);
+        assert_eq!(
+            term.copy_block_text(&blocks[3]),
+            "Bom dia time! Segue o resumo da entrega de hoje com todos os itens validados em homologação."
+        );
+    }
+
+    #[test]
+    fn excludes_composer_cursor_boxes_prompt_echoes_and_trees() {
+        let mut term = Term::new(80, 14);
+        // Directory tree must not be detected as a blockquote.
+        term.advance(
+            concat!(
+                "  │   foo.rs\r\n",
+                "  │   bar.rs\r\n",
+                "  └── baz.rs\r\n",
+                "\r\n",
+            )
+            .as_bytes(),
+        );
+        // Shaded user prompt echo (`❯ ...`) must not get a copy card.
+        term.advance(
+            concat!(
+                "  \x1b[48;2;40;44;56m ❯ escreve uma mensagem pro teams       \x1b[0m\r\n",
+                "  \x1b[48;2;40;44;56m   avisando do deploy                   \x1b[0m\r\n",
+                "\r\n",
+            )
+            .as_bytes(),
+        );
+        // Active input box containing the cursor must not get a copy card.
+        term.advance(
+            concat!(
+                "  ╭────────────────────────────────────────╮\r\n",
+                "  │ digitando aqui                         │\r\n",
+                "  ╰────────────────────────────────────────╯",
+            )
+            .as_bytes(),
+        );
+        // Move cursor inside the box (row 8, col 6 -> 1-based row 9, col 7).
+        term.advance(b"\x1b[9;7H");
+
+        let blocks = term.visible_copy_blocks();
+        assert!(blocks.is_empty(), "expected no blocks, got: {blocks:?}");
+    }
+
+    #[test]
+    fn detects_agy_ruled_code_blocks_and_soft_wrapped_pipe_blockquotes() {
+        let mut term = Term::new(72, 16);
+        // 1. Soft-wrapped ASCII-pipe blockquote (exact `agy` pattern: line 0 wraps onto line 1
+        // without a leading `|`, followed by line 2 starting with `| `).
+        term.advance(
+            concat!(
+                "| Pessoal, finalizamos o deploy da versão nova em produção agora pouco e todos\r\n",
+                "| os testes passaram sem erro.\r\n",
+                "\r\n",
+            )
+            .as_bytes(),
+        );
+        // 2. Compact horizontal-rule code block (exact `agy` pattern: `────────` top/bottom).
+        term.advance(
+            concat!(
+                "────────\r\n",
+                "  printf '  ╭─ teams ──────────╮\\n'\r\n",
+                "  printf '  │ ok               │\\n'\r\n",
+                "  printf '  ╰──────────────────╯\\n'\r\n",
+                "────────\r\n",
+            )
+            .as_bytes(),
+        );
+
+        let blocks = term.visible_copy_blocks();
+        assert_eq!(blocks.len(), 2, "blocks: {blocks:?}");
+        assert_eq!(blocks[0].kind, BlockKind::Quoted);
+        assert!(!blocks[0].is_code);
+        assert_eq!(
+            term.copy_block_text(&blocks[0]),
+            "Pessoal, finalizamos o deploy da versão nova em produção agora pouco e todos os testes passaram sem erro."
+        );
+
+        assert_eq!(blocks[1].kind, BlockKind::Ruled);
+        assert!(blocks[1].is_code);
+        assert_eq!(
+            term.copy_block_text(&blocks[1]),
+            concat!(
+                "printf '  ╭─ teams ──────────╮\\n'\n",
+                "printf '  │ ok               │\\n'\n",
+                "printf '  ╰──────────────────╯\\n'"
+            )
+        );
+    }
+
+    #[test]
+    fn skips_inline_code_chips_and_detects_single_row_quote_and_syntax_code() {
+        let mut term = Term::new(140, 14);
+        // Inline shaded code chips aligned across two prose rows must NOT form a Shaded card.
+        term.advance(
+            concat!(
+                "  • Blocos usam \x1b[48;2;40;44;56m BlockKind::Ruled \x1b[0m em copy.rs\r\n",
+                "  • Quotes usam \x1b[48;2;40;44;56m detect_quoted_bl \x1b[0m em term.rs\r\n",
+                "\r\n",
+            )
+            .as_bytes(),
+        );
+        // Single-row blockquote on a wide terminal.
+        term.advance(
+            "| Pessoal, deploy concluído em produção e monitoramento estável!\r\n\r\n".as_bytes(),
+        );
+        // Indented syntax-highlighted code block (indent 4) followed by a blank line and
+        // plain `agy` prose (indent 2) — the prose below must NOT be swallowed into the code card.
+        term.advance(
+            concat!(
+                "    \x1b[38;2;230;180;80mecho\x1b[0m \x1b[38;2;120;210;130m\"testando card\"\x1b[0m\r\n",
+                "    \x1b[38;2;230;180;80mprintf\x1b[0m \x1b[38;2;120;210;130m\"ok\"\x1b[0m\r\n",
+                "\r\n",
+                "  Bora ver! Apareceram os dois cards limpos?\r\n",
+            )
+            .as_bytes(),
+        );
+
+        let blocks = term.visible_copy_blocks();
+        assert_eq!(blocks.len(), 2, "blocks: {blocks:?}");
+        assert_eq!(blocks[0].kind, BlockKind::Quoted);
+        assert_eq!(
+            term.copy_block_text(&blocks[0]),
+            "Pessoal, deploy concluído em produção e monitoramento estável!"
+        );
+        assert_eq!(blocks[1].kind, BlockKind::Code);
+        assert!(blocks[1].is_code);
+        assert_eq!(
+            term.copy_block_text(&blocks[1]),
+            "echo \"testando card\"\nprintf \"ok\""
+        );
     }
 }

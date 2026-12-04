@@ -30,6 +30,10 @@ pub const TAB_HOVER: u32 = 10;
 pub const TOOLTIP: u32 = 11;
 /// Bottom-edge tab activity / completion accent bar (`icon`: 0 = attention, 1 = working ping-pong, 2 = progress).
 pub const TAB_STATUS: u32 = 12;
+/// Rounded subtle card outline wrapping a detected copyable terminal block.
+pub const BLOCK_CARD: u32 = 13;
+/// Floating copy/check button anchored inside a detected block card.
+pub const COPY_BUTTON: u32 = 14;
 
 pub const ICON_NONE: f32 = 0.0;
 pub const ICON_GEAR: f32 = 1.0;
@@ -41,8 +45,10 @@ pub const ICON_LIMITS_OK: f32 = 6.0;
 pub const ICON_LIMITS_WARN: f32 = 7.0;
 pub const ICON_LIMITS_CRIT: f32 = 8.0;
 pub const ICON_PLUS: f32 = 9.0;
+pub const ICON_COPY: f32 = 10.0;
+pub const ICON_CHECK: f32 = 11.0;
 
-const MAX_SHAPES: usize = 128;
+const MAX_SHAPES: usize = 192;
 
 /// A rounded rectangle in physical pixels.
 #[repr(C)]

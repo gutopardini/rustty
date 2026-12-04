@@ -18,6 +18,7 @@ pub mod cell;
 mod clipboard;
 pub mod color;
 pub mod confirm;
+pub mod copy;
 pub mod desktop;
 mod dnd;
 pub mod font;

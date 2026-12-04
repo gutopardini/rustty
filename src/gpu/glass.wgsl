@@ -64,6 +64,8 @@ const TAB_STRIP: u32 = 9u;
 const TAB_HOVER: u32 = 10u;
 const TOOLTIP: u32 = 11u;
 const TAB_STATUS: u32 = 12u;
+const BLOCK_CARD: u32 = 13u;
+const COPY_BUTTON: u32 = 14u;
 
 struct VsOut {
     @builtin(position) pos: vec4<f32>,
@@ -449,6 +451,96 @@ fn fs(in: VsOut) -> @location(0) vec4<f32> {
         let rim = (1.0 - smoothstep(0.0, 1.05 * s, abs(d))) * select(0.15, 0.16, light);
         card = over(vec4<f32>(border_tint * rim, rim), card);
         return card;
+    }
+
+    if (shape.kind == BLOCK_CARD) {
+        let copied = shape.lit > 0.75;
+        let hover = clamp(shape.lit * 2.0, 0.0, 1.0);
+        let glass_on = shape.icon > 0.5;
+        let ok_col = select(vec3<f32>(0.22, 0.85, 0.60), vec3<f32>(0.09, 0.64, 0.30), light);
+
+        let wash_rgb = select(
+            select(vec3<f32>(1.0), vec3<f32>(0.0), light),
+            ok_col,
+            copied,
+        );
+        let base_wash = select(
+            select(0.048, 0.032, light),
+            select(0.058, 0.040, light),
+            glass_on,
+        );
+        let wash_a = select(
+            mix(base_wash, base_wash * 1.75, hover) * mix(1.12, 0.78, t),
+            select(0.075, 0.058, light),
+            copied,
+        ) * cover;
+        var out = vec4<f32>(wash_rgb * wash_a, wash_a);
+
+        let neutral_rim = select(vec3<f32>(1.0), vec3<f32>(0.0), light);
+        let accent_rim = select(neutral_rim, shape.tint.rgb, shape.tint.a > 0.05);
+        let rim_rgb = select(mix(neutral_rim, accent_rim, hover * 0.55), ok_col, copied);
+        let rim_w = select(1.15 * s, 1.4 * s, copied || hover > 0.5);
+        let rim_alpha = select(
+            mix(select(0.19, 0.18, light), select(0.42, 0.36, light), hover),
+            select(0.75, 0.66, light),
+            copied,
+        );
+        let rim = (1.0 - smoothstep(0.0, rim_w, abs(d))) * rim_alpha;
+        out = over(vec4<f32>(rim_rgb * rim, rim), out);
+        return out;
+    }
+
+    if (shape.kind == COPY_BUTTON) {
+        let icon = u32(shape.icon + 0.5);
+        let copied = icon == 11u;
+        let ok_col = select(vec3<f32>(0.24, 0.88, 0.62), vec3<f32>(0.08, 0.62, 0.28), light);
+
+        // Soft drop shadow keeps the floating button readable over dense text.
+        let spread = max(4.0 * s, 0.001);
+        let d_drop = sd_round(p - vec2<f32>(0.0, 1.5 * s), center, half, r);
+        let drop = (1.0 - smoothstep(-0.25 * spread, spread, d_drop)) * select(0.34, 0.16, light);
+        var out = vec4<f32>(0.0, 0.0, 0.0, drop * (1.0 - cover));
+
+        let lift = select(vec3<f32>(1.0), vec3<f32>(0.0), light);
+        let body_rgb = mix(shape.tint.rgb, lift, shape.lit * select(0.11, 0.07, light));
+        let body_a = clamp(shape.tint.a + shape.lit * 0.08, 0.0, 1.0) * cover;
+        out = over(vec4<f32>(body_rgb * body_a, body_a), out);
+
+        let rim_rgb = select(select(vec3<f32>(1.0), vec3<f32>(0.0), light), ok_col, copied);
+        let rim_a = select(
+            mix(select(0.16, 0.15, light), select(0.38, 0.32, light), shape.lit),
+            select(0.72, 0.62, light),
+            copied,
+        );
+        let rim = (1.0 - smoothstep(0.0, 1.05 * s, abs(d))) * rim_a;
+        out = over(vec4<f32>(rim_rgb * rim, rim), out);
+
+        let side = 2.0 * min(half.x, half.y);
+        if (copied) {
+            let stroke = max(0.085 * side, 1.5 * s);
+            let a = center + vec2<f32>(-0.20 * side, 0.02 * side);
+            let b = center + vec2<f32>(-0.04 * side, 0.17 * side);
+            let c = center + vec2<f32>(0.22 * side, -0.15 * side);
+            let d_chk = min(segment_distance(p, a, b), segment_distance(p, b, c)) - 0.5 * stroke;
+            let mark = clamp(0.5 - d_chk, 0.0, 1.0);
+            let a_col = mark * 0.96;
+            return over(vec4<f32>(ok_col * a_col, a_col), out);
+        }
+
+        // Vector Copy icon: two overlapping rounded sheets (matches modern chat UI copy buttons).
+        let stroke = max(0.068 * side, 1.25 * s);
+        let sheet_h = vec2<f32>(0.155 * side, 0.19 * side);
+        let cr = max(0.045 * side, 1.2 * s);
+        let off = vec2<f32>(0.062 * side, 0.062 * side);
+        let d_front_fill = sd_round(p, center + off, sheet_h, cr);
+        let d_front = abs(d_front_fill) - 0.5 * stroke;
+        let d_back_raw = abs(sd_round(p, center - off, sheet_h, cr)) - 0.5 * stroke;
+        let d_back = max(d_back_raw, -(d_front_fill - 1.15 * stroke));
+        let d_copy = min(d_front, d_back);
+        let mark = clamp(0.5 - d_copy, 0.0, 1.0);
+        let ink_col = select(vec3<f32>(0.92), vec3<f32>(0.14), light);
+        let ink_a = mark * mix(0.66, 0.96, shape.lit);
+        return over(vec4<f32>(ink_col * ink_a, ink_a), out);
     }
 
     if (shape.kind == DIVIDER) {

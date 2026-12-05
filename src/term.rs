@@ -254,6 +254,8 @@ pub struct Snapshot {
     pub(crate) images: Vec<Placement>,
     pub cursor: Option<(u16, u16)>,
     pub(crate) composer: Option<[u16; 4]>,
+    pub(crate) voice_composer: Option<[u16; 4]>,
+    pub(crate) voice_composer_band: Option<[u16; 4]>,
     pub(crate) copy_blocks: Vec<CopyBlock>,
     pub title: String,
     pub title_changed: bool,
@@ -556,6 +558,92 @@ impl Term {
         prompt.then_some([left, top, right, bottom])
     }
 
+    /// Cell bounds `(composer_band, mic_anchor)` of the active prompt composer for agents with
+    /// horizontal-rule composers (Claude Code `❯ ` and Antigravity `> ` bounded by `────` rules).
+    /// Works even when Ink/React TUIs hide the hardware cursor (`DECTCEM` off) and draw a software cursor.
+    fn prompt_composer_bands(&self) -> Option<([u16; 4], [u16; 4])> {
+        if self.suspend || self.view_offset != 0 || self.cols < 24 || self.rows < 5 {
+            return None;
+        }
+        let is_space_cell = |cell: Cell| -> bool {
+            is_blank_cell(cell)
+                || (cell.flags & (WIDE | SPACER) == 0
+                    && char::from_u32(cell.cp).is_some_and(char::is_whitespace))
+        };
+        let is_rule_row = |r: u16| -> bool {
+            let line = &self.screen().lines[usize::from(r)];
+            let mut rules = 0usize;
+            for cell in &line.cells {
+                if matches!(char::from_u32(cell.cp), Some('─' | '━' | '═' | '⎯' | '―' | '—')) {
+                    rules += 1;
+                }
+            }
+            rules * 2 >= usize::from(self.cols)
+        };
+        let has_prompt = |r: u16| -> bool {
+            let line = &self.screen().lines[usize::from(r)];
+            let limit = line.cells.len().min(4);
+            for c in 0..limit {
+                if matches!(char::from_u32(line.cells[c].cp), Some('❯' | '>' | '›' | '⟩' | '❱' | '»')) {
+                    // Only whitespace cells may precede the prompt glyph on the input row.
+                    if (0..c).all(|p| is_space_cell(line.cells[p]))
+                        && (c + 1 >= line.cells.len()
+                            || is_space_cell(line.cells[c + 1])
+                            || line.cells[c + 1].flags & REVERSE != 0
+                            || line.cells[c + 1].bg != self.default_bg.pack())
+                    {
+                        return true;
+                    }
+                }
+            }
+            false
+        };
+
+        let anchor_band = |band_bot: u16| -> [u16; 4] {
+            let last_row = band_bot.saturating_sub(1);
+            [0, last_row, self.cols, last_row + 1]
+        };
+
+        // 1. Prefer the live hardware cursor row when visible.
+        if self.cursor_visible {
+            let cur_row = self.cursor.row;
+            let top_rule = (cur_row.saturating_sub(6)..cur_row).rev().find(|&r| is_rule_row(r));
+            let bot_rule = ((cur_row + 1)..(cur_row + 5).min(self.rows)).find(|&r| is_rule_row(r));
+            if top_rule.is_some() || bot_rule.is_some() {
+                let band_top = top_rule.map_or(cur_row.saturating_sub(3), |r| r + 1);
+                let band_bot = bot_rule.unwrap_or((cur_row + 1).min(self.rows));
+                if band_top <= cur_row
+                    && band_bot > cur_row
+                    && band_bot - band_top <= 8
+                    && (band_top..=cur_row).any(has_prompt)
+                {
+                    let band = [0, band_top, self.cols, band_bot];
+                    return Some((band, anchor_band(band_bot)));
+                }
+            }
+        }
+
+        // 2. Ink/React TUIs (Claude Code, Antigravity `agy`) hide the hardware cursor and draw
+        // a software cursor inside the bottom composer band bounded by horizontal rules.
+        let scan_top = self.rows.saturating_sub(18);
+        for prompt_row in (scan_top..self.rows).rev() {
+            if !has_prompt(prompt_row) {
+                continue;
+            }
+            let top_rule = (prompt_row.saturating_sub(3)..prompt_row).rev().find(|&r| is_rule_row(r));
+            let bot_rule = ((prompt_row + 1)..(prompt_row + 7).min(self.rows)).find(|&r| is_rule_row(r));
+            if top_rule.is_some() || bot_rule.is_some() {
+                let band_top = top_rule.map_or(prompt_row, |r| r + 1);
+                let band_bot = bot_rule.unwrap_or((prompt_row + 1).min(self.rows));
+                if band_bot > band_top && band_bot - band_top <= 8 {
+                    let band = [0, band_top, self.cols, band_bot];
+                    return Some((band, anchor_band(band_bot)));
+                }
+            }
+        }
+        None
+    }
+
     pub fn advance(&mut self, mut bytes: &[u8]) {
         while !bytes.is_empty() {
             let (used, job) = self.advance_until_image(bytes);
@@ -847,6 +935,8 @@ impl Term {
             out.full = false;
             out.cursor = None;
             out.composer = None;
+            out.voice_composer = None;
+            out.voice_composer_band = None;
             if title_changed {
                 out.title.push_str(&self.title);
             }
@@ -916,8 +1006,12 @@ impl Term {
         out.full = full;
         out.cursor = cursor;
         let composer = self.codex_composer();
+        let prompt_bands = self.prompt_composer_bands();
         out.composer = composer;
-        out.copy_blocks.extend(self.detect_visible_copy_blocks(composer));
+        out.voice_composer = prompt_bands.map(|(_, anchor)| anchor);
+        out.voice_composer_band = prompt_bands.map(|(band, _)| band);
+        let copy_composer = composer.or(out.voice_composer_band);
+        out.copy_blocks.extend(self.detect_visible_copy_blocks(copy_composer));
         if title_changed {
             out.title.push_str(&self.title);
         }
@@ -1325,8 +1419,10 @@ impl Term {
 
     /// Detects visually delimited and transcript-matched copyable blocks on the current viewport.
     pub fn visible_copy_blocks(&self) -> Vec<CopyBlock> {
-        let composer = self.codex_composer();
-        self.detect_visible_copy_blocks(composer)
+        let copy_composer = self
+            .codex_composer()
+            .or_else(|| self.prompt_composer_bands().map(|(band, _)| band));
+        self.detect_visible_copy_blocks(copy_composer)
     }
 
     fn detect_visible_copy_blocks(&self, composer: Option<[u16; 4]>) -> Vec<CopyBlock> {
@@ -4112,6 +4208,37 @@ mod tests {
         tui.advance(b"\x1b[3;3H");
         let tui_blocks = tui.visible_copy_blocks();
         assert!(tui_blocks.is_empty(), "expected no footer task card, got: {tui_blocks:?}");
+
+        // Dismissible TUI announcement banners (`┃ ... \n┃ esc to dismiss`) must NOT become copy cards.
+        let mut banner = Term::new(80, 10);
+        banner.advance(
+            concat!(
+                "┃ Gemini 4 Carbon now available!\r\n",
+                "┃ Both Carbon and Argon are now included for much longer.\r\n",
+                "┃ esc to dismiss\r\n",
+            )
+            .as_bytes(),
+        );
+        assert!(banner.visible_copy_blocks().is_empty());
+
+        // Shaded running-task tray below an active `agy` composer (hidden cursor) must NOT become a copy card.
+        let mut task_tray = Term::new(100, 12);
+        let hr100 = "─".repeat(100);
+        let bg = "\x1b[48;2;24;28;38m";
+        let rst = "\x1b[0m";
+        task_tray.advance(
+            format!(
+                "\x1b[?25l\r\n\r\n\r\n\r\n\r\n\r\n{hr100}\r\n> \x1b[7m \x1b[0m\r\n{hr100}\r\n{bg}{:<100}{rst}\r\n{bg}{:<100}{rst}\r\n? for shortcuts   1 task(s) · /tasks",
+                "",
+                " • [18:41:55] cargo build --release --bin rustty ... running",
+            )
+            .as_bytes(),
+        );
+        assert!(
+            task_tray.visible_copy_blocks().is_empty(),
+            "expected no card on running-task tray below composer, got: {:?}",
+            task_tray.visible_copy_blocks()
+        );
     }
 
     #[test]
@@ -4341,5 +4468,53 @@ mod tests {
         assert!(copied.starts_with("Olá, pessoal. Todos\n\nPR aguardando review"));
         assert!(copied.contains("🔍 [Chave da task]"));
         assert!(copied.ends_with("• Task: [link completo da task]"));
+    }
+
+    #[test]
+    fn detects_claude_and_agy_prompt_composer_band_for_voice_button() {
+        let mut term = Term::new(80, 10);
+        let hr = "─".repeat(80);
+        term.advance(format!("\r\n\r\n{hr}\r\n❯ \r\n{hr}\r\n? for shortcuts").as_bytes());
+        // Cursor sits on row 3 (1-based row 4), col 2 (1-based col 3), inside the prompt band.
+        term.advance(b"\x1b[4;3H");
+        let snap = term.snapshot();
+        assert_eq!(snap.voice_composer, Some([0, 3, 80, 4]));
+
+        // Ink/React TUIs hide the hardware cursor (`DECTCEM` off) and Claude Code puts NBSP
+        // (`\u{00a0}`) after `❯` before the reverse-video software cursor.
+        let mut hidden = Term::new(80, 10);
+        hidden.advance(
+            format!("\x1b[?25l\r\n\r\n\r\n{hr}\r\n❯\u{00a0}\x1b[7mT\x1b[0mry \"write a test\"\r\n{hr}\r\n? for shortcuts").as_bytes(),
+        );
+        assert_eq!(hidden.snapshot().voice_composer, Some([0, 4, 80, 5]));
+
+        // Multi-line dictated text reaching the right edge of row 0 anchors the mic cleanly on
+        // the bottom line (where the right edge is free) so text never slides behind the button.
+        let mut wrapped = Term::new(40, 10);
+        let hr40 = "─".repeat(40);
+        wrapped.advance(
+            format!(
+                "\x1b[?25l\r\n{hr40}\r\n> Texto bem longo que encosta na bordaa\r\n  continua aqui\r\n{hr40}\r\n◦ Recording 00:05"
+            )
+            .as_bytes(),
+        );
+        assert_eq!(wrapped.snapshot().voice_composer, Some([0, 3, 40, 4]));
+
+        // Even when a long placeholder fills up to the right edge of a narrow window, the mic
+        // stays fixed inside the composer row instead of jumping above/below the horizontal rules.
+        let mut narrow = Term::new(72, 10);
+        let hr72 = "─".repeat(72);
+        narrow.advance(
+            format!(
+                "\x1b[?25l\r\n┃ esc to dismiss\r\n{hr72}\r\n> \x1b[7mA\x1b[0muto mode: edits & safe commands auto-approved (shift+tab to cycle)\r\n{hr72}\r\n? for shortcuts                       auto · Gemini 4 Neon · high"
+            )
+            .as_bytes(),
+        );
+        assert_eq!(narrow.snapshot().voice_composer, Some([0, 3, 72, 4]));
+
+        // Plain screen without prompt rules returns None.
+        let mut plain = Term::new(80, 10);
+        plain.advance(b"hello world");
+        assert_eq!(plain.snapshot().voice_composer, None);
     }
 }

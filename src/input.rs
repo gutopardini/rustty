@@ -14,6 +14,8 @@ pub enum Input {
     GotoTab(usize),
     Copy,
     Paste,
+    /// Toggle native voice input on supported AI CLIs (`ctrl+shift+m`).
+    Voice,
     /// Kitty's set-tab-title: `ctrl+alt+shift+w`.
     RenameTab,
 }
@@ -68,6 +70,7 @@ pub fn encode_parts(
                 match ch.to_ascii_lowercase() {
                     'c' => return Some(Input::Copy),
                     'v' => return Some(Input::Paste),
+                    'm' => return Some(Input::Voice),
                     _ => {}
                 }
             }

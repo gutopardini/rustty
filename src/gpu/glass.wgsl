@@ -66,6 +66,9 @@ const TOOLTIP: u32 = 11u;
 const TAB_STATUS: u32 = 12u;
 const BLOCK_CARD: u32 = 13u;
 const COPY_BUTTON: u32 = 14u;
+const VOICE_BUTTON: u32 = 15u;
+const VOICE_PILL: u32 = 16u;
+const VOICE_BAR: u32 = 17u;
 
 struct VsOut {
     @builtin(position) pos: vec4<f32>,
@@ -556,6 +559,120 @@ fn fs(in: VsOut) -> @location(0) vec4<f32> {
         let ink_col = select(vec3<f32>(0.92), vec3<f32>(0.14), light);
         let ink_a = mark * mix(0.66, 0.96, shape.lit);
         return over(vec4<f32>(ink_col * ink_a, ink_a), out);
+    }
+
+    if (shape.kind == VOICE_BUTTON) {
+        let recording = shape.icon > 0.5;
+        let accent = select(select(vec3<f32>(1.0), vec3<f32>(0.0), light), shape.tint.rgb, shape.tint.a > 0.05);
+        let hot_accent = min(accent * 1.18 + vec3<f32>(0.08), vec3<f32>(1.0));
+
+        let spread = max(4.5 * s, 0.001);
+        let d_drop = sd_round(p - vec2<f32>(0.0, 1.5 * s), center, half, r);
+        let drop = (1.0 - smoothstep(-0.25 * spread, spread, d_drop)) * select(0.36, 0.16, light);
+        var out = vec4<f32>(0.0, 0.0, 0.0, drop * (1.0 - cover));
+
+        if (recording) {
+            // Smoothly reach exact 0 before the quad margin so the glow never clips to a square.
+            let halo_r = max(min(margin() - 1.0 * s, 8.0 * s), 1.0);
+            let falloff = 1.0 - smoothstep(0.0, halo_r, max(d, 0.0));
+            let halo = falloff * falloff * select(0.46, 0.24, light) * (1.0 - cover);
+            out = over(vec4<f32>(accent * halo, halo), out);
+        }
+
+        let base_bg = select(vec3<f32>(0.11, 0.13, 0.17), vec3<f32>(0.95, 0.96, 0.98), light);
+        let lit_bg = mix(base_bg, accent, select(shape.lit * 0.14, 0.24, recording));
+        let body_a = select(mix(0.84, 0.94, shape.lit), 0.92, recording) * cover;
+        out = over(vec4<f32>(lit_bg * body_a, body_a), out);
+
+        // Top specular frost highlight inside the circular glass pill.
+        let frost = (1.0 - smoothstep(0.0, 0.65, t)) * select(0.09, 0.05, light) * cover;
+        out = over(vec4<f32>(vec3<f32>(1.0) * frost, frost), out);
+
+        let rim_rgb = select(mix(select(vec3<f32>(1.0), vec3<f32>(0.0), light), accent, shape.lit * 0.72), hot_accent, recording);
+        let rim_w = select(1.1 * s, 1.45 * s, recording || shape.lit > 0.5);
+        let rim_a = select(
+            mix(select(0.20, 0.18, light), select(0.58, 0.48, light), shape.lit),
+            select(0.88, 0.78, light),
+            recording,
+        );
+        let rim = (1.0 - smoothstep(0.0, rim_w, abs(d))) * rim_a;
+        out = over(vec4<f32>(rim_rgb * rim, rim), out);
+
+        // Analytical vector SDF Microphone icon: capsule head + U-cradle + stand + base.
+        let side = 2.0 * min(half.x, half.y);
+        let stroke = max(0.068 * side, 1.3 * s);
+        let cap_c = center + vec2<f32>(0.0, -0.09 * side);
+        let cap_h = vec2<f32>(0.092 * side, 0.155 * side);
+        let d_cap = sd_round(p, cap_c, cap_h, cap_h.x);
+
+        let arc_c = center + vec2<f32>(0.0, -0.03 * side);
+        let arc_r = 0.185 * side;
+        let rel = p - arc_c;
+        let d_arc = select(
+            min(
+                length(p - (arc_c + vec2<f32>(-arc_r, 0.0))),
+                length(p - (arc_c + vec2<f32>(arc_r, 0.0))),
+            ),
+            abs(length(rel) - arc_r),
+            rel.y >= 0.0,
+        ) - 0.5 * stroke;
+        let d_arm_l = segment_distance(
+            p,
+            arc_c + vec2<f32>(-arc_r, -0.05 * side),
+            arc_c + vec2<f32>(-arc_r, 0.0),
+        ) - 0.5 * stroke;
+        let d_arm_r = segment_distance(
+            p,
+            arc_c + vec2<f32>(arc_r, -0.05 * side),
+            arc_c + vec2<f32>(arc_r, 0.0),
+        ) - 0.5 * stroke;
+        let d_stem = segment_distance(
+            p,
+            center + vec2<f32>(0.0, 0.155 * side),
+            center + vec2<f32>(0.0, 0.255 * side),
+        ) - 0.5 * stroke;
+        let d_foot = segment_distance(
+            p,
+            center + vec2<f32>(-0.105 * side, 0.255 * side),
+            center + vec2<f32>(0.105 * side, 0.255 * side),
+        ) - 0.5 * stroke;
+
+        let d_mic = min(d_cap, min(min(d_arc, min(d_arm_l, d_arm_r)), min(d_stem, d_foot)));
+        let mark = clamp(0.5 - d_mic, 0.0, 1.0);
+        let ink_col = select(vec3<f32>(0.95), vec3<f32>(0.12), light && !recording);
+        let ink_a = mark * select(mix(0.76, 0.98, shape.lit), 0.98, recording);
+        return over(vec4<f32>(ink_col * ink_a, ink_a), out);
+    }
+
+    if (shape.kind == VOICE_PILL) {
+        let accent = shape.tint.rgb;
+        let spread = max(8.0 * s, 0.001);
+        let d_drop = sd_round(p - vec2<f32>(0.0, 3.5 * s), center, half, r);
+        let drop = (1.0 - smoothstep(-0.3 * spread, spread, d_drop)) * select(0.46, 0.22, light);
+        var card = vec4<f32>(0.0, 0.0, 0.0, drop * (1.0 - cover));
+
+        let body_rgb = select(vec3<f32>(0.075, 0.086, 0.122), vec3<f32>(0.953, 0.961, 0.976), light);
+        let body_a = shape.tint.a;
+        let body = vec4<f32>(body_rgb * body_a, body_a) * cover;
+        card = over(body, card);
+
+        // Subtle glass top sheen + agent-colored ambient glow around the left recording dot.
+        let frost = mix(select(0.08, 0.12, light), 0.01, t) * cover;
+        card = over(vec4<f32>(vec3<f32>(1.0) * frost, frost), card);
+        let u = clamp((p.x - shape.rect.x) / max(shape.rect.z, 1.0), 0.0, 1.0);
+        let left_wash = exp(-length(vec2<f32>(u * 3.4, (t - 0.5) * 1.8)) * 1.9) * select(0.16, 0.08, light) * cover;
+        card = over(vec4<f32>(accent * left_wash, left_wash * 0.5), card);
+
+        let neutral_rim = select(vec3<f32>(1.0), vec3<f32>(0.0), light);
+        let rim_rgb = mix(accent, neutral_rim, smoothstep(0.0, 0.65, u));
+        let rim = (1.0 - smoothstep(0.0, 1.2 * s, abs(d))) * select(0.36, 0.26, light);
+        card = over(vec4<f32>(rim_rgb * rim, rim), card);
+        return card;
+    }
+
+    if (shape.kind == VOICE_BAR) {
+        let a = clamp(shape.tint.a, 0.0, 1.0) * cover;
+        return vec4<f32>(shape.tint.rgb * a, a);
     }
 
     if (shape.kind == DIVIDER) {

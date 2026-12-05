@@ -832,6 +832,35 @@ where
         &mut blocks,
     );
 
+    // Exclude blocks overlapping or sitting below the active prompt composer (running task trays,
+    // bottom toolbars, status strips), as well as dismissible CLI announcement banners.
+    blocks.retain(|b| {
+        if composer.is_some_and(|c| b.rect[3] > c[1]) {
+            return false;
+        }
+        if b.kind == BlockKind::Transcript {
+            return true;
+        }
+        let start_idx = b.lines.0.saturating_sub(abs_base) as usize;
+        let end_idx = (b.lines.1.saturating_sub(abs_base) as usize).min(total_lines.saturating_sub(1));
+        for cur in (start_idx..=end_idx).rev() {
+            let Some(v) = get_line(cur) else { continue };
+            let lo = usize::from(b.inner_cols.0).min(v.cells.len());
+            let hi = usize::from(b.inner_cols.1).min(v.cells.len());
+            let Some((c_start, c_end)) = content_bounds(v.cells, lo, hi) else { continue };
+            let text = line_slice_text(v.cells, c_start, c_end);
+            let trimmed = text
+                .trim()
+                .trim_matches(|ch| matches!(ch, '│' | '┃' | '║' | '|' | '─' | '━' | '═' | '╭' | '╰' | '┌' | '└' | '╮' | '╯' | '┐' | '┘'))
+                .trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            return !is_dismissible_banner_hint(trimmed);
+        }
+        true
+    });
+
     blocks.sort_by_key(|b| (b.rect[1], b.rect[0]));
     blocks.truncate(MAX_COPY_BLOCKS);
     blocks
@@ -1519,8 +1548,13 @@ fn detect_shaded_blocks<'a, F>(
             row = next_row;
             continue;
         }
-        // Skip full-width bottom status panels with only 2 rows at the very bottom edge.
-        if vis_bottom == rows && vis_bottom - vis_top <= 2 && left == 0 && right >= usize::from(cols) {
+        // Skip full-width bottom status/task panels near the bottom edge with at most 2 content lines.
+        if vis_bottom + 2 >= rows
+            && vis_bottom - vis_top <= 3
+            && left <= 2
+            && right + 2 >= usize::from(cols)
+            && non_empty_count <= 2
+        {
             row = next_row;
             continue;
         }
@@ -1565,6 +1599,14 @@ fn quote_bar_col(cells: &[Cell]) -> Option<(usize, char)> {
     Some((col, ch))
 }
 
+fn is_dismissible_banner_hint(text: &str) -> bool {
+    let lower = text.trim().to_ascii_lowercase();
+    lower == "esc to dismiss"
+        || lower == "press esc to dismiss"
+        || lower.ends_with("to dismiss")
+        || lower.ends_with("esc to close")
+        || lower.starts_with("press enter to continue")
+}
 fn is_tree_connector_at(cells: &[Cell], col: usize) -> bool {
     cells
         .get(col)
@@ -1650,6 +1692,7 @@ fn detect_quoted_blocks<'a, F>(
         let mut non_empty = 0usize;
         let mut max_end = bar_col + 20;
         let mut content_chars = 0usize;
+        let mut last_line_text = String::new();
         for cur in abs_top..=abs_bot {
             if let Some(v) = get_line(cur) {
                 let start_col = if cur > abs_top && get_line(cur - 1).is_some_and(|p| p.wrapped) {
@@ -1661,8 +1704,13 @@ fn detect_quoted_blocks<'a, F>(
                     non_empty += 1;
                     max_end = max_end.max(end);
                     content_chars += end.saturating_sub(c_start);
+                    last_line_text = line_slice_text(v.cells, c_start, end);
                 }
             }
+        }
+        if is_dismissible_banner_hint(&last_line_text) {
+            row = next_row;
+            continue;
         }
         let right = ((max_end + 6).max(bar_col + 28) as u16).min(cols);
         let rect = [bar_col as u16, vis_top, right, vis_bottom];

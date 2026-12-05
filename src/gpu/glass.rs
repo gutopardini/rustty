@@ -34,6 +34,12 @@ pub const TAB_STATUS: u32 = 12;
 pub const BLOCK_CARD: u32 = 13;
 /// Floating copy/check button anchored inside a detected block card.
 pub const COPY_BUTTON: u32 = 14;
+/// Circular Liquid Glass microphone button anchored at the end of the active prompt input.
+pub const VOICE_BUTTON: u32 = 15;
+/// Floating Liquid Glass recording capsule pill centered above the bottom tab bar.
+pub const VOICE_PILL: u32 = 16;
+/// Individual live audio waveform bar rendered inside `VOICE_PILL`.
+pub const VOICE_BAR: u32 = 17;
 
 pub const ICON_NONE: f32 = 0.0;
 pub const ICON_GEAR: f32 = 1.0;

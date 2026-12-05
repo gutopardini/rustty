@@ -37,6 +37,7 @@ pub mod simd;
 pub mod tabs;
 pub mod term;
 pub mod titlebar;
+pub mod voice;
 
 pub use cell::{Cell, BOLD, DIM, ITALIC, REVERSE, SPACER, UNDERLINE, WIDE};
 pub use term::Term;

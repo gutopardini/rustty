@@ -32,9 +32,9 @@ use crate::font::{Atlas, Face};
 use crate::gpu::{
     GlassShape, Renderer, GLASS_BAR, GLASS_BLOCK_CARD, GLASS_BUTTON, GLASS_COPY_BUTTON,
     GLASS_DIVIDER, GLASS_DOT, GLASS_LIMITS_CARD, GLASS_LIMITS_ICON, GLASS_SHEET, GLASS_TAB_HOVER,
-    GLASS_TAB_STATUS, GLASS_TAB_STRIP, GLASS_TOOLTIP, ICON_CHECK, ICON_CLOSE, ICON_COPY,
-    ICON_LIMITS_CRIT, ICON_LIMITS_OK, ICON_LIMITS_WARN, ICON_MAXIMIZE, ICON_MINIMIZE, ICON_PLUS,
-    ICON_RESTORE,
+    GLASS_TAB_STATUS, GLASS_TAB_STRIP, GLASS_TOOLTIP, GLASS_VOICE_BAR, GLASS_VOICE_BUTTON,
+    GLASS_VOICE_PILL, ICON_CHECK, ICON_CLOSE, ICON_COPY, ICON_LIMITS_CRIT, ICON_LIMITS_OK,
+    ICON_LIMITS_WARN, ICON_MAXIMIZE, ICON_MINIMIZE, ICON_PLUS, ICON_RESTORE,
 };
 use crate::input::{self, Input};
 use crate::limits::{self, Health as LimitsHealth, Popover, PopoverHit};
@@ -46,6 +46,7 @@ use crate::settings::{self, Panel, PanelHit, Ui};
 use crate::tabs::{self, Bar, BarHit};
 use crate::term::{Snapshot, Term, TermSignals};
 use crate::titlebar::{self, TitleBar, TitleHit};
+use crate::voice::{self, VoiceSession, WAVE_BARS};
 
 #[derive(Debug)]
 enum Wake {
@@ -613,6 +614,16 @@ struct App {
     /// Active checkmark confirmation `(tab_id, block_lines, expires_at)`.
     copy_feedback: Option<(u64, (u64, u64), Instant)>,
     blocks_dirty: bool,
+    /// Prompt composer row bounds `[left, top, right, bottom]` for native voice agents (Claude / Agy).
+    voice_composer: Option<[u16; 4]>,
+    voice_composer_band: Option<[u16; 4]>,
+    voice_btn_rect: Option<[f32; 4]>,
+    voice_pill_rect: Option<[f32; 4]>,
+    voice_stop_rect: Option<[f32; 4]>,
+    voice_btn_hot: bool,
+    voice_stop_hot: bool,
+    voice: Option<VoiceSession>,
+    voice_dirty: bool,
 }
 
 impl App {
@@ -761,6 +772,15 @@ impl App {
         self.copy_hover_card = None;
         self.copy_hover_btn = None;
         self.blocks_dirty = true;
+        self.stop_voice(true);
+        self.voice_composer = None;
+        self.voice_composer_band = None;
+        self.voice_btn_rect = None;
+        self.voice_pill_rect = None;
+        self.voice_stop_rect = None;
+        self.voice_btn_hot = false;
+        self.voice_stop_hot = false;
+        self.voice_dirty = true;
         let tab_id = self.tabs[index].id;
         self.tabs[index].activity.clear_attention();
         self.notifier.dismiss(tab_id);
@@ -782,6 +802,10 @@ impl App {
     fn close_tab(&mut self, index: usize) {
         if index >= self.tabs.len() {
             return;
+        }
+        if self.voice.as_ref().is_some_and(|v| v.tab_id == self.tabs[index].id) {
+            self.voice = None;
+            self.voice_dirty = true;
         }
         self.notifier.dismiss(self.tabs[index].id);
         if self.tab_edit.as_ref().is_some_and(|edit| edit.index == index) {
@@ -1035,6 +1059,7 @@ impl App {
         let animate_status = std::mem::replace(&mut self.status_anim_dirty, false);
         let draw_open_with = self.open_with_dirty;
         let draw_blocks = std::mem::replace(&mut self.blocks_dirty, false);
+        let draw_voice = std::mem::replace(&mut self.voice_dirty, false);
         if snap.is_none()
             && !self.bar_dirty
             && !stamp_panel
@@ -1043,6 +1068,7 @@ impl App {
             && !animate_status
             && !draw_open_with
             && !draw_blocks
+            && !draw_voice
         {
             return;
         }
@@ -1066,6 +1092,8 @@ impl App {
         let tab_id = self.tabs[active].id;
         if let Some(snap) = snap {
             if !snap.suspended {
+                self.voice_composer = snap.voice_composer;
+                self.voice_composer_band = snap.voice_composer_band;
                 self.copy_blocks.clear();
                 self.copy_blocks.extend_from_slice(&snap.copy_blocks);
                 if self.copy_hover_card.is_some_and(|i| i >= self.copy_blocks.len()) {
@@ -1202,6 +1230,7 @@ impl App {
         let origin = (self.grid_left as f32, (scrollbar.top + self.grid_pad_top) as f32);
         let mut tooltip_card: Option<[f32; 4]> = None;
         let mut menu_highlight_rect: Option<[f32; 4]> = None;
+        let mut voice_pill_layout: Option<VoicePillLayout> = None;
         if draw_confirm || self.tab_edit.is_some() {
             self.tooltip_uploaded = false;
             self.open_with_dirty = false;
@@ -1286,6 +1315,33 @@ impl App {
             self.open_with_dirty = false;
             self.tooltip_uploaded = true;
             tooltip_card = Some(rect);
+        } else if show_terminal
+            && !self.limits_open
+            && self.open_with.is_none()
+            && self.tab_edit.is_none()
+            && let Some(voice_session) = self.voice.as_ref().filter(|v| v.tab_id == tab_id)
+        {
+            let timer = voice_session.elapsed_label();
+            let badge = voice::command_badge(voice_session.agent);
+            let (cols, cells) = voice::render_pill_text(&timer, badge, theme);
+            let layout = compute_voice_pill_layout(
+                cols,
+                cell,
+                origin,
+                self.grid_cols,
+                self.grid_rows,
+                self.voice_composer_band.or(self.voice_composer),
+                size,
+                chrome_h,
+                tab_bar_h,
+                scale,
+            );
+            gpu.upload_floating_cells(&mut self.atlas, &self.face, layout.text_x, layout.text_y, cols, 1, &cells);
+            self.open_with_menu = None;
+            self.open_with_layout = None;
+            self.open_with_dirty = false;
+            self.tooltip_uploaded = true;
+            voice_pill_layout = Some(layout);
         } else if !self.ui.open
             && !self.confirm_close
             && self.tab_edit.is_none()
@@ -1425,6 +1481,95 @@ impl App {
                         .with_icon(if is_copied { ICON_CHECK } else { ICON_COPY }),
                 );
             }
+        }
+        // Compact circular Liquid Glass microphone button anchored at the right end of the active
+        // input row, shown ONLY for agents with native voice support (Claude `/voice`, Agy `/record`).
+        self.voice_btn_rect = None;
+        self.voice_pill_rect = None;
+        self.voice_stop_rect = None;
+        let voice_recording = self.voice.as_ref().is_some_and(|v| v.tab_id == tab_id);
+        let show_voice_btn = show_terminal
+            && !self.limits_open
+            && self.open_with.is_none()
+            && self.tab_edit.is_none()
+            && self.presented_tab == Some(tab_id)
+            && voice::supports_native_voice(self.tabs[active].agent)
+            && (self.voice_composer.is_some() || voice_recording);
+        if show_voice_btn {
+            let band = self
+                .voice_composer
+                .unwrap_or([0, self.grid_rows.saturating_sub(3), self.grid_cols, self.grid_rows.saturating_sub(2)]);
+            let btn = voice_button_layout(band, origin, cell, self.grid_cols, self.grid_rows, scale);
+            let accent = self.tabs[active].agent.map_or(theme.accent, Agent::color);
+            self.voice_btn_rect = Some(btn);
+            shapes.push(
+                GlassShape::new(btn[0], btn[1], btn[2], btn[3], GLASS_VOICE_BUTTON)
+                    .with_tint(accent, 1.0)
+                    .with_lit(if self.voice_btn_hot { 1.0 } else { 0.0 })
+                    .with_icon(if voice_recording { 1.0 } else { 0.0 }),
+            );
+        }
+        if let Some(layout) = voice_pill_layout
+            && let Some(voice_session) = self.voice.as_ref().filter(|v| v.tab_id == tab_id)
+        {
+            let s = scale as f32;
+            let pill_alpha = if light {
+                if self.ui.glass { 0.92 } else { 0.98 }
+            } else if self.ui.glass {
+                0.88
+            } else {
+                0.96
+            };
+            // Match the active AI's brand color (same palette as the tab's Working bar).
+            let accent = voice_session.agent.color();
+            self.voice_pill_rect = Some(layout.pill);
+            self.voice_stop_rect = Some(layout.stop);
+            shapes.push(
+                GlassShape::new(layout.pill[0], layout.pill[1], layout.pill[2], layout.pill[3], GLASS_VOICE_PILL)
+                    .with_radius(layout.pill[3] * 0.5)
+                    .with_tint(accent, pill_alpha),
+            );
+            shapes.push(
+                GlassShape::new(layout.dot[0], layout.dot[1], layout.dot[2], layout.dot[3], GLASS_DOT)
+                    .with_tint(accent, 1.0)
+                    .with_icon(1.0),
+            );
+            let bars = voice_session.bars();
+            let bar_w = (2.2 * s).max(2.0);
+            let bar_gap = (2.4 * s).max(2.0);
+            let wave_cy = layout.wave[1] + layout.wave[3] * 0.5;
+            let half_i = (WAVE_BARS as f32 - 1.0) * 0.5;
+            for (idx, level) in bars.iter().enumerate() {
+                let bh = (layout.wave[3] * level.clamp(0.14, 1.0)).max(3.5 * s);
+                let bx = (layout.wave[0] + idx as f32 * (bar_w + bar_gap)).round();
+                let by = (wave_cy - bh * 0.5).round();
+                let center_prox = 1.0 - ((idx as f32 - half_i).abs() / half_i.max(1.0));
+                let tint = if center_prox > 0.55 {
+                    accent
+                } else if light {
+                    crate::color::Rgb::new(0x2A, 0x30, 0x3D)
+                } else {
+                    crate::color::Rgb::new(0xD8, 0xDE, 0xEA)
+                };
+                let alpha = 0.55 + 0.40 * center_prox;
+                shapes.push(
+                    GlassShape::new(bx, by, bar_w, bh, GLASS_VOICE_BAR)
+                        .with_radius(bar_w * 0.5)
+                        .with_tint(tint, alpha),
+                );
+            }
+            shapes.push(GlassShape::new(
+                layout.divider[0],
+                layout.divider[1],
+                layout.divider[2],
+                layout.divider[3],
+                GLASS_DIVIDER,
+            ));
+            shapes.push(
+                GlassShape::new(layout.stop[0], layout.stop[1], layout.stop[2], layout.stop[3], GLASS_TAB_HOVER)
+                    .with_radius(layout.stop[3] * 0.5)
+                    .with_lit(if self.voice_stop_hot { 0.18 } else { 0.08 }),
+            );
         }
         if !self.ui.glass {
             // In opaque mode, draw both the AI limits layers and settings gear as matched,
@@ -2085,6 +2230,16 @@ impl App {
         }
         match action {
             Some(Input::Bytes(bytes)) => {
+                if self.voice.as_ref().is_some_and(|v| v.tab_id == self.tabs[active].id) {
+                    if bytes == b"\x1b" {
+                        self.stop_voice(true);
+                        return;
+                    }
+                    if bytes == b"\r" {
+                        self.stop_voice(false);
+                        return;
+                    }
+                }
                 self.clear_selection();
                 if self.tabs[active].activity.on_input(Instant::now()) {
                     self.bar_dirty = true;
@@ -2095,6 +2250,7 @@ impl App {
             }
             Some(Input::Copy) => self.copy_selection(),
             Some(Input::Paste) => self.paste(false),
+            Some(Input::Voice) => self.toggle_voice(),
             Some(Input::Scroll(delta)) => {
                 let top = self.tabs[active].session.update(|term| {
                     term.scroll_view(delta);
@@ -2704,7 +2860,12 @@ impl App {
         if self.tab_edit.is_some() && !self.rename_click() && !self.place_label_cursor() {
             self.cancel_label_edit();
         }
-        if self.try_copy_block_click() || self.try_scroll_drag() || self.on_bar_press() || self.begin_selection() {
+        if self.try_voice_click()
+            || self.try_copy_block_click()
+            || self.try_scroll_drag()
+            || self.on_bar_press()
+            || self.begin_selection()
+        {
             return;
         }
         self.on_click();
@@ -2855,6 +3016,72 @@ impl App {
             self.selection_dirty = true;
             self.redraw();
         }
+    }
+
+    fn toggle_voice(&mut self) {
+        if self.tabs.is_empty() || self.ui.open || self.limits_open || self.confirm_close {
+            return;
+        }
+        let active = self.active.min(self.tabs.len() - 1);
+        let tab_id = self.tabs[active].id;
+        if self.voice.as_ref().is_some_and(|v| v.tab_id == tab_id) {
+            self.stop_voice(false);
+            return;
+        }
+        let Some(agent) = self.tabs[active].agent.filter(|&a| voice::supports_native_voice(Some(a))) else {
+            return;
+        };
+        self.stop_voice(true);
+        let (session, initial_bytes) = VoiceSession::start(tab_id, agent);
+        if !initial_bytes.is_empty() {
+            if let Err(err) = self.tabs[active].session.pty.write_all(&initial_bytes) {
+                tracing::warn!(%err, "voice pty write");
+            }
+        }
+        // If Claude voice was disabled, `/voice\r` toggles the setting on; don't hold open a recording pill.
+        if agent == Agent::Claude && session.claude_mode == voice::ClaudeVoiceMode::Disabled {
+            return;
+        }
+        self.voice = Some(session);
+        self.voice_dirty = true;
+        self.redraw();
+    }
+
+    fn stop_voice(&mut self, cancel: bool) {
+        let Some(session) = self.voice.take() else {
+            return;
+        };
+        let bytes = if cancel { session.cancel_bytes() } else { session.stop_bytes() };
+        if !bytes.is_empty()
+            && let Some(tab) = self.tabs.iter().find(|t| t.id == session.tab_id)
+        {
+            if let Err(err) = tab.session.pty.write_all(&bytes) {
+                tracing::warn!(%err, "voice stop write");
+            }
+        }
+        self.voice_pill_rect = None;
+        self.voice_stop_rect = None;
+        self.voice_stop_hot = false;
+        self.voice_dirty = true;
+        self.redraw();
+    }
+
+    fn try_voice_click(&mut self) -> bool {
+        let Some((x, y)) = self.cursor else {
+            return false;
+        };
+        let (px, py) = (x as f32, y as f32);
+        if self.voice_stop_rect.is_some_and(|r| rect_contains(r, px, py))
+            || self.voice_pill_rect.is_some_and(|r| rect_contains(r, px, py))
+        {
+            self.stop_voice(false);
+            return true;
+        }
+        if self.voice_btn_rect.is_some_and(|r| rect_contains(r, px, py)) {
+            self.toggle_voice();
+            return true;
+        }
+        false
     }
 
     fn copy_block_hit(&self, x: f64, y: f64) -> (Option<usize>, Option<usize>) {
@@ -3421,6 +3648,109 @@ const COPY_FEEDBACK: Duration = Duration::from_millis(1200);
 
 fn rect_contains(rect: [f32; 4], x: f32, y: f32) -> bool {
     x >= rect[0] && x <= rect[0] + rect[2] && y >= rect[1] && y <= rect[1] + rect[3]
+}
+
+struct VoicePillLayout {
+    pill: [f32; 4],
+    dot: [f32; 4],
+    wave: [f32; 4],
+    divider: [f32; 4],
+    stop: [f32; 4],
+    text_x: f32,
+    text_y: f32,
+}
+
+fn voice_button_layout(
+    band: [u16; 4],
+    origin: (f32, f32),
+    cell: (f32, f32),
+    grid_cols: u16,
+    grid_rows: u16,
+    scale: f64,
+) -> [f32; 4] {
+    let s = scale as f32;
+    let grid_x0 = origin.0;
+    let grid_y0 = origin.1;
+    let grid_x1 = origin.0 + f32::from(grid_cols) * cell.0;
+    let grid_y1 = origin.1 + f32::from(grid_rows) * cell.1;
+    // Compact circular button matching the optical size of the top-bar glass buttons.
+    let size = (cell.1 * 1.30).clamp(24.0 * s, 30.0 * s).round();
+    let x = (grid_x1 - size - 10.0 * s).max(grid_x0 + 4.0 * s).round();
+    let band_cy = origin.1 + (f32::from(band[1]) + f32::from(band[3])) * 0.5 * cell.1;
+    let y = (band_cy - size * 0.5)
+        .clamp(grid_y0 + 4.0 * s, (grid_y1 - size - 4.0 * s).max(grid_y0))
+        .round();
+    [x, y, size, size]
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_voice_pill_layout(
+    text_cols: u16,
+    cell: (f32, f32),
+    origin: (f32, f32),
+    _grid_cols: u16,
+    _grid_rows: u16,
+    composer: Option<[u16; 4]>,
+    size: PhysicalSize<u32>,
+    chrome_h: f32,
+    tab_bar_h: f32,
+    scale: f64,
+) -> VoicePillLayout {
+    let s = scale as f32;
+    let pad_x = (12.0 * s).round();
+    let dot_sz = (8.0 * s).round();
+    let gap = (10.0 * s).round();
+    let bar_w = (2.2 * s).max(2.0);
+    let bar_gap = (2.4 * s).max(2.0);
+    let wave_w = (WAVE_BARS as f32 * bar_w + (WAVE_BARS - 1) as f32 * bar_gap).round();
+    let div_w = (1.0 * s).max(1.0);
+    let text_w = f32::from(text_cols) * cell.0;
+
+    let pill_h = (cell.1 + 14.0 * s).clamp(32.0 * s, 38.0 * s).round();
+    let pill_w = (pad_x + dot_sz + gap + wave_w + gap + div_w + gap + text_w + pad_x + 4.0 * s).round();
+    let pill_x = ((size.width as f32 - pill_w) * 0.5).max(8.0 * s).round();
+
+    let default_y = (size.height as f32 - tab_bar_h - pill_h - 14.0 * s).max(chrome_h + 12.0 * s);
+    let pill_y = if let Some(band) = composer {
+        let band_top_px = origin.1 + f32::from(band[1]) * cell.1;
+        if band_top_px > chrome_h + pill_h + 24.0 * s {
+            (band_top_px - pill_h - 18.0 * s).max(chrome_h + 12.0 * s)
+        } else {
+            default_y
+        }
+    } else {
+        default_y
+    }
+    .round();
+
+    let pill = [pill_x, pill_y, pill_w, pill_h];
+    let dot_x = pill_x + pad_x;
+    let dot_y = (pill_y + (pill_h - dot_sz) * 0.5).round();
+    let wave_x = dot_x + dot_sz + gap;
+    let wave_h = (pill_h * 0.56).round();
+    let wave_y = (pill_y + (pill_h - wave_h) * 0.5).round();
+    let div_x = wave_x + wave_w + gap;
+    let div_h = (pill_h * 0.48).round();
+    let div_y = (pill_y + (pill_h - div_h) * 0.5).round();
+    let text_x = (div_x + div_w + gap).round();
+    let text_y = (pill_y + (pill_h - cell.1) * 0.5).round();
+
+    // Rounded hover chip wrapping the trailing `■ Esc` (last 5 columns of text).
+    let stop_cols = 5.0f32.min(f32::from(text_cols));
+    let stop_w = (stop_cols * cell.0 + 12.0 * s).round();
+    let stop_h = (pill_h - 8.0 * s).max(20.0 * s).round();
+    let stop_x = (text_x + text_w - stop_cols * cell.0 - 6.0 * s).round();
+    let stop_y = (pill_y + (pill_h - stop_h) * 0.5).round();
+
+    VoicePillLayout {
+        pill,
+        dot: [dot_x, dot_y, dot_sz, dot_sz],
+        wave: [wave_x, wave_y, wave_w, wave_h],
+        divider: [div_x, div_y, div_w, div_h],
+        stop: [stop_x, stop_y, stop_w, stop_h],
+        text_x,
+        text_y,
+    }
 }
 
 fn copy_block_layout(
@@ -4023,6 +4353,18 @@ impl ApplicationHandler<Wake> for App {
                         self.autoscroll_at = Some(Instant::now() + AUTOSCROLL_TICK);
                     }
                 }
+                let (px, py) = (position.x as f32, position.y as f32);
+                let next_voice_btn = self.voice_btn_rect.is_some_and(|r| rect_contains(r, px, py));
+                let next_voice_stop = self.voice_stop_rect.is_some_and(|r| rect_contains(r, px, py));
+                let voice_hover_changed =
+                    next_voice_btn != self.voice_btn_hot || next_voice_stop != self.voice_stop_hot;
+                if voice_hover_changed {
+                    self.voice_btn_hot = next_voice_btn;
+                    self.voice_stop_hot = next_voice_stop;
+                    self.voice_dirty = true;
+                    self.redraw();
+                }
+                let on_voice_btn = next_voice_btn || next_voice_stop;
                 let (next_card_hover, next_btn_hover) = self.copy_block_hit(position.x, position.y);
                 let copy_hover_changed =
                     next_card_hover != self.copy_hover_card || next_btn_hover != self.copy_hover_btn;
@@ -4046,6 +4388,8 @@ impl ApplicationHandler<Wake> for App {
                         .is_some();
                 let on_top_btn = self.limits_hot || self.settings_hot;
                 let bar_cursor = on_label
+                    || on_voice_btn
+                    || voice_hover_changed
                     || on_copy_btn
                     || copy_hover_changed
                     || on_bar_btn
@@ -4056,7 +4400,7 @@ impl ApplicationHandler<Wake> for App {
                     self.link_cell = cell;
                     let icon = if on_label {
                         CursorIcon::Text
-                    } else if on_copy_btn || on_bar_btn || on_popover_hit || on_top_btn {
+                    } else if on_voice_btn || on_copy_btn || on_bar_btn || on_popover_hit || on_top_btn {
                         CursorIcon::Pointer
                     } else if cell.is_some() && self.link_at(position.x, position.y).is_some() {
                         CursorIcon::Pointer
@@ -4081,12 +4425,17 @@ impl ApplicationHandler<Wake> for App {
                 let cleared_limits = std::mem::replace(&mut self.limits_hot, false);
                 let cleared_copy =
                     self.copy_hover_card.take().is_some() || self.copy_hover_btn.take().is_some();
-                if cleared_bar || cleared_tip || cleared_settings || cleared_limits || cleared_copy {
+                let cleared_voice = std::mem::replace(&mut self.voice_btn_hot, false)
+                    || std::mem::replace(&mut self.voice_stop_hot, false);
+                if cleared_bar || cleared_tip || cleared_settings || cleared_limits || cleared_copy || cleared_voice {
                     if cleared_bar || cleared_tip || cleared_settings || cleared_limits {
                         self.bar_dirty = true;
                     }
                     if cleared_copy {
                         self.blocks_dirty = true;
+                    }
+                    if cleared_voice {
+                        self.voice_dirty = true;
                     }
                     self.redraw();
                 }
@@ -4306,6 +4655,21 @@ impl ApplicationHandler<Wake> for App {
                 until = until.min(at);
             }
         }
+        if let Some(session) = &mut self.voice {
+            let tab_id = session.tab_id;
+            let (pulse, redraw_pill) = session.tick(now);
+            let next_wake = session.next_wake();
+            if let Some(bytes) = pulse
+                && let Some(tab) = self.tabs.iter().find(|t| t.id == tab_id)
+            {
+                let _ = tab.session.pty.write_all(bytes);
+            }
+            if redraw_pill && !self.window_occluded {
+                self.voice_dirty = true;
+                self.redraw();
+            }
+            until = until.min(next_wake);
+        }
         if let Some((_, _, at)) = self.copy_feedback {
             if now >= at {
                 self.copy_feedback = None;
@@ -4493,6 +4857,15 @@ pub fn run() -> anyhow::Result<()> {
         copy_hover_btn: None,
         copy_feedback: None,
         blocks_dirty: false,
+        voice_composer: None,
+        voice_composer_band: None,
+        voice_btn_rect: None,
+        voice_pill_rect: None,
+        voice_stop_rect: None,
+        voice_btn_hot: false,
+        voice_stop_hot: false,
+        voice: None,
+        voice_dirty: false,
     };
     app.open_tab().context("opening the pty")?;
     if app.ui.limits {

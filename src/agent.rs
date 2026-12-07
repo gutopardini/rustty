@@ -7,17 +7,18 @@ use std::path::Path;
 use crate::color::Rgb;
 
 pub const ICON_BASE: u32 = 0x11_0000;
-pub const SETTINGS_ICON: u32 = ICON_BASE + 5;
-pub const RUSTTY_ICON: u32 = ICON_BASE + 6;
-pub const ICON_COUNT: u32 = 7;
+pub const SETTINGS_ICON: u32 = ICON_BASE + 6;
+pub const RUSTTY_ICON: u32 = ICON_BASE + 7;
+pub const ICON_COUNT: u32 = 8;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Agent {
     Claude,
     Codex,
     Kiro,
     Antigravity,
     Cursor,
+    Grok,
 }
 
 impl Agent {
@@ -32,6 +33,7 @@ impl Agent {
             Agent::Kiro => "Kiro",
             Agent::Antigravity => "Antigravity",
             Agent::Cursor => "Cursor",
+            Agent::Grok => "Grok",
         }
     }
 
@@ -42,6 +44,7 @@ impl Agent {
             Agent::Codex => Rgb::new(0x7A, 0x9D, 0xFF),       // codex.svg (#7A9DFF)
             Agent::Antigravity => Rgb::new(0x31, 0x86, 0xFF), // antigravity.svg (#3186FF)
             Agent::Cursor => Rgb::new(0x9E, 0xA6, 0xB2),      // cursor.svg metallic silver
+            Agent::Grok => Rgb::new(0xF4, 0xF4, 0xF5),        // grok.svg light mark
             Agent::Kiro => Rgb::new(0x9B, 0x5C, 0xFF),        // kiro.svg (#9B5CFF)
         }
     }
@@ -125,6 +128,10 @@ fn identify(command: &[u8], exe: Option<&Path>) -> Option<Agent> {
         .collect();
     let executable = args.first().copied().unwrap_or("");
     let name = basename(executable);
+    let exe = exe.map(Path::to_string_lossy).unwrap_or_default();
+    if is_grok_host(name, &exe) {
+        return Some(Agent::Grok);
+    }
     let direct = match name {
         "claude" | "claude-code" => Some(Agent::Claude),
         "codex" | "codex.js" | "codex-cli" => Some(Agent::Codex),
@@ -136,7 +143,6 @@ fn identify(command: &[u8], exe: Option<&Path>) -> Option<Agent> {
     if direct.is_some() {
         return direct;
     }
-    let exe = exe.map(Path::to_string_lossy).unwrap_or_default();
     if exe.contains("/.local/share/claude/versions/") {
         return Some(Agent::Claude);
     }
@@ -161,6 +167,9 @@ fn identify(command: &[u8], exe: Option<&Path>) -> Option<Agent> {
             if matches!(filename, "agy" | "antigravity-cli") {
                 return Some(Agent::Antigravity);
             }
+            if lower.contains("/.grok/") || filename == "grok" || filename.starts_with("agent-host") {
+                return Some(Agent::Grok);
+            }
             if lower.contains("/cursor-agent/") || matches!(filename, "cursor-agent" | "cursor") {
                 return Some(Agent::Cursor);
             }
@@ -171,6 +180,14 @@ fn identify(command: &[u8], exe: Option<&Path>) -> Option<Agent> {
 
 fn basename(value: &str) -> &str {
     value.rsplit('/').next().unwrap_or(value).trim_start_matches('-')
+}
+
+/// The unified Grok Build binary is `grok` / `agent-host`. `agent` and `cursor-agent`
+/// are the same file when the resolved executable lives under `~/.grok`.
+fn is_grok_host(name: &str, exe: &str) -> bool {
+    matches!(name, "grok" | "agent-host")
+        || exe.contains("/.grok/")
+        || basename(exe).starts_with("agent-host")
 }
 
 #[cfg(test)]
@@ -185,9 +202,15 @@ mod tests {
             (b"/home/me/.local/bin/kiro-cli.bin\0chat\0".as_slice(), Agent::Kiro),
             (b"agy\0".as_slice(), Agent::Antigravity),
             (b"/home/me/.local/bin/agent\0--use-system-ca\0/home/me/.local/share/cursor-agent/versions/v/index.js\0".as_slice(), Agent::Cursor),
+            (b"grok\0".as_slice(), Agent::Grok),
+            (b"/home/me/.local/bin/cursor-agent\0".as_slice(), Agent::Cursor),
         ] {
-            assert_eq!(identify(cmd, None), Some(expected));
+            assert_eq!(identify(cmd, None), Some(expected), "{cmd:?}");
         }
+        let host = Path::new("/home/me/.grok/downloads/agent-host-2.0.13-linux-x86_64");
+        assert_eq!(identify(b"/home/me/.local/bin/grok\0", Some(host)), Some(Agent::Grok));
+        assert_eq!(identify(b"/home/me/.local/bin/agent\0", Some(host)), Some(Agent::Grok));
+        assert_eq!(identify(b"/home/me/.local/bin/cursor-agent\0", Some(host)), Some(Agent::Grok));
         assert_eq!(identify(b"git\0commit\0-m\0use codex\0", None), None);
         assert_eq!(identify(b"agent\0", None), None);
     }

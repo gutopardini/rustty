@@ -209,7 +209,7 @@ fn fs(in: VsOut) -> @location(0) vec4<f32> {
         if (icon_pos.x < 0.0 || icon_pos.x > 1.0 || icon_pos.y < 0.0 || icon_pos.y > 1.0) {
             return tab_color(in.bg, in.local, in.flags);
         }
-        let uv = vec2<f32>((f32(in.slot) + clamp(icon_pos.x, 0.008, 0.992)) / 7.0, clamp(icon_pos.y, 0.008, 0.992));
+        let uv = vec2<f32>((f32(in.slot) + clamp(icon_pos.x, 0.008, 0.992)) / ICON_ATLAS_COUNT, clamp(icon_pos.y, 0.008, 0.992));
         let icon = textureSampleLevel(agent_icons, icon_samp, uv, 0.0);
         let painted = in.bg * (1.0 - icon.a) + icon;
         return mix(unpack_color(u.composer_accent), painted, tab_cover(in.local, in.flags));

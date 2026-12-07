@@ -47,7 +47,7 @@ def fit_icon(image):
 
 root = Path(sys.argv[1])
 source = root / "assets/agents/source"
-names = ["claude", "codex", "kiro", "antigravity", "cursor", "settings", "rustty"]
+names = ["claude", "codex", "kiro", "antigravity", "cursor", "grok", "settings", "rustty"]
 atlas = Image.new("RGBA", (TILE * len(names), TILE), (0, 0, 0, 0))
 
 with TemporaryDirectory(prefix="rustty-icons-") as tmp:

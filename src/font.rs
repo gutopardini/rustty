@@ -100,7 +100,7 @@ impl Face {
         let mut pixels = vec![0u8; width * height];
         // Block elements are the charge bars of Claude, Codex, and the other CLIs.
         // A font glyph stops short of the cell and the theme background shows in the seam.
-        if draw_block(&mut pixels, width, height, ch) {
+        if draw_block(&mut pixels, width, height, ch) || draw_braille(&mut pixels, width, height, ch) {
             return pixels;
         }
         if is_symbol(ch) && self.draw_symbol(&mut pixels, width, height, ch, bold) {
@@ -253,6 +253,48 @@ fn is_powerline_separator(ch: char) -> bool {
 
 fn is_box_or_block(ch: char) -> bool {
     matches!(ch, '\u{2500}'..='\u{259F}')
+}
+
+/// Grok Build draws its home mark with Braille Patterns (U+2800–U+28FF).
+/// A font glyph leaves the dots in the middle of the cell, so the mark falls apart.
+/// Each of the eight dots fills its quadrant instead.
+fn draw_braille(pixels: &mut [u8], width: usize, height: usize, ch: char) -> bool {
+    let cp = u32::from(ch);
+    if !(0x2800..=0x28FF).contains(&cp) || width == 0 || height == 0 {
+        return false;
+    }
+    let bits = cp - 0x2800;
+    if bits == 0 {
+        return true;
+    }
+    // Unicode dot order, row-major: 1 4 / 2 5 / 3 6 / 7 8.
+    let on = [
+        bits & 0x01 != 0,
+        bits & 0x08 != 0,
+        bits & 0x02 != 0,
+        bits & 0x10 != 0,
+        bits & 0x04 != 0,
+        bits & 0x20 != 0,
+        bits & 0x40 != 0,
+        bits & 0x80 != 0,
+    ];
+    for row in 0..4 {
+        let y0 = height * row / 4;
+        let y1 = height * (row + 1) / 4;
+        for col in 0..2 {
+            if !on[row * 2 + col] {
+                continue;
+            }
+            let x0 = width * col / 2;
+            let x1 = width * (col + 1) / 2;
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    pixels[y * width + x] = 255;
+                }
+            }
+        }
+    }
+    true
 }
 
 /// Fills U+2580–U+259F with hard coverage so a run of blocks is one solid color.
@@ -1022,6 +1064,21 @@ mod tests {
             block.iter().all(|pixel| *pixel == 255),
             "the full block let the theme background through"
         );
+        let braille = face.raster_cell('\u{28FF}', false, false);
+        assert!(
+            braille.iter().all(|pixel| *pixel == 255),
+            "the full braille cell did not fill the Grok mark"
+        );
+        let blank = face.raster_cell('\u{2800}', false, false);
+        assert!(blank.iter().all(|pixel| *pixel == 0), "blank braille left ink");
+        let dot = face.raster_cell('\u{2801}', false, false);
+        let split_x = width / 2;
+        let split_y = height / 4;
+        assert!(split_x > 0 && split_y > 0);
+        assert!(dot[..split_y * width].chunks(width).all(|row| {
+            row[..split_x].iter().all(|pixel| *pixel == 255) && row[split_x..].iter().all(|pixel| *pixel == 0)
+        }));
+        assert!(dot[split_y * width..].iter().all(|pixel| *pixel == 0));
         let left = face.raster_cell('\u{258C}', false, false);
         let split = width.div_ceil(2);
         for row in left.chunks(width) {

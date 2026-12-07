@@ -8,11 +8,13 @@
 //!    fenced code blocks, shaded background cards, and Markdown blockquotes) so the renderer
 //!    can wrap them in a rounded card with a one-click Copy button.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use unicode_width::UnicodeWidthChar;
 
@@ -704,7 +706,7 @@ fn is_box_horizontal_rule(trimmed: &str) -> bool {
 /// `get_line` returns the line at absolute buffer index `idx` (where `vis_start` is row 0
 /// of the viewport and `abs_base` is `Term::dropped`, so `abs_line = abs_base + idx as u64`).
 #[allow(clippy::too_many_arguments)]
-pub fn detect_blocks<'a, F>(
+pub fn detect_blocks<'a, F, N>(
     vis_start: usize,
     total_lines: usize,
     abs_base: u64,
@@ -716,15 +718,18 @@ pub fn detect_blocks<'a, F>(
     cursor: Option<(u16, u16)>,
     transcript_blocks: &[TranscriptBlock],
     get_line: F,
+    get_norm: N,
 ) -> Vec<CopyBlock>
 where
     F: Fn(usize) -> Option<LineView<'a>>,
+    N: Fn(usize) -> Arc<str>,
 {
     if cols < 16 || rows < 3 {
         return Vec::new();
     }
     let vis_end = (vis_start + usize::from(rows)).min(total_lines);
     let mut blocks: Vec<CopyBlock> = Vec::new();
+    let flags = viewport_flags(vis_start, vis_end, default_fg, default_bg, &get_line);
 
     if !transcript_blocks.is_empty() {
         detect_transcript_blocks(
@@ -738,99 +743,114 @@ where
             cursor,
             transcript_blocks,
             &get_line,
+            &get_norm,
             &mut blocks,
         );
     }
-    detect_fenced_blocks(
-        vis_start,
-        vis_end,
-        total_lines,
-        abs_base,
-        cols,
-        rows,
-        composer,
-        cursor,
-        &get_line,
-        &mut blocks,
-    );
-    detect_ruled_blocks(
-        vis_start,
-        vis_end,
-        total_lines,
-        abs_base,
-        cols,
-        rows,
-        composer,
-        cursor,
-        &get_line,
-        &mut blocks,
-    );
-    detect_boxed_blocks(
-        vis_start,
-        vis_end,
-        total_lines,
-        abs_base,
-        cols,
-        rows,
-        default_bg,
-        composer,
-        cursor,
-        &get_line,
-        &mut blocks,
-    );
-    detect_shaded_blocks(
-        vis_start,
-        vis_end,
-        total_lines,
-        abs_base,
-        cols,
-        rows,
-        default_bg,
-        composer,
-        cursor,
-        &get_line,
-        &mut blocks,
-    );
-    detect_quoted_blocks(
-        vis_start,
-        vis_end,
-        total_lines,
-        abs_base,
-        cols,
-        rows,
-        composer,
-        cursor,
-        &get_line,
-        &mut blocks,
-    );
-    detect_syntax_code_blocks(
-        vis_start,
-        vis_end,
-        total_lines,
-        abs_base,
-        cols,
-        rows,
-        default_fg,
-        default_bg,
-        composer,
-        cursor,
-        &get_line,
-        &mut blocks,
-    );
-    detect_toned_blocks(
-        vis_start,
-        vis_end,
-        total_lines,
-        abs_base,
-        cols,
-        rows,
-        default_fg,
-        default_bg,
-        composer,
-        cursor,
-        &get_line,
-        &mut blocks,
-    );
+    if flags & F_FENCE != 0 {
+        detect_fenced_blocks(
+            vis_start,
+            vis_end,
+            total_lines,
+            abs_base,
+            cols,
+            rows,
+            composer,
+            cursor,
+            &get_line,
+            &mut blocks,
+        );
+    }
+    if flags & F_RULE != 0 {
+        detect_ruled_blocks(
+            vis_start,
+            vis_end,
+            total_lines,
+            abs_base,
+            cols,
+            rows,
+            composer,
+            cursor,
+            &get_line,
+            &mut blocks,
+        );
+    }
+    if flags & F_BOX != 0 {
+        detect_boxed_blocks(
+            vis_start,
+            vis_end,
+            total_lines,
+            abs_base,
+            cols,
+            rows,
+            default_bg,
+            composer,
+            cursor,
+            &get_line,
+            &mut blocks,
+        );
+    }
+    if flags & F_SHADE != 0 {
+        detect_shaded_blocks(
+            vis_start,
+            vis_end,
+            total_lines,
+            abs_base,
+            cols,
+            rows,
+            default_bg,
+            composer,
+            cursor,
+            &get_line,
+            &mut blocks,
+        );
+    }
+    if flags & F_QUOTE != 0 {
+        detect_quoted_blocks(
+            vis_start,
+            vis_end,
+            total_lines,
+            abs_base,
+            cols,
+            rows,
+            composer,
+            cursor,
+            &get_line,
+            &mut blocks,
+        );
+    }
+    if flags & F_INDENT != 0 {
+        detect_syntax_code_blocks(
+            vis_start,
+            vis_end,
+            total_lines,
+            abs_base,
+            cols,
+            rows,
+            default_fg,
+            default_bg,
+            composer,
+            cursor,
+            &get_line,
+            &mut blocks,
+        );
+    }
+    if flags & F_TONE != 0 {
+        detect_toned_blocks(
+            vis_start,
+            vis_end,
+            total_lines,
+            abs_base,
+            cols,
+            rows,
+            default_fg,
+            default_bg,
+            composer,
+            cursor,
+            &get_line,
+            &mut blocks,
+        );
+    }
 
     // Exclude blocks overlapping or sitting below the active prompt composer (running task trays,
     // bottom toolbars, status strips), as well as dismissible CLI announcement banners.
@@ -866,6 +886,86 @@ where
     blocks
 }
 
+const F_FENCE: u8 = 1 << 0;
+const F_BOX: u8 = 1 << 1;
+const F_RULE: u8 = 1 << 2;
+const F_QUOTE: u8 = 1 << 3;
+const F_SHADE: u8 = 1 << 4;
+const F_INDENT: u8 = 1 << 5;
+const F_TONE: u8 = 1 << 6;
+
+/// One pass over the scan window. Detectors that cannot match are not started.
+fn viewport_flags<'a, F>(
+    vis_start: usize,
+    vis_end: usize,
+    default_fg: u32,
+    default_bg: u32,
+    get_line: &F,
+) -> u8
+where
+    F: Fn(usize) -> Option<LineView<'a>>,
+{
+    let scan_lo = vis_start.saturating_sub(BLOCK_SCAN_LIMIT);
+    let mut flags = 0u8;
+    for idx in scan_lo..vis_end {
+        let Some(view) = get_line(idx) else { continue };
+        let visible = idx >= vis_start;
+        flags |= line_flags(view.cells, default_fg, default_bg, visible);
+        if flags == F_FENCE | F_BOX | F_RULE | F_QUOTE | F_SHADE | F_INDENT | F_TONE {
+            break;
+        }
+    }
+    flags
+}
+
+fn line_flags(cells: &[Cell], default_fg: u32, default_bg: u32, visible: bool) -> u8 {
+    let mut flags = 0u8;
+    let mut first_ink: Option<(usize, char)> = None;
+    let mut fancy = false;
+    for (col, cell) in cells.iter().copied().enumerate() {
+        if cell.flags & SPACER != 0 {
+            continue;
+        }
+        if visible && cell.bg != default_bg {
+            flags |= F_SHADE;
+        }
+        if is_blank_cell(cell) {
+            continue;
+        }
+        if cell.fg != default_fg || cell.flags & DIM != 0 {
+            fancy = true;
+        }
+        let Some(ch) = cell_char(cell) else { continue };
+        if first_ink.is_none() {
+            first_ink = Some((col, ch));
+        }
+        if ch == '`' {
+            flags |= F_FENCE;
+        } else if matches!(
+            ch,
+            '╭' | '╮' | '╰' | '╯' | '┌' | '┐' | '└' | '┘' | '╔' | '╗' | '╚' | '╝' | '├' | '┤'
+        ) {
+            flags |= F_BOX;
+        } else if matches!(ch, '─' | '━' | '═') {
+            flags |= F_RULE;
+        }
+    }
+    if visible
+        && let Some((start, ch)) = first_ink
+    {
+        if (2..=16).contains(&start) {
+            flags |= F_INDENT;
+        }
+        if (2..=12).contains(&start) && fancy {
+            flags |= F_TONE;
+        }
+        if start < 9 && is_quote_bar_char(ch) {
+            flags |= F_QUOTE;
+        }
+    }
+    flags
+}
+
 fn overlaps_any(rect: [u16; 4], existing: &[CopyBlock]) -> bool {
     existing.iter().any(|b| rects_overlap(rect, b.rect))
 }
@@ -883,9 +983,55 @@ fn is_too_tall_for_card(vis_top: u16, vis_bottom: u16, rows: u16) -> bool {
     rows >= 12 && usize::from(h) * 100 >= usize::from(rows) * 85
 }
 
-fn line_slice_text(cells: &[Cell], from: usize, to: usize) -> String {
+thread_local! {
+    static LINE_TEXT_POOL: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
+
+struct LineBuf(String);
+
+impl LineBuf {
+    fn take() -> Self {
+        let buf = LINE_TEXT_POOL.with(|pool| {
+            pool.borrow_mut()
+                .pop()
+                .unwrap_or_else(|| String::with_capacity(128))
+        });
+        Self(buf)
+    }
+
+    fn blank() -> Self {
+        Self(String::new())
+    }
+}
+
+impl Drop for LineBuf {
+    fn drop(&mut self) {
+        self.0.clear();
+        LINE_TEXT_POOL.with(|pool| {
+            let mut pool = pool.borrow_mut();
+            if pool.len() < 8 {
+                pool.push(std::mem::take(&mut self.0));
+            }
+        });
+    }
+}
+
+impl std::ops::Deref for LineBuf {
+    type Target = str;
+    fn deref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl AsRef<str> for LineBuf {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+fn line_slice_text(cells: &[Cell], from: usize, to: usize) -> LineBuf {
+    let mut out = LineBuf::take();
     let end = to.min(cells.len());
-    let mut out = String::new();
     let mut col = from.min(end);
     while col < end {
         let cell = cells[col];
@@ -898,11 +1044,11 @@ fn line_slice_text(cells: &[Cell], from: usize, to: usize) -> String {
         } else {
             char::from_u32(cell.cp).unwrap_or(' ')
         };
-        out.push(ch);
+        out.0.push(ch);
         col += if cell.flags & WIDE != 0 { 2 } else { 1 };
     }
-    while out.ends_with(' ') {
-        out.pop();
+    while out.0.ends_with(' ') {
+        out.0.pop();
     }
     out
 }
@@ -1072,6 +1218,107 @@ fn is_box_bottom(cells: &[Cell], left: usize, right: usize, style: BoxStyle) -> 
     rule_cells >= 4
 }
 
+/// Grok Build's home mark is a braille bitmap, and its composer is a rounded box whose
+/// only interior text is `❯`. Neither is a message to copy.
+fn is_agent_chrome_box<'a, F>(top: usize, bot: usize, left: usize, right: usize, get_line: &F) -> bool
+where
+    F: Fn(usize) -> Option<LineView<'a>>,
+{
+    let mut braille = 0usize;
+    let mut prompt = false;
+    for cur in (top + 1)..bot {
+        let Some(view) = get_line(cur) else {
+            continue;
+        };
+        let inner = line_slice_text(view.cells, left + 1, right.saturating_sub(1));
+        let trimmed = inner.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        braille += trimmed
+            .chars()
+            .filter(|ch| ('\u{2800}'..='\u{28FF}').contains(ch))
+            .count();
+        if !prompt {
+            let core: String = trimmed
+                .chars()
+                .filter(|ch| !ch.is_whitespace() && *ch != '\u{00a0}')
+                .collect();
+            prompt = matches!(core.as_str(), "❯" | ">" | "›" | "❯█" | "█")
+                || (core.starts_with('❯') && core.chars().count() <= 2);
+        }
+    }
+    braille >= 6 || prompt
+}
+
+/// Grok's pinned session header (`~/path`, `22k / 256k`, `[Dashboard]`) is chrome.
+fn is_session_header(vis_top: u16, left: usize, right: usize, cols: u16, text: &str) -> bool {
+    if vis_top > 3 {
+        return false;
+    }
+    let width = right.saturating_sub(left);
+    if width + 6 < usize::from(cols) && width * 4 < usize::from(cols) * 3 {
+        return false;
+    }
+    let lower = text.to_ascii_lowercase();
+    lower.contains("[dashboard]")
+        || lower.contains("context used")
+        || lower.contains("% context")
+        || looks_like_token_meter(&lower)
+}
+
+fn looks_like_token_meter(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit() {
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
+                i += 1;
+            }
+            let suffix = i < bytes.len() && matches!(bytes[i], b'k' | b'm');
+            if suffix {
+                i += 1;
+            }
+            let mut j = i;
+            while j < bytes.len() && bytes[j] == b' ' {
+                j += 1;
+            }
+            if suffix && j < bytes.len() && bytes[j] == b'/' {
+                j += 1;
+                while j < bytes.len() && bytes[j] == b' ' {
+                    j += 1;
+                }
+                if j < bytes.len() && bytes[j].is_ascii_digit() {
+                    return true;
+                }
+            }
+            i = start + 1;
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
+fn box_plain_text<'a, F>(top: usize, bot: usize, left: usize, right: usize, get_line: &F) -> String
+where
+    F: Fn(usize) -> Option<LineView<'a>>,
+{
+    let mut text = String::new();
+    for cur in (top + 1)..bot {
+        let Some(view) = get_line(cur) else { continue };
+        let inner = line_slice_text(view.cells, left + 1, right.saturating_sub(1));
+        if !inner.trim().is_empty() {
+            if !text.is_empty() {
+                text.push('\n');
+            }
+            text.push_str(inner.trim());
+        }
+    }
+    text
+}
+
 fn is_box_interior(cells: &[Cell], left: usize, right: usize, style: BoxStyle) -> bool {
     if right > cells.len() || right <= left + 2 {
         return false;
@@ -1156,6 +1403,22 @@ fn detect_boxed_blocks<'a, F>(
             && composer.is_none_or(|c| !rects_overlap(rect, c))
             && !overlaps_any(rect, out);
 
+        if valid && is_agent_chrome_box(idx, bot_idx, left, right, get_line) {
+            idx = bot_idx + 1;
+            continue;
+        }
+        if valid
+            && is_session_header(
+                vis_top,
+                left,
+                right,
+                cols,
+                &box_plain_text(idx, bot_idx, left, right, get_line),
+            )
+        {
+            idx = bot_idx + 1;
+            continue;
+        }
         if valid {
             let is_code = top_label
                 .as_deref()
@@ -1177,27 +1440,86 @@ fn detect_boxed_blocks<'a, F>(
 }
 
 fn parse_fence_open(cells: &[Cell]) -> Option<(usize, String)> {
-    let text = line_slice_text(cells, 0, cells.len());
-    let indent = leading_spaces(&text);
-    let rest = &text[indent..];
-    if !rest.starts_with("```") {
+    let (mut col, indent) = leading_blank_chars(cells, 0)?;
+    let mut ticks = 0usize;
+    while let Some((next, ch, _)) = extracted_char(cells, col) {
+        if ch != '`' {
+            break;
+        }
+        ticks += 1;
+        col = next;
+    }
+    if ticks < 3 {
         return None;
     }
-    let after = rest.trim_start_matches('`');
-    if after.contains('`') {
-        return None;
+    let mut lang = String::new();
+    while let Some((next, ch, _)) = extracted_char(cells, col) {
+        if ch == '`' {
+            return None;
+        }
+        lang.push(ch);
+        col = next;
     }
-    Some((indent, after.trim().to_ascii_lowercase()))
+    Some((indent, lang.trim().to_ascii_lowercase()))
 }
 
 fn is_fence_close(cells: &[Cell], expected_indent: usize) -> bool {
-    let text = line_slice_text(cells, 0, cells.len());
-    let indent = leading_spaces(&text);
+    let Some((mut col, indent)) = leading_blank_chars(cells, 0) else {
+        return false;
+    };
     if indent.abs_diff(expected_indent) > 2 {
         return false;
     }
-    let trimmed = text.trim();
-    trimmed.len() >= 3 && trimmed.bytes().all(|b| b == b'`')
+    let mut ticks = 0usize;
+    while let Some((next, ch, _)) = extracted_char(cells, col) {
+        if ch != '`' {
+            break;
+        }
+        ticks += 1;
+        col = next;
+    }
+    if ticks < 3 {
+        return false;
+    }
+    while let Some((next, ch, _)) = extracted_char(cells, col) {
+        if ch != ' ' {
+            return false;
+        }
+        col = next;
+    }
+    true
+}
+
+/// Column after the leading spaces of the extracted text, and how many spaces that was.
+/// `None` when the line has no non-space character.
+fn leading_blank_chars(cells: &[Cell], mut col: usize) -> Option<(usize, usize)> {
+    let mut indent = 0usize;
+    while let Some((next, ch, _)) = extracted_char(cells, col) {
+        if ch != ' ' {
+            return Some((col, indent));
+        }
+        indent += 1;
+        col = next;
+    }
+    None
+}
+
+fn extracted_char(cells: &[Cell], mut col: usize) -> Option<(usize, char, u16)> {
+    while col < cells.len() {
+        let cell = cells[col];
+        if cell.flags & SPACER != 0 {
+            col += 1;
+            continue;
+        }
+        let ch = if cell.cp == 0 {
+            ' '
+        } else {
+            char::from_u32(cell.cp).unwrap_or(' ')
+        };
+        let width: u16 = if cell.flags & WIDE != 0 { 2 } else { 1 };
+        return Some((col + usize::from(width), ch, width));
+    }
+    None
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1527,7 +1849,7 @@ fn detect_shaded_blocks<'a, F>(
         }
 
         // Check interior content and skip user prompt echoes or empty decorative strips.
-        let mut first_non_empty: Option<String> = None;
+        let mut first_non_empty: Option<LineBuf> = None;
         let mut non_empty_count = 0usize;
         for cur in abs_top..=abs_bot {
             if let Some(v) = get_line(cur) {
@@ -1545,6 +1867,10 @@ fn detect_shaded_blocks<'a, F>(
             continue;
         };
         if looks_like_prompt_echo(&first_text) {
+            row = next_row;
+            continue;
+        }
+        if is_session_header(vis_top, left, right, cols, &first_text) {
             row = next_row;
             continue;
         }
@@ -1692,7 +2018,7 @@ fn detect_quoted_blocks<'a, F>(
         let mut non_empty = 0usize;
         let mut max_end = bar_col + 20;
         let mut content_chars = 0usize;
-        let mut last_line_text = String::new();
+        let mut last_line_text = LineBuf::blank();
         for cur in abs_top..=abs_bot {
             if let Some(v) = get_line(cur) {
                 let start_col = if cur > abs_top && get_line(cur - 1).is_some_and(|p| p.wrapped) {
@@ -2107,6 +2433,21 @@ fn detect_toned_blocks<'a, F>(
 // Local AI session transcript matching (Claude, Codex, Antigravity, Cursor)
 // ---------------------------------------------------------------------------
 
+pub(crate) fn empty_signature() -> Arc<str> {
+    static EMPTY: OnceLock<Arc<str>> = OnceLock::new();
+    Arc::clone(EMPTY.get_or_init(|| Arc::from("")))
+}
+
+pub(crate) fn line_signature(cells: &[Cell]) -> Arc<str> {
+    let text = line_slice_text(cells, 0, cells.len());
+    let norm = normalize_sig(&text);
+    if norm.is_empty() {
+        empty_signature()
+    } else {
+        Arc::from(norm)
+    }
+}
+
 fn normalize_sig(text: &str) -> String {
     let mut s = text.trim();
     for prefix in [
@@ -2143,7 +2484,7 @@ fn tail_sig(line: &str) -> String {
     chars[start..].iter().collect()
 }
 
-fn concat_norms_forward(norms: &[String], start: usize, min_chars: usize) -> String {
+fn concat_norms_forward(norms: &[Arc<str>], start: usize, min_chars: usize) -> String {
     let mut out = String::new();
     let mut chars = 0usize;
     for s in norms.iter().skip(start).take(8) {
@@ -2159,7 +2500,7 @@ fn concat_norms_forward(norms: &[String], start: usize, min_chars: usize) -> Str
     out
 }
 
-fn concat_norms_backward(norms: &[String], start: usize, end: usize, min_chars: usize) -> String {
+fn concat_norms_backward(norms: &[Arc<str>], start: usize, end: usize, min_chars: usize) -> String {
     let mut parts: Vec<&str> = Vec::new();
     let mut chars = 0usize;
     let lo = end.saturating_sub(7).max(start);
@@ -2167,7 +2508,7 @@ fn concat_norms_backward(norms: &[String], start: usize, end: usize, min_chars: 
         if s.is_empty() {
             continue;
         }
-        parts.push(s.as_str());
+        parts.push(s);
         chars += s.chars().count();
         if chars >= min_chars {
             break;
@@ -2181,7 +2522,7 @@ fn concat_norms_backward(norms: &[String], start: usize, end: usize, min_chars: 
 }
 
 #[allow(clippy::too_many_arguments)]
-fn detect_transcript_blocks<'a, F>(
+fn detect_transcript_blocks<'a, F, N>(
     vis_start: usize,
     vis_end: usize,
     total_lines: usize,
@@ -2192,9 +2533,11 @@ fn detect_transcript_blocks<'a, F>(
     cursor: Option<(u16, u16)>,
     transcript_blocks: &[TranscriptBlock],
     get_line: &F,
+    get_norm: &N,
     out: &mut Vec<CopyBlock>,
 ) where
     F: Fn(usize) -> Option<LineView<'a>>,
+    N: Fn(usize) -> Arc<str>,
 {
     let scan_lo = vis_start.saturating_sub(BLOCK_SCAN_LIMIT);
     let scan_hi = (vis_end + BLOCK_SCAN_LIMIT).min(total_lines);
@@ -2202,12 +2545,9 @@ fn detect_transcript_blocks<'a, F>(
         return;
     }
     let count = scan_hi - scan_lo;
-    let mut norms: Vec<String> = Vec::with_capacity(count);
+    let mut norms: Vec<Arc<str>> = Vec::with_capacity(count);
     for idx in scan_lo..scan_hi {
-        let s = get_line(idx)
-            .map(|v| normalize_sig(&line_slice_text(v.cells, 0, v.cells.len())))
-            .unwrap_or_default();
-        norms.push(s);
+        norms.push(get_norm(idx));
     }
 
     for (tb_idx, tb) in transcript_blocks.iter().enumerate() {
@@ -2224,7 +2564,7 @@ fn detect_transcript_blocks<'a, F>(
                 continue;
             }
             let first_ok = norms[start_rel].starts_with(&tb.first_sig)
-                || tb.first_sig.starts_with(&norms[start_rel]);
+                || tb.first_sig.starts_with(&*norms[start_rel]);
             if !first_ok {
                 continue;
             }
@@ -2238,7 +2578,7 @@ fn detect_transcript_blocks<'a, F>(
                     continue;
                 }
                 let last_ok = norms[end_rel].ends_with(&tb.last_sig)
-                    || tb.last_sig.ends_with(&norms[end_rel]);
+                    || tb.last_sig.ends_with(&*norms[end_rel]);
                 if !last_ok {
                     continue;
                 }
@@ -2568,34 +2908,85 @@ fn parse_json_string(src: &str, quote_pos: usize) -> Option<(String, usize)> {
     None
 }
 
-/// Caches parsed transcript blocks by `(path, mtime, len)` so background polls do zero disk I/O
-/// when session JSONL files have not changed.
+const PATH_REFRESH: Duration = Duration::from_secs(5);
+
+struct AgentTranscripts {
+    paths_at: Instant,
+    paths: Vec<PathBuf>,
+    key: Vec<(SystemTime, u64)>,
+    blocks: Arc<Vec<TranscriptBlock>>,
+}
+
+/// Caches parsed transcript blocks by `(path, mtime, len)`. Directory listings refresh every
+/// few seconds; unchanged files are not read again, and an unchanged agent returns the same `Arc`.
 #[derive(Default)]
 pub struct TranscriptCache {
-    files: HashMap<PathBuf, ((SystemTime, u64), Vec<TranscriptBlock>)>,
+    files: HashMap<PathBuf, ((SystemTime, u64), Arc<Vec<TranscriptBlock>>)>,
+    agents: HashMap<Agent, AgentTranscripts>,
+}
+
+fn empty_blocks() -> Arc<Vec<TranscriptBlock>> {
+    static EMPTY: OnceLock<Arc<Vec<TranscriptBlock>>> = OnceLock::new();
+    Arc::clone(EMPTY.get_or_init(|| Arc::new(Vec::new())))
 }
 
 impl TranscriptCache {
-    pub fn blocks_for_agent(&mut self, agent: Agent) -> Vec<TranscriptBlock> {
+    pub fn blocks_for_agent(&mut self, agent: Agent) -> Arc<Vec<TranscriptBlock>> {
         let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
-            return Vec::new();
+            return empty_blocks();
         };
-        let paths = recent_agent_files(&home, agent, 3);
-        let mut combined = Vec::new();
-        for path in paths {
-            let Ok(meta) = std::fs::metadata(&path) else { continue };
+        let now = Instant::now();
+        let stale = self
+            .agents
+            .get(&agent)
+            .is_none_or(|entry| now.saturating_duration_since(entry.paths_at) >= PATH_REFRESH);
+        if stale {
+            let paths = recent_agent_files(&home, agent, 3);
+            let entry = self.agents.entry(agent).or_insert_with(|| AgentTranscripts {
+                paths_at: now,
+                paths: Vec::new(),
+                key: Vec::new(),
+                blocks: empty_blocks(),
+            });
+            entry.paths = paths;
+            entry.paths_at = now;
+        }
+        let paths = self
+            .agents
+            .get(&agent)
+            .map(|entry| entry.paths.clone())
+            .unwrap_or_default();
+        let mut key = Vec::with_capacity(paths.len());
+        let mut parts = Vec::with_capacity(paths.len());
+        for path in &paths {
+            let Ok(meta) = std::fs::metadata(path) else { continue };
             let stamp = (meta.modified().unwrap_or(UNIX_EPOCH), meta.len());
-            let cached = match self.files.get(&path) {
-                Some((prev_stamp, blocks)) if *prev_stamp == stamp => blocks.clone(),
+            let blocks = match self.files.get(path) {
+                Some((prev, blocks)) if *prev == stamp => Arc::clone(blocks),
                 _ => {
-                    let parsed = read_tail(&path)
-                        .map(|tail| parse_transcript_jsonl_blocks(&tail))
-                        .unwrap_or_default();
-                    self.files.insert(path, (stamp, parsed.clone()));
+                    let parsed = Arc::new(
+                        read_tail(path)
+                            .map(|tail| parse_transcript_jsonl_blocks(&tail))
+                            .unwrap_or_default(),
+                    );
+                    self.files.insert(path.clone(), (stamp, Arc::clone(&parsed)));
                     parsed
                 }
             };
-            for block in cached {
+            key.push(stamp);
+            parts.push(blocks);
+        }
+        if let Some(blocks) = self
+            .agents
+            .get(&agent)
+            .filter(|entry| entry.key == key)
+            .map(|entry| Arc::clone(&entry.blocks))
+        {
+            return blocks;
+        }
+        let mut combined = Vec::new();
+        for blocks in &parts {
+            for block in blocks.iter() {
                 if combined.len() >= MAX_TRANSCRIPT_BLOCKS {
                     break;
                 }
@@ -2603,11 +2994,16 @@ impl TranscriptCache {
                     .iter()
                     .any(|b: &TranscriptBlock| b.head_sig == block.head_sig && b.tail_sig == block.tail_sig)
                 {
-                    combined.push(block);
+                    combined.push(block.clone());
                 }
             }
         }
-        combined
+        let blocks = Arc::new(combined);
+        if let Some(entry) = self.agents.get_mut(&agent) {
+            entry.key = key;
+            entry.blocks = Arc::clone(&blocks);
+        }
+        blocks
     }
 }
 
@@ -2675,9 +3071,34 @@ fn recent_agent_files(home: &Path, agent: Agent, limit: usize) -> Vec<PathBuf> {
             }
         }
         Agent::Kiro => {}
+        Agent::Grok => {
+            collect_grok_sessions(&home.join(".grok").join("sessions"), &mut candidates);
+        }
     }
     candidates.sort_by(|a, b| b.0.cmp(&a.0));
     candidates.into_iter().take(limit).map(|(_, p)| p).collect()
+}
+
+fn collect_grok_sessions(root: &Path, out: &mut Vec<(SystemTime, PathBuf)>) {
+    let Ok(groups) = std::fs::read_dir(root) else {
+        return;
+    };
+    for group in groups.flatten() {
+        if !group.path().is_dir() {
+            continue;
+        }
+        let Ok(sessions) = std::fs::read_dir(group.path()) else {
+            continue;
+        };
+        for session in sessions.flatten() {
+            let log = session.path().join("updates.jsonl");
+            if let Ok(meta) = std::fs::metadata(&log)
+                && meta.is_file()
+            {
+                out.push((meta.modified().unwrap_or(UNIX_EPOCH), log));
+            }
+        }
+    }
 }
 
 fn collect_jsonl_in_dir(dir: &Path, out: &mut Vec<(SystemTime, PathBuf)>) {

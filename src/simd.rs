@@ -3,7 +3,7 @@ use crate::cell::Cell;
 const MIX: u64 = 0x100000001b3;
 const SEED: u64 = 0x517cc1b727220a95;
 
-#[inline]
+#[inline(always)]
 fn mix(hash: u64, word: u64) -> u64 {
     hash.wrapping_mul(MIX) ^ word
 }
@@ -23,8 +23,7 @@ fn hash_words(mut hash: u64, bytes: &[u8]) -> u64 {
     hash
 }
 
-/// Stable hash of one line. The mix is serial, so a wide load cannot overlap
-/// the multiplies. One scalar pass keeps the NPU index identical on every CPU.
+/// Stable hash of one line. The mix matches on every CPU.
 pub fn hash_cells(cells: &[Cell]) -> u64 {
     hash_words(SEED, bytemuck::cast_slice(cells))
 }

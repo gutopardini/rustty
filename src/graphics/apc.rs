@@ -223,13 +223,44 @@ impl Parser {
 }
 
 /// Counts leading printable ASCII bytes (`0x20..=0x7E`).
-#[inline]
+///
+/// Eight bytes are classified with one subtract pair. A byte is outside the
+/// range when either `b - 0x20` or `0x7E - b` sets the high bit.
+#[inline(always)]
 fn ascii_run_len(bytes: &[u8]) -> usize {
     let mut i = 0;
-    while i < bytes.len() && (0x20..=0x7e).contains(&bytes[i]) {
+    while i + 16 <= bytes.len() {
+        let first = u64::from_le_bytes(bytes[i..i + 8].try_into().unwrap());
+        let second = u64::from_le_bytes(bytes[i + 8..i + 16].try_into().unwrap());
+        let first_miss = ascii_miss_mask(first);
+        let second_miss = ascii_miss_mask(second);
+        if first_miss | second_miss != 0 {
+            if first_miss != 0 {
+                return i + (first_miss.trailing_zeros() / 8) as usize;
+            }
+            return i + 8 + (second_miss.trailing_zeros() / 8) as usize;
+        }
+        i += 16;
+    }
+    if i + 8 <= bytes.len() {
+        let word = u64::from_le_bytes(bytes[i..i + 8].try_into().unwrap());
+        let miss = ascii_miss_mask(word);
+        if miss != 0 {
+            return i + (miss.trailing_zeros() / 8) as usize;
+        }
+        i += 8;
+    }
+    while i < bytes.len() && bytes[i].wrapping_sub(0x20) <= 0x5e {
         i += 1;
     }
     i
+}
+
+#[inline(always)]
+fn ascii_miss_mask(word: u64) -> u64 {
+    let below = word.wrapping_sub(0x2020_2020_2020_2020);
+    let above = 0x7e7e_7e7e_7e7e_7e7eu64.wrapping_sub(word);
+    (below | above) & 0x8080_8080_8080_8080
 }
 
 /// Fast-path for plain `;`-separated numeric `m` (SGR) and `H`/`f` (CUP) sequences.
@@ -274,4 +305,27 @@ fn fast_csi(term: &mut Term, params: &[u8], action: u8) -> bool {
         _ => return false,
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ascii_run_len;
+
+    #[test]
+    fn ascii_run_stops_on_the_first_non_printable() {
+        assert_eq!(ascii_run_len(b""), 0);
+        assert_eq!(ascii_run_len(b"abc"), 3);
+        assert_eq!(ascii_run_len(b" "), 1);
+        assert_eq!(ascii_run_len(&[0x7e, 0x20, b'\n']), 2);
+        assert_eq!(ascii_run_len(&[0x1f]), 0);
+        assert_eq!(ascii_run_len(&[0x7f]), 0);
+        let mut long = vec![b'a'; 40];
+        long.push(0);
+        assert_eq!(ascii_run_len(&long), 40);
+        long[15] = b'\r';
+        assert_eq!(ascii_run_len(&long), 15);
+        long[15] = b'a';
+        long[8] = 0x7f;
+        assert_eq!(ascii_run_len(&long), 8);
+    }
 }

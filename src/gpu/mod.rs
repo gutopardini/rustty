@@ -218,7 +218,7 @@ impl Renderer {
 
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("rustty-cells"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("shader.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(cell_shader_source().into()),
         });
         let bind_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("rustty-cells"),
@@ -1386,6 +1386,10 @@ fn clear_color(color: Rgb, glass: Option<f32>) -> wgpu::Color {
     }
 }
 
+fn cell_shader_source() -> String {
+    include_str!("shader.wgsl").replace("ICON_ATLAS_COUNT", &format!("{}.0", crate::agent::ICON_COUNT))
+}
+
 fn present_mode(vsync: bool, modes: &[wgpu::PresentMode]) -> wgpu::PresentMode {
     if !vsync {
         if modes.contains(&wgpu::PresentMode::AutoNoVsync) {
@@ -1429,7 +1433,11 @@ mod tests {
 
     #[test]
     fn tab_shader_is_valid_wgsl() {
-        let module = wgpu::naga::front::wgsl::parse_str(include_str!("shader.wgsl")).expect("shader");
+        let source = super::cell_shader_source();
+        let divisor = format!("/ {}.0", crate::agent::ICON_COUNT);
+        assert!(source.contains(&divisor), "icon UV must span the atlas ({divisor})");
+        assert!(!source.contains("ICON_ATLAS_COUNT"));
+        let module = wgpu::naga::front::wgsl::parse_str(&source).expect("shader");
         let mut validator = wgpu::naga::valid::Validator::new(
             wgpu::naga::valid::ValidationFlags::all(),
             wgpu::naga::valid::Capabilities::all(),

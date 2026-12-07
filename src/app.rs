@@ -80,7 +80,11 @@ fn start_poll_worker(proxy: EventLoopProxy<Wake>) -> Option<std::sync::mpsc::Syn
         .name("rustty-poll".into())
         .spawn(move || {
             let mut last_screen_capture: Option<(String, u8, Option<u8>)> = None;
+            let mut screen_seen: Vec<(usize, u64)> = Vec::new();
             let mut transcripts = TranscriptCache::default();
+            let mut last_tabs: Option<Vec<(u64, bool, Option<Agent>)>> = None;
+            let mut last_transcripts: Option<Vec<(Agent, usize)>> = None;
+            let mut last_fingerprint: Option<limits::Fingerprint> = None;
             while let Ok(job) = rx.recv() {
                 let mut tabs = Vec::with_capacity(job.tabs.len());
                 let mut seen_agents: Vec<Agent> = Vec::new();
@@ -96,7 +100,7 @@ fn start_poll_worker(proxy: EventLoopProxy<Wake>) -> Option<std::sync::mpsc::Syn
                 }
                 let transcript_blocks: Vec<(Agent, Arc<Vec<TranscriptBlock>>)> = seen_agents
                     .into_iter()
-                    .map(|agent| (agent, Arc::new(transcripts.blocks_for_agent(agent))))
+                    .map(|agent| (agent, transcripts.blocks_for_agent(agent)))
                     .collect();
                 let mut captured_limit_persisted = false;
                 if !job.screen_terms.is_empty() {
@@ -104,12 +108,26 @@ fn start_poll_worker(proxy: EventLoopProxy<Wake>) -> Option<std::sync::mpsc::Syn
                         .duration_since(std::time::UNIX_EPOCH)
                         .map(|d| d.as_secs())
                         .unwrap_or(0);
+                    screen_seen.retain(|(key, _)| {
+                        job.screen_terms.iter().any(|term| Arc::as_ptr(term) as usize == *key)
+                    });
                     for term_arc in &job.screen_terms {
                         let Ok(term) = term_arc.try_lock() else {
                             continue;
                         };
+                        let key = Arc::as_ptr(term_arc) as usize;
+                        let stamp = term.content_stamp();
+                        if screen_seen.iter().any(|(seen, prev)| *seen == key && *prev == stamp) {
+                            continue;
+                        }
                         let screen = term.recent_text(80);
+                        let stamp = term.content_stamp();
                         drop(term);
+                        if let Some(slot) = screen_seen.iter_mut().find(|(seen, _)| *seen == key) {
+                            slot.1 = stamp;
+                        } else {
+                            screen_seen.push((key, stamp));
+                        }
                         if let Some(captured) = limits::parse_screen_limits(&screen, now_unix) {
                             let key = (
                                 captured.id.clone(),
@@ -126,6 +144,26 @@ fn start_poll_worker(proxy: EventLoopProxy<Wake>) -> Option<std::sync::mpsc::Syn
                     }
                 }
                 let fingerprint = job.check_fingerprint.then(limits::sources_fingerprint);
+                let transcript_ids: Vec<(Agent, usize)> = transcript_blocks
+                    .iter()
+                    .map(|(agent, blocks)| (*agent, Arc::as_ptr(blocks) as usize))
+                    .collect();
+                let fingerprint_same = match &fingerprint {
+                    None => true,
+                    Some(fp) => last_fingerprint.as_ref() == Some(fp),
+                };
+                let unchanged = !captured_limit_persisted
+                    && fingerprint_same
+                    && last_tabs.as_ref() == Some(&tabs)
+                    && last_transcripts.as_ref() == Some(&transcript_ids);
+                if unchanged {
+                    continue;
+                }
+                last_tabs = Some(tabs.clone());
+                last_transcripts = Some(transcript_ids);
+                if let Some(fp) = fingerprint.clone() {
+                    last_fingerprint = Some(fp);
+                }
                 if proxy
                     .send_event(Wake::Poll(PollResult {
                         tabs,
@@ -2668,6 +2706,23 @@ impl App {
         self.redraw();
     }
 
+    fn report_focus(&mut self, focused: bool) {
+        if self.tabs.is_empty() {
+            return;
+        }
+        let active = self.active.min(self.tabs.len() - 1);
+        let tracking = self.tabs[active]
+            .session
+            .term
+            .try_lock()
+            .is_ok_and(|term| term.focus_tracking());
+        if !tracking {
+            return;
+        }
+        let bytes: &[u8] = if focused { b"\x1b[I" } else { b"\x1b[O" };
+        let _ = self.tabs[active].session.pty.write_all(bytes);
+    }
+
     /// Cursor-key mode without waiting on the parser. Image decode must not delay a key.
     fn key_mode(&mut self, active: usize) -> (bool, bool, u16) {
         let fresh = self.tabs[active].session.term.try_lock().ok().map(|term| {
@@ -2695,7 +2750,7 @@ impl App {
         let (col, row) = self.cell_at(x, y)?;
         let active = self.active.min(self.tabs.len() - 1);
         let raw = {
-            let Ok(term) = self.tabs[active].session.term.try_lock() else {
+            let Ok(mut term) = self.tabs[active].session.term.try_lock() else {
                 return None;
             };
             term.link_at(row, col)?
@@ -3126,7 +3181,7 @@ impl App {
         let active = self.active.min(self.tabs.len() - 1);
         let tab_id = self.tabs[active].id;
         let text = {
-            let term = self.tabs[active].session.term.lock().unwrap_or_else(|err| err.into_inner());
+            let mut term = self.tabs[active].session.term.lock().unwrap_or_else(|err| err.into_inner());
             term.copy_block_text(&block)
         };
         if !text.is_empty() {
@@ -4213,6 +4268,7 @@ impl ApplicationHandler<Wake> for App {
             }
             WindowEvent::Focused(focused) => {
                 self.window_focused = focused;
+                self.report_focus(focused);
                 if !focused {
                     self.close_open_with();
                 }

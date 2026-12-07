@@ -8,7 +8,7 @@ A performance-focused CLI for LLMs. Written in Rust, drawn on the GPU, with the 
 
 </div>
 
-Rustty is a native Linux terminal for the model CLIs that stay open all day: Claude, Codex, Kiro, Antigravity, and Cursor. The cell grid is rendered with Vulkan. Glyphs live in VRAM, the parser stays off the present path, and only the rows that changed are uploaded. Scrollback is already staged in an Intel NPU buffer. The next step is to run search on that processor once a compiled command graph is in place.
+Rustty is a native Linux terminal for the model CLIs that stay open all day: Claude, Codex, Kiro, Antigravity, Cursor, and Grok Build. The cell grid is rendered with Vulkan. Glyphs live in VRAM, the parser stays off the present path, and only the rows that changed are uploaded. Scrollback is already staged in an Intel NPU buffer. The next step is to run search on that processor once a compiled command graph is in place.
 
 ## Run
 
@@ -42,7 +42,7 @@ The window is a grid of cells, not a texture of the whole frame. A dirty row is 
 
 </div>
 
-While Claude, Codex, Kiro, Antigravity, or Cursor is in the foreground, the tab shows that icon. Otherwise it shows Rustty. The title bar mirrors the active tab's icon and title.
+While Claude, Codex, Kiro, Antigravity, Cursor, or Grok Build is in the foreground, the tab shows that icon. Otherwise it shows Rustty. The unified `grok`, `agent`, and `cursor-agent` binary uses the Grok mark. An older Cursor CLI install still uses the cube. The title bar mirrors the active tab's icon and title.
 
 ## Tab activity & notifications
 
@@ -66,7 +66,7 @@ Each row shows the agent's icon and a bar tinted with that icon's dominant palet
 
 Collection stays off the render path and does not poll in the background:
 
-- **Built-in local readers (O(1), zero subprocesses):** reads `7d` and `5h` rate limits from the tail of the latest Codex session (`~/.codex/sessions`), local context usage from Antigravity, Claude Code, and Cursor transcripts, and passively captures Antigravity's `/usage` view when shown in a tab. While closed, Rustty only checks file metadata (`stat`) every 30 seconds and re-reads only when a source changes.
+- **Built-in local readers:** reads `7d` and `5h` rate limits from the tail of the latest Codex session (`~/.codex/sessions`), local context usage from Antigravity and Claude Code, and Grok Build's plan limit from `grok usage` (weekly or monthly `usedPercent`, shown as what is left). An older Cursor CLI transcript still supplies a context estimate when that command is not available. Antigravity's `/usage` view is captured when it is on screen. While closed, Rustty only checks file metadata (`stat`) every 30 seconds and re-reads only when a source changes.
 - **Automatic `7d` + `5h` bridges for Claude Code and Antigravity (`agy`):** both CLIs pipe live rate-limit JSON to a `statusLine` command on each turn. Install the bundled scripts to mirror them into `~/.config/rustty/limits.json`:
 
 ```bash

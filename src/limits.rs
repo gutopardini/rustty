@@ -5,6 +5,7 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::agent::Agent;
@@ -107,7 +108,7 @@ impl Snapshot {
 /// Cheap modification fingerprint so closed windows never re-parse unchanged files.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Fingerprint {
-    stamps: [Option<(u64, u64)>; 5],
+    stamps: [Option<(u64, u64)>; 6],
 }
 
 /// Clickable action inside the AI Limits popover.
@@ -202,6 +203,7 @@ fn agent_sub_color(agent: Agent) -> Rgb {
         Agent::Codex => Rgb::new(0xB1, 0xA7, 0xFF), // codex.svg light stop (#B1A7FF)
         Agent::Antigravity => Rgb::new(0x74, 0x9B, 0xFF),
         Agent::Cursor => Rgb::new(0xD4, 0xDA, 0xE2),
+        Agent::Grok => Rgb::new(0xFF, 0xFF, 0xFF),
         Agent::Kiro => Rgb::new(0xC5, 0x9E, 0xFF),
     }
 }
@@ -448,6 +450,7 @@ fn format_captured_json(c: &CapturedLimit) -> String {
         Agent::Kiro => "kiro",
         Agent::Antigravity => "antigravity",
         Agent::Cursor => "cursor",
+        Agent::Grok => "grok",
     };
     let mut parts = vec![
         format!("\"id\": \"{}\"", escape_json(&c.id)),
@@ -501,13 +504,14 @@ fn file_stamp(path: &Path) -> Option<(u64, u64)> {
 pub fn sources_fingerprint() -> Fingerprint {
     let custom = file_stamp(&json_path());
     let Some(home) = home_dir() else {
-        return Fingerprint { stamps: [custom, None, None, None, None] };
+        return Fingerprint { stamps: [custom, None, None, None, None, None] };
     };
     let codex = latest_codex_file(&home).and_then(|p| file_stamp(&p));
     let claude = latest_claude_file(&home).and_then(|p| file_stamp(&p));
     let agy = latest_agy_file(&home).and_then(|p| file_stamp(&p));
     let cursor = latest_cursor_file(&home).and_then(|p| file_stamp(&p));
-    Fingerprint { stamps: [custom, codex, claude, agy, cursor] }
+    let grok = latest_daemon_log(&home).and_then(|p| file_stamp(&p));
+    Fingerprint { stamps: [custom, codex, claude, agy, cursor, grok] }
 }
 
 /// Collects metrics from `~/.config/rustty/limits.json`, local AI CLI files, and an optional
@@ -543,7 +547,9 @@ pub fn collect(cmd: Option<&str>, allow_cmd: bool) -> Snapshot {
         if let Some(entry) = read_claude_entry(&home) {
             push_unique(&mut snap.entries, &mut seen, entry);
         }
-        if let Some(entry) = read_cursor_entry(&home) {
+        if let Some(entry) = read_grok_entry(now_unix) {
+            push_unique(&mut snap.entries, &mut seen, entry);
+        } else if let Some(entry) = read_cursor_entry(&home) {
             push_unique(&mut snap.entries, &mut seen, entry);
         }
     }
@@ -840,6 +846,78 @@ fn read_cursor_entry(home: &Path) -> Option<Entry> {
     Some(cursor_entry_from_bytes(bytes))
 }
 
+/// Plan usage from `grok usage --json`. `usedPercent` is how much of the window is spent;
+/// the bar shows what is left. Cached so a busy daemon log does not spawn `grok` on every poll.
+fn read_grok_entry(now_unix: u64) -> Option<Entry> {
+    static CACHE: Mutex<Option<(Instant, Option<Entry>)>> = Mutex::new(None);
+    if let Ok(guard) = CACHE.lock()
+        && let Some((at, entry)) = guard.as_ref()
+        && at.elapsed() < CMD_COOLDOWN
+    {
+        return entry.clone();
+    }
+    let entry = fetch_grok_plan(now_unix);
+    if let Ok(mut guard) = CACHE.lock() {
+        *guard = Some((Instant::now(), entry.clone()));
+    }
+    entry
+}
+
+fn fetch_grok_plan(now_unix: u64) -> Option<Entry> {
+    let text = run_collector_cmd("grok usage --json")?;
+    parse_grok_usage(&text, now_unix)
+}
+
+pub(crate) fn parse_grok_usage(text: &str, now_unix: u64) -> Option<Entry> {
+    let status = json_str(text, "status")?;
+    if status != "ok" {
+        return None;
+    }
+    let used = json_f64(text, "usedPercent")?;
+    let resets_at = json_str(text, "resetsAt").and_then(|value| unix_from_rfc3339(&value));
+    let (percent, hint) = remaining_from_used(used, resets_at, now_unix);
+    Some(Entry {
+        id: "grok".to_string(),
+        label: "Grok".to_string(),
+        percent,
+        color: agent_color(Agent::Grok),
+        hint,
+        sub: None,
+        agent: Some(Agent::Grok),
+    })
+}
+
+fn unix_from_rfc3339(value: &str) -> Option<u64> {
+    let value = value.trim().trim_matches('"');
+    let (date, rest) = value.split_once('T')?;
+    let mut date = date.split('-');
+    let year: i32 = date.next()?.parse().ok()?;
+    let month: u32 = date.next()?.parse().ok()?;
+    let day: u32 = date.next()?.parse().ok()?;
+    let time = rest.split(['+', 'Z']).next()?;
+    let hms = time.split('.').next()?;
+    let mut parts = hms.split(':');
+    let hour: u32 = parts.next()?.parse().ok()?;
+    let min: u32 = parts.next()?.parse().ok()?;
+    let sec: u32 = parts.next().unwrap_or("0").parse().ok()?;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || min > 59 || sec > 60 {
+        return None;
+    }
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u32;
+    let mp = if month > 2 { month - 3 } else { month + 9 };
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era as i64 * 146097 + doe as i64 - 719468;
+    let secs = days * 86_400 + i64::from(hour) * 3_600 + i64::from(min) * 60 + i64::from(sec);
+    u64::try_from(secs).ok()
+}
+
+fn latest_daemon_log(home: &Path) -> Option<PathBuf> {
+    newest_dir_entry(&home.join(".grok").join("agent-host").join("daemon-logs"), false, Some("log"))
+}
+
 pub(crate) fn cursor_entry_from_bytes(bytes: u64) -> Entry {
     // Cursor JSONL transcripts do not record exact server token counts locally;
     // estimate remaining context window from the transcript size (~4 bytes/token).
@@ -1076,6 +1154,7 @@ fn parse_agent(name: &str) -> Option<Agent> {
         "kiro" => Some(Agent::Kiro),
         "antigravity" | "agy" | "gemini" => Some(Agent::Antigravity),
         "cursor" => Some(Agent::Cursor),
+        "grok" => Some(Agent::Grok),
         _ => None,
     }
 }
@@ -1654,6 +1733,16 @@ mod tests {
         assert_eq!(cursor.label, "Cursor");
         assert_eq!(cursor.percent, 80);
         assert_eq!(cursor.agent, Some(Agent::Cursor));
+
+        let grok = r#"{"status":"ok","plan":"Super","period":"weekly","usedPercent":4.715638343956928,"resetsAt":"2026-12-07T14:38:27Z"}"#;
+        let now = unix_from_rfc3339("2026-12-05T17:50:00Z").expect("now");
+        let reset = unix_from_rfc3339("2026-12-07T14:38:27Z").expect("reset");
+        let entry = parse_grok_usage(grok, now).expect("grok");
+        assert_eq!(entry.label, "Grok");
+        assert_eq!(entry.percent, 95);
+        assert_eq!(entry.agent, Some(Agent::Grok));
+        assert_eq!(entry.hint.as_deref(), Some(format_countdown(reset - now).as_str()));
+        assert!(parse_grok_usage(r#"{"status":"error"}"#, now).is_none());
     }
 
     #[test]

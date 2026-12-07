@@ -1,5 +1,6 @@
 use std::time::Instant;
 
+use rustty::term::Snapshot;
 use rustty::Term;
 
 fn main() {
@@ -7,6 +8,7 @@ fn main() {
     report("ascii", &ascii(megabytes));
     report("unicode", &unicode(megabytes));
     report("sgr", &sgr(megabytes));
+    report_frames("ascii+frame", &ascii(megabytes));
 }
 
 fn report(name: &str, bytes: &[u8]) {
@@ -15,7 +17,21 @@ fn report(name: &str, bytes: &[u8]) {
     term.advance(bytes);
     let elapsed = start.elapsed().as_secs_f64().max(1e-9);
     let mb = bytes.len() as f64 / (1024.0 * 1024.0);
-    println!("{name:<8} {mb:6.2} MiB in {elapsed:7.3} s   {:>7.1} MiB/s", mb / elapsed);
+    println!("{name:<12} {mb:6.2} MiB in {elapsed:7.3} s   {:>7.1} MiB/s", mb / elapsed);
+}
+
+/// Parses in 64 KiB chunks and publishes a frame after each one, as the PTY reader does.
+fn report_frames(name: &str, bytes: &[u8]) {
+    let mut term = Term::new(120, 40);
+    let mut snap = Snapshot::default();
+    let start = Instant::now();
+    for chunk in bytes.chunks(64 * 1024) {
+        term.advance(chunk);
+        term.snapshot_into(&mut snap);
+    }
+    let elapsed = start.elapsed().as_secs_f64().max(1e-9);
+    let mb = bytes.len() as f64 / (1024.0 * 1024.0);
+    println!("{name:<12} {mb:6.2} MiB in {elapsed:7.3} s   {:>7.1} MiB/s", mb / elapsed);
 }
 
 fn ascii(megabytes: usize) -> Vec<u8> {

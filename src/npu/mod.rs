@@ -256,21 +256,20 @@ pub(crate) fn pack_entry(line: &[Cell]) -> [u8; ENTRY_BYTES] {
     pack_entry_bounded(line, line.len())
 }
 
-/// Like [`pack_entry`], when the caller guarantees all cells at `used..` have `cp == 0 && flags == 0`.
-pub(crate) fn pack_entry_bounded(line: &[Cell], used: usize) -> [u8; ENTRY_BYTES] {
-    // A row is `cols` cells wide. The tail is blank padding; hashing it made a
-    // fast dump spend more time on zeros than on the text that left the screen.
+fn trim_end(line: &[Cell], used: usize) -> usize {
     let bound = used.min(line.len());
-    let end = line[..bound]
+    line[..bound]
         .iter()
         .rposition(|cell| cell.cp != 0 || cell.flags != 0)
-        .map_or(0, |index| index + 1);
-    let hash = hash_cells(&line[..end]);
+        .map_or(0, |index| index + 1)
+}
+
+fn assemble(width: usize, hashed: &[Cell], hash: u64) -> [u8; ENTRY_BYTES] {
     let mut preview = [0u8; 48];
     let mut ink = 0u16;
     let mut filled = 0usize;
     let mut first = 0u32;
-    for cell in &line[..end] {
+    for cell in hashed {
         let cp = cell.cp;
         if cp == 0 {
             continue;
@@ -295,11 +294,19 @@ pub(crate) fn pack_entry_bounded(line: &[Cell], used: usize) -> [u8; ENTRY_BYTES
     }
     let mut entry = [0u8; ENTRY_BYTES];
     entry[..8].copy_from_slice(&hash.to_le_bytes());
-    entry[8..10].copy_from_slice(&(line.len() as u16).to_le_bytes());
+    entry[8..10].copy_from_slice(&(width as u16).to_le_bytes());
     entry[10..12].copy_from_slice(&ink.to_le_bytes());
     entry[12..16].copy_from_slice(&first.to_le_bytes());
     entry[16..64].copy_from_slice(&preview);
     entry
+}
+
+/// Like [`pack_entry`], when the caller guarantees all cells at `used..` have `cp == 0 && flags == 0`.
+pub(crate) fn pack_entry_bounded(line: &[Cell], used: usize) -> [u8; ENTRY_BYTES] {
+    // A row is `cols` cells wide. The tail is blank padding; hashing it made a
+    // fast dump spend more time on zeros than on the text that left the screen.
+    let end = trim_end(line, used);
+    assemble(line.len(), &line[..end], hash_cells(&line[..end]))
 }
 
 fn write_header(slice: &mut [u8], header: &RingHeader) {
@@ -344,6 +351,10 @@ mod tests {
         let wide_entry = pack_entry(&wide);
         let short_entry = pack_entry(std::slice::from_ref(&glyph));
         assert_eq!(wide_entry[..8], short_entry[..8]);
+        assert_eq!(
+            u64::from_le_bytes(short_entry[..8].try_into().unwrap()),
+            crate::simd::hash_cells(std::slice::from_ref(&glyph)),
+        );
         assert_eq!(u16::from_le_bytes(wide_entry[8..10].try_into().unwrap()), 200);
         assert_eq!(&wide_entry[16..17], b"A");
     }

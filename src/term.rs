@@ -44,9 +44,12 @@ struct HyperlinkSpan {
 
 struct Line {
     cells: Vec<Cell>,
-    /// Upper bound of columns that may differ from `base_blank` (always `<= cells.len()`).
+    /// Upper bound of columns that hold live content (always `<= cells.len()`).
     used: u16,
-    /// Blank cell value stored in every index `used..cells.len()`.
+    /// `cells[dirty_until..]` are `base_blank`. `cells[used..dirty_until]` may still
+    /// hold a previous line until a reader materializes them or a write covers them.
+    dirty_until: u16,
+    /// Blank cell value stored in every index `used..cells.len()` once materialized.
     base_blank: Cell,
     /// True when output autowrapped from the end of this line onto the next line.
     wrapped: bool,
@@ -59,6 +62,7 @@ impl Line {
         Self {
             cells: vec![blank; cols],
             used: 0,
+            dirty_until: 0,
             base_blank: blank,
             wrapped: false,
             links: Vec::new(),
@@ -67,15 +71,68 @@ impl Line {
 
     fn fill(&mut self, blank: Cell) {
         if self.base_blank == blank {
-            let end = usize::from(self.used).min(self.cells.len());
-            self.cells[..end].fill(blank);
+            // The buffer is reused. Live readers treat `used..` as `base_blank`,
+            // so a dump that overwrites the same width never rewrites the tail.
+            self.dirty_until = self.dirty_until.max(self.used);
         } else {
             self.cells.fill(blank);
             self.base_blank = blank;
+            self.dirty_until = 0;
         }
         self.used = 0;
         self.wrapped = false;
         self.links.clear();
+    }
+
+    /// Columns that participate in the scrollback hash.
+    fn indexed_bound(&self) -> usize {
+        if self.base_blank.cp == 0 && self.base_blank.flags == 0 {
+            usize::from(self.used).min(self.cells.len())
+        } else {
+            self.cells.len()
+        }
+    }
+
+    /// Makes `cells[used..]` physically equal to `base_blank`.
+    fn materialize(&mut self) {
+        let used = usize::from(self.used).min(self.cells.len());
+        let dirty = usize::from(self.dirty_until).min(self.cells.len());
+        if used < dirty {
+            let blank = self.base_blank;
+            self.cells[used..dirty].fill(blank);
+        }
+        self.dirty_until = self.used;
+    }
+
+    /// Blanks a hole in front of a write that starts past `used`.
+    fn prepare_gap(&mut self, col: usize) {
+        let used = usize::from(self.used);
+        if col <= used {
+            return;
+        }
+        let dirty = usize::from(self.dirty_until).min(self.cells.len());
+        let clear_end = col.min(dirty);
+        if used < clear_end {
+            let blank = self.base_blank;
+            self.cells[used..clear_end].fill(blank);
+        }
+    }
+
+    fn commit_used(&mut self, end: u16) {
+        if self.used < end {
+            self.used = end;
+        }
+        if self.dirty_until < self.used {
+            self.dirty_until = self.used;
+        }
+    }
+
+    fn logical(&self, col: usize) -> Cell {
+        if col < usize::from(self.used) && col < self.cells.len() {
+            self.cells[col]
+        } else {
+            self.base_blank
+        }
     }
 
     fn link_at(&self, col: u16) -> Option<&str> {
@@ -267,6 +324,8 @@ pub struct Snapshot {
     pub scroll_h: f32,
     /// Absolute line shown in the first visible row. See [`Term::view_top`].
     pub view_top: u64,
+    /// Spare row buffers for the next partial upload.
+    row_pool: Vec<Vec<Cell>>,
 }
 
 /// Desktop notification emitted by a program via OSC 9, OSC 99, or OSC 777.
@@ -358,6 +417,8 @@ pub struct Term {
     mouse_pixels: bool,
     /// Wheel sends cursor keys while the alternate screen is up.
     alt_scroll: bool,
+    /// DECSET 1004. Grok Build asks whether the window is focused before it copies.
+    focus_tracking: bool,
     parser: Parser,
     pub(crate) vte_ground_reached: bool,
     replies: Vec<u8>,
@@ -369,6 +430,8 @@ pub struct Term {
     transcript_blocks: Arc<Vec<TranscriptBlock>>,
     output_seen: bool,
     osc99_draft: Option<Osc99Draft>,
+    /// Bumps whenever visible cells change. Idle polls compare it and skip the screen read.
+    content_stamp: u64,
     cols: u16,
     rows: u16,
     default_fg: Rgb,
@@ -418,6 +481,7 @@ impl Term {
             mouse_sgr: false,
             mouse_pixels: false,
             alt_scroll: false,
+            focus_tracking: false,
             parser: Parser::default(),
             vte_ground_reached: true,
             replies: Vec::new(),
@@ -429,6 +493,7 @@ impl Term {
             transcript_blocks: Arc::new(Vec::new()),
             output_seen: false,
             osc99_draft: None,
+            content_stamp: 0,
             cols,
             rows,
             default_fg: DEFAULT_FG,
@@ -493,6 +558,10 @@ impl Term {
 
     pub fn app_cursor(&self) -> bool {
         self.app_cursor
+    }
+
+    pub fn focus_tracking(&self) -> bool {
+        self.focus_tracking
     }
 
     pub fn bracketed_paste(&self) -> bool {
@@ -744,12 +813,27 @@ impl Term {
     /// Records for lines that left the top since the last take. Each record is
     /// the 64-byte NPU entry, already hashed.
     pub fn take_index_records(&mut self) -> Vec<[u8; 64]> {
-        std::mem::take(&mut self.pending)
+        if self.pending.is_empty() {
+            return Vec::new();
+        }
+        // Keep a bounded spare so the next burst does not grow the buffer from zero
+        // while the terminal lock is held. A huge dump must not pin that spare forever.
+        let cap = self.pending.capacity().clamp(128, 8192);
+        std::mem::replace(&mut self.pending, Vec::with_capacity(cap))
     }
 
     pub fn damage_all(&mut self) {
         self.damage_all = true;
         self.dirty.fill(true);
+        self.touch_content();
+    }
+
+    pub(crate) fn content_stamp(&self) -> u64 {
+        self.content_stamp
+    }
+
+    fn touch_content(&mut self) {
+        self.content_stamp = self.content_stamp.wrapping_add(1);
     }
 
     /// Keeps the rows from a complete frame the renderer has yet to consume.
@@ -925,7 +1009,12 @@ impl Term {
         let title_changed = self.title_dirty;
         self.title_dirty = false;
         out.cells.clear();
-        out.rows_dirty.clear();
+        for (_, mut row) in out.rows_dirty.drain(..) {
+            row.clear();
+            if out.row_pool.len() < 256 {
+                out.row_pool.push(row);
+            }
+        }
         out.images.clear();
         out.copy_blocks.clear();
         out.title.clear();
@@ -951,6 +1040,7 @@ impl Term {
         }
 
         let show_history = self.view_offset > 0;
+        self.materialize_screen();
         let cursor = (self.cursor_visible && !show_history).then_some((self.cursor.col, self.cursor.row));
         let mut full = self.damage_all || show_history;
         let mut dirty_count = 0usize;
@@ -982,7 +1072,8 @@ impl Term {
             out.rows_dirty.reserve(dirty_count.saturating_sub(out.rows_dirty.capacity()));
             for (row, &dirty) in self.dirty.iter().enumerate() {
                 if dirty {
-                    let mut line = Vec::with_capacity(cols);
+                    let mut line = out.row_pool.pop().unwrap_or_else(|| Vec::with_capacity(cols));
+                    line.clear();
                     self.append_visible(row as u16, &mut line);
                     out.rows_dirty.push((row as u16, line));
                 }
@@ -1027,10 +1118,11 @@ impl Term {
     /// Address or file path covering this cell of the visible screen.
     /// A trailing `:line` or `:line:column` stays clickable, and the returned path omits it.
     /// Follows OSC 8 hyperlinks, soft-wrapped logical lines, and TUI-wrapped multi-line URLs.
-    pub fn link_at(&self, row: u16, col: u16) -> Option<String> {
+    pub fn link_at(&mut self, row: u16, col: u16) -> Option<String> {
         if row >= self.rows || col >= self.cols {
             return None;
         }
+        self.materialize_screen();
         let target = self.visible_index(row);
         let line = self.line_at(target)?;
         if let Some(uri) = line.link_at(col) {
@@ -1410,7 +1502,11 @@ impl Term {
     /// Updates the cached transcript blocks for this tab's active AI agent.
     /// Returns `true` when the list changed.
     pub fn set_transcript_blocks(&mut self, blocks: Arc<Vec<TranscriptBlock>>) -> bool {
+        if Arc::ptr_eq(&self.transcript_blocks, &blocks) {
+            return false;
+        }
         if *self.transcript_blocks == *blocks {
+            self.transcript_blocks = blocks;
             return false;
         }
         self.transcript_blocks = blocks;
@@ -1418,7 +1514,8 @@ impl Term {
     }
 
     /// Detects visually delimited and transcript-matched copyable blocks on the current viewport.
-    pub fn visible_copy_blocks(&self) -> Vec<CopyBlock> {
+    pub fn visible_copy_blocks(&mut self) -> Vec<CopyBlock> {
+        self.materialize_screen();
         let copy_composer = self
             .codex_composer()
             .or_else(|| self.prompt_composer_bands().map(|(band, _)| band));
@@ -1450,13 +1547,22 @@ impl Term {
                     wrapped: line.wrapped,
                 })
             },
+            |idx| self.cached_norm(idx),
         )
+    }
+
+    fn cached_norm(&self, index: usize) -> Arc<str> {
+        let Some(line) = self.line_at(index) else {
+            return crate::copy::empty_signature();
+        };
+        crate::copy::line_signature(&line.cells)
     }
 
     /// Extracts clean, clipboard-ready text for a detected [`CopyBlock`].
     /// Transcript-matched blocks return the exact original unwrapped text; grid-detected blocks
     /// strip borders/fences/quote gutters and apply smart reflow for prose.
-    pub fn copy_block_text(&self, block: &CopyBlock) -> String {
+    pub fn copy_block_text(&mut self, block: &CopyBlock) -> String {
+        self.materialize_screen();
         if let Some(idx) = block.transcript_index
             && let Some(tb) = self.transcript_blocks.get(usize::from(idx))
         {
@@ -1638,17 +1744,26 @@ impl Term {
         if let Some(flag) = self.dirty.get_mut(usize::from(row)) {
             *flag = true;
         }
+        self.touch_content();
     }
 
     fn cell(&self, row: u16, col: u16) -> Cell {
-        self.screen().lines[usize::from(row)].cells[usize::from(col)]
+        self.screen().lines[usize::from(row)].logical(usize::from(col))
     }
 
     fn write_cell(&mut self, row: u16, col: u16, cell: Cell) {
         let line = &mut self.screen_mut().lines[usize::from(row)];
-        line.cells[usize::from(col)] = cell;
-        line.used = line.used.max(col + 1);
+        let col_i = usize::from(col);
+        line.prepare_gap(col_i);
+        line.cells[col_i] = cell;
+        line.commit_used(col + 1);
         self.mark(row);
+    }
+
+    fn materialize_screen(&mut self) {
+        for line in &mut self.screen_mut().lines {
+            line.materialize();
+        }
     }
 
     fn move_to(&mut self, row: u16, col: u16) {
@@ -1792,6 +1907,7 @@ impl Term {
         }
     }
 
+    #[inline(always)]
     fn alloc_line(&mut self, cols: usize, blank: Cell) -> Line {
         if let Some(mut line) = self.line_pool.pop() {
             if line.cells.len() == cols {
@@ -1801,6 +1917,7 @@ impl Term {
                 line.cells.resize(cols, blank);
                 line.base_blank = blank;
                 line.used = 0;
+                line.dirty_until = 0;
                 line.wrapped = false;
                 line.links.clear();
             }
@@ -1818,12 +1935,14 @@ impl Term {
         }
     }
 
-    fn remember(&mut self, line: Line) {
-        let used = if line.base_blank.cp == 0 && line.base_blank.flags == 0 {
-            usize::from(line.used).min(line.cells.len())
-        } else {
-            line.cells.len()
-        };
+    fn remember(&mut self, mut line: Line) {
+        // Scrollback is scanned as a raw grid. A shorter line must not keep the
+        // previous row's glyphs in the tail. Equal-width reuse is already clean.
+        let zero_blank = line.base_blank.cp == 0 && line.base_blank.flags == 0;
+        if !zero_blank || line.used < line.dirty_until {
+            line.materialize();
+        }
+        let used = line.indexed_bound();
         self.pending.push(crate::npu::pack_entry_bounded(&line.cells, used));
         self.scrollback.push_back(line);
         while self.scrollback.len() > MAX_SCROLLBACK {
@@ -1856,6 +1975,7 @@ impl Term {
         let end_col = to.min(self.cols);
         let cols = self.cols;
         let line = &mut self.screen_mut().lines[usize::from(row)];
+        line.materialize();
         line.cells[usize::from(from)..usize::from(end_col)].fill(blank);
         if blank == line.base_blank {
             if end_col >= line.used {
@@ -1868,6 +1988,7 @@ impl Term {
         if end_col >= cols {
             line.wrapped = false;
         }
+        line.dirty_until = line.used;
         self.mark(row);
     }
 
@@ -1967,6 +2088,7 @@ impl Term {
         self.autowrap = true;
         self.cursor_visible = true;
         self.app_cursor = false;
+        self.focus_tracking = false;
         self.origin_mode = false;
         self.insert_mode = false;
         self.pending_wrap = false;
@@ -2167,12 +2289,48 @@ impl Term {
                 1006 => self.mouse_sgr = enable,
                 1007 => self.alt_scroll = enable,
                 1016 => self.mouse_pixels = enable,
+                1004 => {
+                    let became = enable && !self.focus_tracking;
+                    self.focus_tracking = enable;
+                    // The window that just turned tracking on is the one on screen.
+                    if became {
+                        self.replies.extend_from_slice(b"\x1b[I");
+                    }
+                }
                 2004 => self.bracketed_paste = enable,
                 2026 => self.suspend = enable,
                 _ => {}
             }
         }
     }
+    fn decrqm(&mut self, params: &Params) {
+        for group in params.iter() {
+            let mode = group.first().copied().unwrap_or(0);
+            let enabled = match mode {
+                1 => Some(self.app_cursor),
+                7 => Some(self.autowrap),
+                25 => Some(self.cursor_visible),
+                1000 => Some(self.mouse_normal),
+                1004 => Some(self.focus_tracking),
+                1006 => Some(self.mouse_sgr),
+                1049 => Some(self.alt_on),
+                2004 => Some(self.bracketed_paste),
+                2026 => Some(self.suspend),
+                _ => None,
+            };
+            // 1 = set, 2 = reset, 0 = not recognized.
+            let pm = match enabled {
+                Some(true) => 1,
+                Some(false) => 2,
+                None => 0,
+            };
+            let _ = std::io::Write::write_fmt(
+                &mut self.replies,
+                format_args!("\u{1b}[?{mode};{pm}$y"),
+            );
+        }
+    }
+
     fn soft_reset_modes(&mut self) {
         self.pen = Pen::reset(self.default_fg, self.default_bg);
         self.hyperlink = None;
@@ -2182,6 +2340,7 @@ impl Term {
         self.autowrap = true;
         self.cursor_visible = true;
         self.app_cursor = false;
+        self.focus_tracking = false;
         self.origin_mode = false;
         self.insert_mode = false;
         self.pending_wrap = false;
@@ -2255,6 +2414,15 @@ impl Perform for Term {
                 'l' => self.dec_mode(params, false),
                 _ => {}
             }
+            return;
+        }
+        if intermediates == [b'?', b'$'] && action == 'p' {
+            self.decrqm(params);
+            return;
+        }
+        if intermediates == [b'>'] && action == 'q' {
+            // XTVERSION. Grok waits on this before it paints the first frame.
+            self.replies.extend_from_slice(b"\x1bP>|rustty(1.0)\x1b\\");
             return;
         }
         if intermediates == [b'!'] && action == 'p' {
@@ -2745,9 +2913,11 @@ impl Term {
         }
         let blank = self.blank();
         let line = &mut self.screen_mut().lines[usize::from(row)];
+        line.materialize();
         line.cells.copy_within(col + n..cols, col);
         line.cells[cols - n..].fill(blank);
         line.used = cols as u16;
+        line.dirty_until = line.used;
         line.shift_links_left(col_u16, n as u16);
         line.wrapped = false;
         self.mark(row);
@@ -2765,9 +2935,11 @@ impl Term {
         }
         let blank = self.blank();
         let line = &mut self.screen_mut().lines[usize::from(row)];
+        line.materialize();
         line.cells.copy_within(col..cols - n, col + n);
         line.cells[col..col + n].fill(blank);
         line.used = cols_u16;
+        line.dirty_until = line.used;
         line.shift_links_right(col_u16, n as u16, cols_u16);
         line.wrapped = false;
         self.mark(row);
@@ -2792,19 +2964,29 @@ impl Term {
                 let line = &mut self.screen_mut().lines[row_i];
                 if line.links.is_empty() {
                     let count = run.len().min(avail);
-                    let cells = &mut line.cells[col_i..col_i + count];
                     let mut written = 0usize;
-                    for (dst, &b) in cells.iter_mut().zip(&run[..count]) {
-                        if dst.flags & (WIDE | SPACER) != 0 {
-                            break;
+                    if col_i >= usize::from(line.used) {
+                        // The run sits past live cells. Leftover glyphs there are not real,
+                        // so the wide-glyph check would only reload a stale flag.
+                        line.prepare_gap(col_i);
+                        let cells = &mut line.cells[col_i..col_i + count];
+                        for (dst, &b) in cells.iter_mut().zip(&run[..count]) {
+                            *dst = Cell { cp: u32::from(b), fg, bg, flags };
                         }
-                        *dst = Cell { cp: u32::from(b), fg, bg, flags };
-                        written += 1;
+                        written = count;
+                    } else {
+                        let cells = &mut line.cells[col_i..col_i + count];
+                        for (dst, &b) in cells.iter_mut().zip(&run[..count]) {
+                            if dst.flags & (WIDE | SPACER) != 0 {
+                                break;
+                            }
+                            *dst = Cell { cp: u32::from(b), fg, bg, flags };
+                            written += 1;
+                        }
                     }
                     if written > 0 {
-                        let new_col = col + written as u16;
-                        line.used = line.used.max(new_col);
-                        self.cursor.col = new_col;
+                        line.commit_used(col + written as u16);
+                        self.cursor.col = col + written as u16;
                         self.last_char = Some(run[written - 1] as char);
                         self.mark(row);
                         run = &run[written..];
@@ -2835,12 +3017,16 @@ impl Term {
         let bg = self.pen.bg.pack();
         let flags = self.pen.flags;
         let line = &mut self.screen_mut().lines[row_i];
-        if line.cells[col_i].flags & (WIDE | SPACER) != 0 || !line.links.is_empty() {
+        let live = col_i < usize::from(line.used);
+        if (live && line.cells[col_i].flags & (WIDE | SPACER) != 0) || !line.links.is_empty() {
             return false;
+        }
+        if !live {
+            line.prepare_gap(col_i);
         }
         line.cells[col_i] = Cell { cp: byte, fg, bg, flags };
         let new_col = col + 1;
-        line.used = line.used.max(new_col);
+        line.commit_used(new_col);
         self.cursor.col = new_col;
         self.mark(row);
         true
@@ -3314,8 +3500,10 @@ fn resize_screen(screen: &mut Screen, cols: u16, rows: u16, blank: Cell) {
     let copy_cols = usize::from(screen.cols.min(cols));
     let same_width = cols == screen.cols;
     for row in 0..copy_rows {
+        screen.lines[row].materialize();
         next.lines[row].cells[..copy_cols].copy_from_slice(&screen.lines[row].cells[..copy_cols]);
         next.lines[row].used = copy_cols as u16;
+        next.lines[row].dirty_until = copy_cols as u16;
         next.lines[row].wrapped = same_width && screen.lines[row].wrapped;
         let limit = copy_cols as u16;
         for span in &screen.lines[row].links {
@@ -4157,6 +4345,80 @@ mod tests {
             term.copy_block_text(&blocks[3]),
             "Bom dia time! Segue o resumo da entrega de hoje com todos os itens validados em homologação."
         );
+    }
+
+    #[test]
+    fn grok_home_and_composer_do_not_get_copy_cards() {
+        let mut term = Term::new(40, 16);
+        term.advance(
+            concat!(
+                "╭──────────────────────────────────────╮\r\n",
+                "│ ⣿⣿⣿⣿ Grok Build                  │\r\n",
+                "│ ⣿⣿⣿⣿ Welcome                     │\r\n",
+                "╰──────────────────────────────────────╯\r\n",
+                "\r\n",
+                "╭──────────────────────────────────────╮\r\n",
+                "│ let answer = 1;                      │\r\n",
+                "╰──────────────────────────────────────╯\r\n",
+                "\r\n",
+                "╭──────────────────────────────────────╮\r\n",
+                "│ ❯                                    │\r\n",
+                "╰──────────────────────────────────────╯\r\n",
+            )
+            .as_bytes(),
+        );
+        let blocks = term.visible_copy_blocks();
+        assert_eq!(blocks.len(), 1, "expected only the code box, got {blocks:?}");
+        assert!(term.copy_block_text(&blocks[0]).contains("let answer = 1;"));
+    }
+
+    #[test]
+    fn grok_session_header_is_not_a_copy_card() {
+        let mut term = Term::new(72, 16);
+        let rule = "─".repeat(70);
+        let body = format!(
+            "│ {:<68}│",
+            "~/Git/personal                 22k / 256k | [Dashboard]"
+        );
+        term.advance(format!("╭{rule}╮\r\n{body}\r\n╰{rule}╯\r\n").as_bytes());
+        term.advance(
+            concat!(
+                "\r\n",
+                "╭──────────────────────────────────────╮\r\n",
+                "│ let answer = 1;                      │\r\n",
+                "╰──────────────────────────────────────╯\r\n",
+            )
+            .as_bytes(),
+        );
+        let blocks = term.visible_copy_blocks();
+        assert_eq!(blocks.len(), 1, "expected only the code box, got {blocks:?}");
+        assert!(term.copy_block_text(&blocks[0]).contains("let answer = 1;"));
+
+        let mut shaded = Term::new(80, 10);
+        let row = format!(
+            "\x1b[48;2;40;44;52m{:<80}\x1b[0m\r\n",
+            "~/Git/personal            22k / 256k | [Dashboard]"
+        );
+        shaded.advance(format!("{row}{row}").as_bytes());
+        assert!(
+            shaded.visible_copy_blocks().is_empty(),
+            "shaded header got {:?}",
+            shaded.visible_copy_blocks()
+        );
+    }
+
+    #[test]
+    fn grok_startup_probes_answer_version_and_focus() {
+        let mut term = Term::new(20, 6);
+        term.advance(b"\x1b[>0q");
+        assert_eq!(term.take_replies(), b"\x1bP>|rustty(1.0)\x1b\\");
+        term.advance(b"\x1b[?1004$p");
+        assert_eq!(term.take_replies(), b"\x1b[?1004;2$y");
+        term.advance(b"\x1b[?1004h");
+        assert!(term.focus_tracking());
+        assert_eq!(term.take_replies(), b"\x1b[I");
+        term.advance(b"\x1b[?1004$p");
+        assert_eq!(term.take_replies(), b"\x1b[?1004;1$y");
     }
 
     #[test]

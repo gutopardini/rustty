@@ -863,7 +863,7 @@ mod tests {
 
     #[test]
     fn all_agents_use_the_same_two_cell_icon_area() {
-        let agents = [Agent::Claude, Agent::Codex, Agent::Kiro, Agent::Antigravity, Agent::Cursor];
+        let agents = [Agent::Claude, Agent::Codex, Agent::Kiro, Agent::Antigravity, Agent::Cursor, Agent::Grok];
         let titles = vec!["shell".to_string(); agents.len()];
         let icons: Vec<_> = agents.iter().copied().map(Some).collect();
         let bar = render_bar(&titles, &icons, 0, 120, crate::color::theme(0), false);

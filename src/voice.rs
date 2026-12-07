@@ -332,6 +332,7 @@ mod tests {
         assert!(supports_native_voice(Some(Agent::Antigravity)));
         assert!(!supports_native_voice(Some(Agent::Codex)));
         assert!(!supports_native_voice(Some(Agent::Cursor)));
+        assert!(!supports_native_voice(Some(Agent::Grok)));
         assert!(!supports_native_voice(Some(Agent::Kiro)));
         assert!(!supports_native_voice(None));
     }

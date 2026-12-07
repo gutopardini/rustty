@@ -3509,16 +3509,25 @@ fn open_target(target: &str) {
     if !web && !file {
         return;
     }
-    // xdg-open picks the registered application for the address or the file type.
-    // An application that is already open receives the target. A new window appears only when none is open.
-    if let Err(err) = std::process::Command::new("xdg-open")
-        .arg(target)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
+    let target = target.to_string();
+    // Run off the UI thread so desktop-ID lookup, transient scope setup, and child reaping
+    // never stall rendering or leave `<defunct>` launcher processes behind.
+    if let Err(err) = std::thread::Builder::new()
+        .name("rustty-launch".into())
+        .spawn(move || {
+            let desktop_id = openwith::default_desktop_id(&target);
+            match crate::scope::launch_app(
+                desktop_id.as_deref(),
+                std::ffi::OsStr::new("xdg-open"),
+                &[std::ffi::OsStr::new(&target)],
+            ) {
+                Ok(status) if status.success() => {}
+                Ok(status) => tracing::warn!(%status, "link did not open"),
+                Err(err) => tracing::warn!(%err, "link did not open"),
+            }
+        })
     {
-        tracing::warn!(%err, "link did not open");
+        tracing::warn!(%err, "failed to spawn launcher thread");
     }
 }
 

@@ -5,6 +5,7 @@
 //! updates per-type defaults (`xdg-mime default` / `gio mime`).
 
 use std::collections::HashSet;
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -468,20 +469,30 @@ pub fn discover_apps(mime: &str) -> Vec<AppEntry> {
     results
 }
 
+/// Resolves the default `.desktop` ID registered for `target` (e.g. `google-chrome.desktop`).
+pub fn default_desktop_id(target: &str) -> Option<String> {
+    let mime = detect_mime(target);
+    if let Some(out) = run_stdout("gio", &["mime", &mime]) {
+        let (def, _) = parse_gio_mime(&out);
+        if def.is_some() {
+            return def;
+        }
+    }
+    run_stdout("xdg-mime", &["query", "default", &mime])
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
 /// Launches `target` with `app`, preferring `gio launch` and falling back to `Exec=`.
+/// Runs inside a dedicated systemd app scope when available so the launched app and
+/// its descendants do not inherit Rustty's cgroup.
 pub fn launch_app(app: &AppEntry, target: &str) {
     if target.contains(['\n', '\r', '\0']) {
         return;
     }
-    if Command::new("gio")
-        .arg("launch")
-        .arg(&app.desktop_path)
-        .arg(target)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .is_ok()
+    let gio_args = [OsStr::new("launch"), app.desktop_path.as_os_str(), OsStr::new(target)];
+    if crate::scope::launch_app(Some(&app.desktop_id), OsStr::new("gio"), &gio_args)
+        .is_ok_and(|s| s.success())
     {
         return;
     }
@@ -489,13 +500,8 @@ pub fn launch_app(app: &AppEntry, target: &str) {
     let Some((prog, args)) = argv.split_first() else {
         return;
     };
-    if let Err(err) = Command::new(prog)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-    {
+    let arg_refs: Vec<&OsStr> = args.iter().map(OsStr::new).collect();
+    if let Err(err) = crate::scope::launch_app(Some(&app.desktop_id), OsStr::new(prog), &arg_refs) {
         tracing::warn!(%err, app = %app.desktop_id, "failed to launch app");
     }
 }

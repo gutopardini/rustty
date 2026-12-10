@@ -51,6 +51,20 @@ pub fn encode_parts(
     let alt = mods.alt_key();
     let shift = mods.shift_key();
 
+    #[cfg(target_os = "macos")]
+    if mods.super_key() {
+        if ctrl || alt || shift {
+            return None;
+        }
+        return match key_char(plain)?.to_ascii_lowercase() {
+            'c' => Some(Input::Copy),
+            'v' => Some(Input::Paste),
+            't' => Some(Input::NewTab),
+            'w' => Some(Input::CloseTab),
+            _ => None,
+        };
+    }
+
     if shift && !ctrl {
         let page = ((rows.max(1) / 2) as isize).max(1);
         match logical {
@@ -320,6 +334,18 @@ mod tests {
         let mods = ModifiersState::CONTROL | ModifiersState::SHIFT;
         assert!(matches!(press(copy, Some("\u{3}"), Some("\u{3}"), mods), Some(Input::Copy)));
         assert!(matches!(press(paste, None, None, mods), Some(Input::Paste)));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn command_shortcuts_are_handled_by_the_terminal() {
+        let command = ModifiersState::SUPER;
+        let press_command = |key: &str| press(Key::Character(key.into()), Some(key), Some(key), command);
+        assert!(matches!(press_command("c"), Some(Input::Copy)));
+        assert!(matches!(press_command("v"), Some(Input::Paste)));
+        assert!(matches!(press_command("t"), Some(Input::NewTab)));
+        assert!(matches!(press_command("w"), Some(Input::CloseTab)));
+        assert!(press_command("x").is_none());
     }
 
     #[test]

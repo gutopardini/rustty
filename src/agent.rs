@@ -1,6 +1,8 @@
 //! Identifies the foreground program of each PTY, without depending on the OSC title.
 
+#[cfg(any(target_os = "linux", test))]
 use std::collections::VecDeque;
+#[cfg(any(target_os = "linux", test))]
 use std::io::Read;
 use std::path::Path;
 
@@ -55,9 +57,47 @@ pub fn foreground(group: i32, shell: i32) -> Option<Agent> {
     if group <= 0 {
         return None;
     }
-    foreground_in(Path::new("/proc"), group, shell)
+    #[cfg(target_os = "linux")]
+    return foreground_in(Path::new("/proc"), group, shell);
+    #[cfg(target_os = "macos")]
+    return foreground_macos(group, shell);
 }
 
+#[cfg(target_os = "macos")]
+fn foreground_macos(group: i32, shell: i32) -> Option<Agent> {
+    let identify_pid = |pid| {
+        let (executable, command) = crate::macos::process_command(pid)?;
+        identify(&command, Some(&executable))
+    };
+    if let Some(agent) = identify_pid(group) {
+        return Some(agent);
+    }
+    for pid in crate::macos::group_members(group) {
+        if pid > 0 && pid != group
+            && let Some(agent) = identify_pid(pid)
+        {
+            return Some(agent);
+        }
+    }
+    let mut current = group;
+    let mut agent = None;
+    for _ in 0..32 {
+        if current == shell {
+            return agent;
+        }
+        let parent = crate::macos::parent_pid(current)?;
+        if parent <= 1 || parent == current {
+            break;
+        }
+        current = parent;
+        if current != shell {
+            agent = agent.or_else(|| identify_pid(current));
+        }
+    }
+    None
+}
+
+#[cfg(any(target_os = "linux", test))]
 fn foreground_in(proc_root: &Path, group: i32, shell: i32) -> Option<Agent> {
     let mut queue = VecDeque::from([group]);
     let mut visited = 0;
@@ -97,6 +137,7 @@ fn foreground_in(proc_root: &Path, group: i32, shell: i32) -> Option<Agent> {
     None
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn identify_process(path: &Path) -> Option<Agent> {
     let mut command = Vec::new();
     if let Ok(file) = std::fs::File::open(path.join("cmdline")) {
@@ -106,16 +147,19 @@ fn identify_process(path: &Path) -> Option<Agent> {
     identify(&command, exe.as_deref())
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn stat_field(path: &Path, field: usize) -> Option<i32> {
     let stat = std::fs::read_to_string(path.join("stat")).ok()?;
     // The name in parentheses can contain spaces and further parentheses.
     stat.rsplit_once(')')?.1.split_whitespace().nth(field)?.parse().ok()
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn process_parent(path: &Path) -> Option<i32> {
     stat_field(path, 1)
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn process_group(path: &Path) -> Option<i32> {
     stat_field(path, 2)
 }
@@ -213,6 +257,22 @@ mod tests {
         assert_eq!(identify(b"/home/me/.local/bin/cursor-agent\0", Some(host)), Some(Agent::Grok));
         assert_eq!(identify(b"git\0commit\0-m\0use codex\0", None), None);
         assert_eq!(identify(b"agent\0", None), None);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn recognizes_an_agent_in_a_real_foreground_process_group() {
+        use std::os::unix::process::CommandExt;
+        let mut child = std::process::Command::new("/bin/sleep")
+            .arg0("codex")
+            .arg("5")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let result = foreground(child.id() as i32, std::process::id() as i32);
+        let _ = child.kill();
+        let _ = child.wait();
+        assert_eq!(result, Some(Agent::Codex));
     }
 
     #[test]

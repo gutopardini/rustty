@@ -1,3 +1,4 @@
+#[cfg(target_os = "linux")]
 fn main() {
     let out = std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap());
     let object = out.join("ft_glyph.o");
@@ -19,4 +20,13 @@ fn main() {
     println!("cargo:rustc-link-lib=static=ft_glyph");
     println!("cargo:rustc-link-lib=dylib=freetype");
     println!("cargo:rerun-if-changed=src/ft_glyph.c");
+}
+
+#[cfg(target_os = "macos")]
+#[path = "packaging/macos/build-freetype.rs"]
+mod macos;
+
+#[cfg(target_os = "macos")]
+fn main() {
+    macos::build();
 }

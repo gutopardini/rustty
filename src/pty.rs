@@ -28,7 +28,16 @@ pub struct Pty {
 
 impl Pty {
     pub fn spawn(cols: u16, rows: u16, cwd: Option<&Path>) -> io::Result<Self> {
+        #[cfg(target_os = "linux")]
         let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/bash".to_string());
+        #[cfg(target_os = "macos")]
+        let shell = std::env::var("SHELL")
+            .ok()
+            .filter(|shell| !shell.is_empty())
+            .unwrap_or_else(crate::macos::login_shell);
+        #[cfg(target_os = "macos")]
+        let scope = None;
+        #[cfg(target_os = "linux")]
         let scope = crate::scope::enabled().then_some(crate::scope::separate as fn(i32) -> io::Result<()>);
         Self::spawn_shell(cols, rows, shell, scope, cwd)
     }
@@ -61,6 +70,9 @@ impl Pty {
         };
         // The shell waits on the pipe until systemd moves its PID, so its
         // children are born in the right scope. Without systemd, it continues.
+        #[cfg(target_os = "macos")]
+        let gate: Option<(OwnedFd, OwnedFd)> = None;
+        #[cfg(target_os = "linux")]
         let gate = if scope.is_some() {
             nix::unistd::pipe2(OFlag::O_CLOEXEC).ok()
         } else {
@@ -95,8 +107,7 @@ impl Pty {
                 let flags = OFlag::from_bits_truncate(fcntl(&master, FcntlArg::F_GETFL).map_err(io_err)?);
                 fcntl(&master, FcntlArg::F_SETFL(flags | OFlag::O_NONBLOCK)).map_err(io_err)?;
                 fcntl(&master, FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC)).map_err(io_err)?;
-                let (wake_read, wake_write) =
-                    nix::unistd::pipe2(OFlag::O_CLOEXEC | OFlag::O_NONBLOCK).map_err(io_err)?;
+                let (wake_read, wake_write) = wake_pipe().map_err(io_err)?;
                 let scope_setup = gate.and_then(|(reader, writer)| {
                     drop(reader);
                     let setup = scope.expect("the pipe requires a scope setup");
@@ -249,6 +260,21 @@ impl Drop for Pty {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn wake_pipe() -> nix::Result<(OwnedFd, OwnedFd)> {
+    nix::unistd::pipe2(OFlag::O_CLOEXEC | OFlag::O_NONBLOCK)
+}
+
+#[cfg(target_os = "macos")]
+fn wake_pipe() -> nix::Result<(OwnedFd, OwnedFd)> {
+    let (read, write) = nix::unistd::pipe()?;
+    for fd in [&read, &write] {
+        fcntl(fd, FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC))?;
+        fcntl(fd, FcntlArg::F_SETFL(OFlag::O_NONBLOCK))?;
+    }
+    Ok((read, write))
+}
+
 fn io_err(err: Errno) -> io::Error {
     io::Error::from_raw_os_error(err as i32)
 }
@@ -290,18 +316,21 @@ mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
+    #[cfg(target_os = "linux")]
     use std::process::{Command, Stdio};
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{Duration, Instant};
 
     static NEXT_FIXTURE: AtomicU64 = AtomicU64::new(0);
 
+    #[cfg(target_os = "linux")]
     struct Fixture {
         pty: Option<Pty>,
         dir: PathBuf,
         child: i32,
     }
 
+    #[cfg(target_os = "linux")]
     impl Drop for Fixture {
         fn drop(&mut self) {
             drop(self.pty.take());
@@ -309,6 +338,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
     fn fixture(scope: Option<fn(i32) -> io::Result<()>>) -> Fixture {
         let serial = NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!("rustty-scope-test-{}-{serial}", std::process::id()));
@@ -335,11 +365,13 @@ mod tests {
         Fixture { pty: Some(pty), dir, child }
     }
 
+    #[cfg(target_os = "linux")]
     fn cgroup(pid: i32) -> String {
         std::fs::read_to_string(format!("/proc/{pid}/cgroup")).unwrap()
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
     fn shell_still_starts_if_scope_setup_fails() {
         fn fail(_: i32) -> io::Result<()> { Err(io::Error::other("systemd unavailable")) }
         let fixture = fixture(Some(fail));
@@ -350,6 +382,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
     fn shell_and_child_use_a_separate_user_scope_when_available() {
         if !crate::scope::enabled() {
             return;

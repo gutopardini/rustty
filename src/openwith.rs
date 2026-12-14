@@ -5,6 +5,7 @@
 //! updates per-type defaults (`xdg-mime default` / `gio mime`).
 
 use std::collections::HashSet;
+#[cfg(target_os = "linux")]
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -470,6 +471,7 @@ pub fn discover_apps(mime: &str) -> Vec<AppEntry> {
 }
 
 /// Resolves the default `.desktop` ID registered for `target` (e.g. `google-chrome.desktop`).
+#[cfg(target_os = "linux")]
 pub fn default_desktop_id(target: &str) -> Option<String> {
     let mime = detect_mime(target);
     if let Some(out) = run_stdout("gio", &["mime", &mime]) {
@@ -486,6 +488,7 @@ pub fn default_desktop_id(target: &str) -> Option<String> {
 /// Launches `target` with `app`, preferring `gio launch` and falling back to `Exec=`.
 /// Runs inside a dedicated systemd app scope when available so the launched app and
 /// its descendants do not inherit Rustty's cgroup.
+#[cfg(target_os = "linux")]
 pub fn launch_app(app: &AppEntry, target: &str) {
     if target.contains(['\n', '\r', '\0']) {
         return;
@@ -502,6 +505,38 @@ pub fn launch_app(app: &AppEntry, target: &str) {
     };
     let arg_refs: Vec<&OsStr> = args.iter().map(OsStr::new).collect();
     if let Err(err) = crate::scope::launch_app(Some(&app.desktop_id), OsStr::new(prog), &arg_refs) {
+        tracing::warn!(%err, app = %app.desktop_id, "failed to launch app");
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub fn launch_app(app: &AppEntry, target: &str) {
+    if target.contains(['\n', '\r', '\0']) {
+        return;
+    }
+    if Command::new("gio")
+        .arg("launch")
+        .arg(&app.desktop_path)
+        .arg(target)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .is_ok()
+    {
+        return;
+    }
+    let argv = expand_exec(&app.exec, target);
+    let Some((prog, args)) = argv.split_first() else {
+        return;
+    };
+    if let Err(err) = Command::new(prog)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    {
         tracing::warn!(%err, app = %app.desktop_id, "failed to launch app");
     }
 }

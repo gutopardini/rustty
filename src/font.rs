@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+#[cfg(target_os = "linux")]
 use std::process::Command;
 use std::sync::Mutex;
 
@@ -101,6 +102,13 @@ impl Face {
         // Block elements are the charge bars of Claude, Codex, and the other CLIs.
         // A font glyph stops short of the cell and the theme background shows in the seam.
         if draw_block(&mut pixels, width, height, ch) || draw_braille(&mut pixels, width, height, ch) {
+            return pixels;
+        }
+        // Some Mac fonts have a legacy Mac Roman cmap alongside the Unicode cmap.
+        // Fontdue merges them, so overlapping code points can pick the wrong glyph.
+        #[cfg(target_os = "macos")]
+        if matches!(ch, '\u{00A0}'..='\u{00FF}') && self.regular_ft.is_some() {
+            self.draw_symbol(&mut pixels, width, height, ch, bold);
             return pixels;
         }
         if is_symbol(ch) && self.draw_symbol(&mut pixels, width, height, ch, bold) {
@@ -814,6 +822,7 @@ pub struct FontChoice {
 
 pub fn font_choices() -> Vec<FontChoice> {
     let mut choices = Vec::new();
+    #[cfg(target_os = "linux")]
     if let Some(output) = Command::new("fc-list")
         .args([":spacing=100", "-f", "%{file}\t%{family}\t%{style}\n"])
         .output()
@@ -863,6 +872,7 @@ pub fn font_choices() -> Vec<FontChoice> {
     choices
 }
 
+#[cfg(target_os = "linux")]
 fn style_rank(style: &str) -> i32 {
     let style = style.to_lowercase();
     if style.contains("bold") || style.contains("italic") || style.contains("oblique") || style.contains("condensed")
@@ -914,6 +924,21 @@ fn load_symbols(primary: &Path) -> (Option<Font>, Option<Font>) {
     (regular, bold)
 }
 
+#[cfg(target_os = "macos")]
+fn symbol_font_path() -> Option<PathBuf> {
+    std::env::var_os("RUSTTY_SYMBOL_FONT")
+        .map(PathBuf::from)
+        .filter(|path| path.is_file())
+        .or_else(|| {
+            let home = PathBuf::from(std::env::var_os("HOME")?);
+            ["SymbolsNerdFontMono-Regular.ttf", "JetBrainsMonoNerdFontMono-Regular.ttf"]
+                .into_iter()
+                .map(|name| home.join("Library/Fonts").join(name))
+                .find(|path| path.is_file())
+        })
+}
+
+#[cfg(target_os = "linux")]
 fn symbol_font_path() -> Option<PathBuf> {
     for pattern in [
         "JetBrainsMono Nerd Font Mono:style=Regular",
@@ -943,6 +968,21 @@ fn font_file(bold: bool) -> anyhow::Result<PathBuf> {
             return Ok(PathBuf::from(path));
         }
     }
+    platform_font(bold)
+}
+
+#[cfg(target_os = "macos")]
+fn platform_font(_bold: bool) -> anyhow::Result<PathBuf> {
+    let path = PathBuf::from("/System/Library/Fonts/Menlo.ttc");
+    if path.is_file() {
+        Ok(path)
+    } else {
+        Err(anyhow!("Menlo is unavailable; set RUSTTY_FONT to a monospace font"))
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn platform_font(bold: bool) -> anyhow::Result<PathBuf> {
     let pattern = if bold {
         "JetBrainsMono Nerd Font Mono:style=Bold"
     } else {
@@ -959,6 +999,7 @@ fn font_file(bold: bool) -> anyhow::Result<PathBuf> {
     fc_match(fallback).ok_or_else(|| anyhow!("fc-match found no monospace font"))
 }
 
+#[cfg(target_os = "linux")]
 fn fc_match(pattern: &str) -> Option<PathBuf> {
     let output = Command::new("fc-match")
         .args(["-f", "%{file}", pattern])
@@ -975,6 +1016,25 @@ fn fc_match(pattern: &str) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn menlo_close_mark_has_intersecting_strokes() {
+        let path = Path::new("/System/Library/Fonts/Menlo.ttc");
+        for size in [15.0, 30.0] {
+            let face = Face::load_file(path, size).expect("Menlo");
+            let (width, height) = (face.cell_w() as usize, face.cell_h() as usize);
+            let mark = face.raster_cell('×', false, false);
+            let (left, top, right, bottom) = ink_bounds(&mark, width, height).expect("close mark has ink");
+            let center = ((top + bottom) / 2) * width + (left + right) / 2;
+            assert!(mark[center] > 64, "close mark has no crossing at size {size}");
+
+            let dot = face.raster_cell('·', false, false);
+            let (_, top, _, bottom) = ink_bounds(&dot, width, height).expect("middle dot has ink");
+            assert!(bottom - top < height / 3, "middle dot renders as a full-height glyph");
+            assert!(face.raster_cell('\u{00A0}', false, false).iter().all(|pixel| *pixel == 0));
+        }
+    }
 
     #[test]
     fn capital_a_puts_ink_in_the_upper_half() {
@@ -994,6 +1054,11 @@ mod tests {
 
     #[test]
     fn nerd_font_draws_powerline_diamonds() {
+        // The macOS system font lacks private-use Nerd Font glyphs.
+        #[cfg(target_os = "macos")]
+        if symbol_font_path().is_none() && std::env::var_os("RUSTTY_FONT").is_none() {
+            return;
+        }
         let face = Face::load(32.0).expect("font");
         for ch in ['\u{e0b6}', '\u{e0c6}', '\u{e0c7}'] {
             let pixels = face.raster_cell(ch, false, false);

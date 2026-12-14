@@ -8,7 +8,7 @@ A performance-focused CLI for LLMs. Written in Rust, drawn on the GPU, with the 
 
 </div>
 
-Rustty is a native Linux terminal for the model CLIs that stay open all day: Claude, Codex, Kiro, Antigravity, Cursor, and Grok Build. The cell grid is rendered with Vulkan. Glyphs live in VRAM, the parser stays off the present path, and only the rows that changed are uploaded. Scrollback is already staged in an Intel NPU buffer. The next step is to run search on that processor once a compiled command graph is in place.
+Rustty is a native terminal for Linux and Apple Silicon Macs, built for the model CLIs that stay open all day: Claude, Codex, Kiro, Antigravity, Cursor, and Grok Build. The cell grid is rendered with Vulkan on Linux and Metal on macOS. Glyphs live in VRAM, the parser stays off the present path, and only the rows that changed are uploaded. On Linux, scrollback is staged in an Intel NPU buffer when the device is present. The next step is to run search on that processor once a compiled command graph is in place.
 
 ## Run
 
@@ -146,7 +146,34 @@ Planned features and open areas for feedback and contributions:
 - **NPU scrollback search:** run scrollback search on the Intel NPU once a compiled `RTY1` command buffer graph is integrated.
 - **Voice dictation & local NPU/GPU transcription:** add a top-bar microphone toggle (plus keyboard shortcut) with PipeWire audio capture, a live GPU waveform pill, and local speech-to-text (Whisper on the Intel NPU via OpenVINO, with Vulkan GPU/CPU or configurable backend fallback) that inserts editable text directly into the active AI CLI or shell via bracketed paste.
 
-## Install
+## Install on macOS
+
+Open `Rustty.dmg`, drag **Rustty.app** to **Applications**, then open it from Finder.
+This preview targets Apple Silicon Macs. The app in the disk image is ad hoc signed for local testing.
+
+Use `⌘T` to open a tab, `⌘W` to close it, and `⌘C` / `⌘V` for the clipboard.
+The macOS window uses native window controls and shows the active directory in the
+title for a plain shell. The tab bar appears when you open a second tab.
+Rustty uses Menlo by default. Set `RUSTTY_SYMBOL_FONT` to a Nerd Font symbols file
+when running from a shell, or place `SymbolsNerdFontMono-Regular.ttf` in
+`~/Library/Fonts` to use its glyphs when launching from Finder.
+On macOS, Glass mode uses the native window backdrop for blur. In **Look**, **Tint**
+controls how much of that backdrop shows through the terminal background. The blur
+follows the system's transparency settings. Intel NPU integration and clickable desktop
+notifications are Linux features.
+
+To build the disk image on an Apple Silicon Mac, install the Xcode Command Line
+Tools, Rust, `pkg-config`, `dmgbuild`, and a FreeType build with static libraries available.
+Set `PKG_CONFIG_PATH` to the folder containing its `freetype2.pc` if necessary.
+
+```bash
+./packaging/macos/build-dmg.sh
+```
+
+The script writes `target/macos-dist/Rustty.dmg` by default. Pass an output path
+as the first argument to override it.
+
+## Install on Linux
 
 You need Rust, `pkg-config`, Vulkan, and FreeType.
 

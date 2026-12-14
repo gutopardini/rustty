@@ -42,6 +42,15 @@ struct DialogLayer {
     count: u32,
 }
 
+#[cfg(target_os = "linux")]
+pub const BACKEND: wgpu::Backends = wgpu::Backends::VULKAN;
+#[cfg(target_os = "linux")]
+pub const BACKEND_NAME: &str = "Vulkan";
+#[cfg(target_os = "macos")]
+pub const BACKEND: wgpu::Backends = wgpu::Backends::METAL;
+#[cfg(target_os = "macos")]
+pub const BACKEND_NAME: &str = "Metal";
+
 pub struct Renderer {
     surface: Option<wgpu::Surface<'static>>,
     device: wgpu::Device,
@@ -110,19 +119,19 @@ struct Presented {
 impl Renderer {
     pub fn new(window: Arc<Window>, vsync: bool) -> anyhow::Result<Self> {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::VULKAN,
+            backends: BACKEND,
             ..wgpu::InstanceDescriptor::new_without_display_handle()
         });
         let surface = instance
             .create_surface(window.clone())
-            .context("creating the Vulkan surface")?;
+            .with_context(|| format!("creating the {BACKEND_NAME} surface"))?;
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,
             force_fallback_adapter: false,
             compatible_surface: Some(&surface),
             apply_limit_buckets: false,
         }))
-        .context("no Vulkan adapter")?;
+        .with_context(|| format!("no {BACKEND_NAME} adapter"))?;
         let info = adapter.get_info();
         tracing::info!(name = %info.name, backend = ?info.backend, device = info.device, "GPU");
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
@@ -133,7 +142,7 @@ impl Renderer {
             memory_hints: wgpu::MemoryHints::Performance,
             trace: wgpu::Trace::Off,
         }))
-        .context("opening the Vulkan device")?;
+        .with_context(|| format!("opening the {BACKEND_NAME} device"))?;
 
         let caps = surface.get_capabilities(&adapter);
         let format = caps
@@ -151,6 +160,18 @@ impl Renderer {
         // been shown. present() then returns without parking the key handler on vblank.
         let present_mode = present_mode(vsync, &caps.present_modes);
         let size = window.inner_size();
+        let alpha_mode = if caps.alpha_modes.contains(&wgpu::CompositeAlphaMode::PreMultiplied) {
+            wgpu::CompositeAlphaMode::PreMultiplied
+        } else {
+            caps.alpha_modes[0]
+        };
+        // Metal exposes its non-opaque CAMetalLayer through PostMultiplied.
+        #[cfg(target_os = "macos")]
+        let alpha_mode = if caps.alpha_modes.contains(&wgpu::CompositeAlphaMode::PostMultiplied) {
+            wgpu::CompositeAlphaMode::PostMultiplied
+        } else {
+            alpha_mode
+        };
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format,
@@ -159,12 +180,7 @@ impl Renderer {
             height: size.height.max(1),
             present_mode,
             desired_maximum_frame_latency: 2,
-            // Premultiplied alpha lets the corners be transparent.
-            alpha_mode: if caps.alpha_modes.contains(&wgpu::CompositeAlphaMode::PreMultiplied) {
-                wgpu::CompositeAlphaMode::PreMultiplied
-            } else {
-                caps.alpha_modes[0]
-            },
+            alpha_mode,
             view_formats: vec![],
         };
         surface.configure(&device, &config);
@@ -172,10 +188,10 @@ impl Renderer {
         Self::build(Some(surface), device, queue, config)
     }
 
-    /// Headless Vulkan renderer targeting an offscreen `Rgba8Unorm` texture (for automated docs screenshots).
+    /// Headless renderer targeting an offscreen `Rgba8Unorm` texture (for automated docs screenshots).
     pub fn new_offscreen(width: u32, height: u32) -> anyhow::Result<Self> {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::VULKAN,
+            backends: BACKEND,
             ..wgpu::InstanceDescriptor::new_without_display_handle()
         });
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
@@ -184,7 +200,7 @@ impl Renderer {
             compatible_surface: None,
             apply_limit_buckets: false,
         }))
-        .context("no Vulkan adapter")?;
+        .with_context(|| format!("no {BACKEND_NAME} adapter"))?;
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("rustty-offscreen"),
             required_features: wgpu::Features::empty(),
@@ -193,7 +209,7 @@ impl Renderer {
             memory_hints: wgpu::MemoryHints::Performance,
             trace: wgpu::Trace::Off,
         }))
-        .context("opening the Vulkan device")?;
+        .with_context(|| format!("opening the {BACKEND_NAME} device"))?;
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format: wgpu::TextureFormat::Rgba8Unorm,
@@ -524,8 +540,12 @@ impl Renderer {
         self.clear = color;
     }
 
-    /// Glass needs a premultiplied surface, the same one that cuts the corners round.
+    /// Whether the target can expose the native backdrop through the terminal background.
     pub fn supports_glass(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        if self.config.alpha_mode == wgpu::CompositeAlphaMode::PostMultiplied {
+            return true;
+        }
         self.frame.is_some()
     }
 

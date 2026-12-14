@@ -5,6 +5,7 @@
 //! compiled graph the firmware is not asked to compute. The data is already
 //! in place for an `RTY1` command buffer.
 
+#[cfg(target_os = "linux")]
 mod device;
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -12,15 +13,19 @@ use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 
+#[cfg(target_os = "linux")]
 pub use device::{load_graph, Device, NpuInfo};
 
 use crate::cell::Cell;
 use crate::simd::hash_cells;
 
+#[cfg(target_os = "linux")]
 const RING_BYTES: u64 = 1024 * 1024;
+#[cfg(target_os = "linux")]
 const HEADER_BYTES: usize = 64;
 const ENTRY_BYTES: usize = 64;
 
+#[cfg(any(target_os = "linux", test))]
 #[repr(C)]
 struct RingHeader {
     magic: u32,
@@ -127,6 +132,12 @@ impl Drop for Scheduler {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn worker(rx: Receiver<Job>, status: Arc<Status>) {
+    host_loop(rx, &status);
+}
+
+#[cfg(target_os = "linux")]
 fn worker(rx: Receiver<Job>, status: Arc<Status>) {
     match Device::open() {
         Ok(device) => {
@@ -153,6 +164,7 @@ fn worker(rx: Receiver<Job>, status: Arc<Status>) {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn device_loop(device: Device, rx: Receiver<Job>, status: &Status) -> std::io::Result<()> {
     let mut ring = device.create_buffer(RING_BYTES, true)?;
     let queue = device.create_queue()?;
@@ -237,6 +249,7 @@ fn host_loop(rx: Receiver<Job>, status: &Status) {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn maybe_submit_graph(device: &Device, queue: &device::CommandQueue, ring: &device::Buffer) {
     let Some(path) = std::env::var_os("RUSTTY_NPU_GRAPH") else {
         return;
@@ -309,6 +322,7 @@ pub(crate) fn pack_entry_bounded(line: &[Cell], used: usize) -> [u8; ENTRY_BYTES
     assemble(line.len(), &line[..end], hash_cells(&line[..end]))
 }
 
+#[cfg(target_os = "linux")]
 fn write_header(slice: &mut [u8], header: &RingHeader) {
     let bytes = unsafe {
         std::slice::from_raw_parts((header as *const RingHeader).cast::<u8>(), HEADER_BYTES)

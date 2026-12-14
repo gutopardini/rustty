@@ -83,11 +83,13 @@ pub struct Snapshot {
     pub updated_at: Option<SystemTime>,
 }
 
+const DEFAULT_SUBTITLE: &str = "Quota · Models";
+
 impl Default for Snapshot {
     fn default() -> Self {
         Self {
             title: "AI Limits".to_string(),
-            subtitle: "Quota · Models".to_string(),
+            subtitle: DEFAULT_SUBTITLE.to_owned(),
             entries: Vec::new(),
             updated_at: None,
         }
@@ -382,7 +384,7 @@ fn persist_captured_to(path: &Path, captured: &CapturedLimit) {
         let _ = std::fs::create_dir_all(parent);
     }
     let mut title = "AI Limits".to_string();
-    let mut subtitle = "Quota · Models".to_string();
+    let mut subtitle = DEFAULT_SUBTITLE.to_owned();
     let mut kept = Vec::new();
     if let Ok(existing) = std::fs::read_to_string(path) {
         let trimmed = existing.trim();
@@ -809,9 +811,17 @@ fn latest_claude_file(home: &Path) -> Option<PathBuf> {
 }
 
 fn read_claude_entry(home: &Path) -> Option<Entry> {
-    let path = latest_claude_file(home)?;
-    let tail = read_tail(&path)?;
-    parse_claude_session(&tail)
+    let latest = latest_claude_file(home);
+    let read_entry = |path: &Path| read_tail(path).and_then(|tail| parse_claude_session(&tail));
+    let entry = latest.as_deref().and_then(read_entry);
+    #[cfg(target_os = "macos")]
+    let entry = entry.or_else(|| {
+        // A newly created transcript may not contain an assistant turn yet.
+        crate::macos::claude::recent_sessions(home, latest.as_deref())
+            .iter()
+            .find_map(|path| read_entry(path))
+    });
+    entry
 }
 
 fn latest_cursor_file(home: &Path) -> Option<PathBuf> {
@@ -1319,6 +1329,24 @@ pub fn render_popover(
     refreshing: bool,
     anchor_right_col: Option<u16>,
 ) -> Option<Popover> {
+    render_popover_with_style(
+        grid_cols, grid_rows, theme, snap, active_agent, selected_row, refreshing,
+        anchor_right_col, cfg!(target_os = "macos"),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_popover_with_style(
+    grid_cols: u16,
+    grid_rows: u16,
+    theme: Theme,
+    snap: &Snapshot,
+    active_agent: Option<Agent>,
+    selected_row: Option<usize>,
+    refreshing: bool,
+    anchor_right_col: Option<u16>,
+    macos_style: bool,
+) -> Option<Popover> {
     if grid_cols < 26 || grid_rows < 5 {
         return None;
     }
@@ -1344,6 +1372,7 @@ pub fn render_popover(
             refreshing,
             anchor_right_col,
             health,
+            macos_style,
         )
     } else {
         render_compact(
@@ -1377,6 +1406,7 @@ fn render_horizontal(
     refreshing: bool,
     anchor_right_col: Option<u16>,
     health: Health,
+    macos_style: bool,
 ) -> Option<Popover> {
     let entries_shown = snap.entries.len().clamp(1, MAX_VISIBLE_ENTRIES).min(usize::from(grid_rows - 2));
     let body_rows = entries_shown.max(4) as u16;
@@ -1393,35 +1423,54 @@ fn render_horizontal(
     let mut cells = vec![Cell::blank(fg, bg); usize::from(cols) * usize::from(rows)];
     let width = usize::from(cols);
 
-    // Left hero block: 3-layer icon + Title + Subtitle + subtle refresh trigger.
-    let mid_row = rows / 2;
-    let title_row = mid_row.saturating_sub(1);
-    let sub_row = title_row + 1;
-    let hero_row = title_row.saturating_sub(1);
-    let hero_icon = (2u16, hero_row, 4u16, 3u16.min(rows.saturating_sub(hero_row)));
-
-    let text_col = 7u16;
-    let divider_col = 22u16;
-    let title_room = usize::from(divider_col.saturating_sub(text_col + 1));
-    paint(&mut cells, width, title_row, text_col, &fit(&snap.title, title_room), fg, bg, BOLD);
-
-    let sub_text = selected_row
+    let separator = if macos_style { "/" } else { "·" };
+    let detail = selected_row
         .and_then(|idx| snap.entries.get(idx))
         .and_then(|entry| {
             if let Some(sub) = &entry.sub {
-                Some(format!("7d {}% · {} {}%", entry.percent, sub.label, sub.percent))
+                Some(format!("7d {}% {separator} {} {}%", entry.percent, sub.label, sub.percent))
             } else {
-                entry.hint.as_deref().map(|h| format!("{} · {h}", entry.label))
+                entry.hint.as_deref().map(|hint| format!("{} {separator} {hint}", entry.label))
             }
         })
-        .unwrap_or_else(|| snap.subtitle.clone());
-    paint(&mut cells, width, sub_row, text_col, &fit(&sub_text, title_room), muted, bg, 0);
+        .or_else(|| {
+            let subtitle = snap.subtitle.trim();
+            if macos_style {
+                (!subtitle.is_empty() && subtitle != DEFAULT_SUBTITLE).then(|| subtitle.to_owned())
+            } else {
+                Some(snap.subtitle.clone())
+            }
+        });
 
-    // Subtle refresh action at bottom-left of hero block.
-    let refresh_row = rows.saturating_sub(1);
+    let group_rows = 1 + u16::from(detail.is_some());
+    let (title_row, hero_icon) = if macos_style {
+        let row = (rows - group_rows) / 2;
+        (row, (2, row, 4, group_rows))
+    } else {
+        let row = (rows / 2).saturating_sub(1);
+        let icon_row = row.saturating_sub(1);
+        (row, (2, icon_row, 4, 3.min(rows - icon_row)))
+    };
+    let text_col = 7u16;
+    let divider_col = 22u16;
+    let (refresh_row, refresh_col, refresh_flags) = if macos_style {
+        (title_row, divider_col - 3, 0)
+    } else {
+        (rows - 1, text_col, DIM)
+    };
+    let detail_room = usize::from(divider_col - text_col - 1);
+    let title_room = if macos_style { usize::from(refresh_col - text_col - 1) } else { detail_room };
+    paint(&mut cells, width, title_row, text_col, &fit(&snap.title, title_room), fg, bg, BOLD);
+    if let Some(detail) = &detail {
+        paint(&mut cells, width, title_row + 1, text_col, &fit(detail, detail_room), muted, bg, 0);
+    }
+
     let refresh_mark = if refreshing { "…" } else { "↻" };
-    paint(&mut cells, width, refresh_row, text_col, refresh_mark, if refreshing { accent } else { muted }, bg, DIM);
-    let refresh_zone = Some((refresh_row, text_col.saturating_sub(1), text_col + 3));
+    paint(
+        &mut cells, width, refresh_row, refresh_col, refresh_mark,
+        if refreshing { accent } else { muted }, bg, refresh_flags,
+    );
+    let refresh_zone = Some((refresh_row, refresh_col - 1, refresh_col + 3));
 
     // Right column: agent icon (or fallback dot) + label + GPU gradient bar + percentage.
     let right_start = divider_col + 2;
@@ -1437,7 +1486,7 @@ fn render_horizontal(
     let mut row_zones = Vec::with_capacity(entries_shown);
 
     if snap.entries.is_empty() {
-        let r = title_row;
+        let r = (rows - 2) / 2;
         paint(&mut cells, width, r, right_start, "No quota data yet", fg, bg, BOLD);
         paint(&mut cells, width, r + 1, right_start, "Write ~/.config/rustty/limits.json", muted, bg, DIM);
     } else {
@@ -1745,6 +1794,29 @@ mod tests {
         assert!(parse_grok_usage(r#"{"status":"error"}"#, now).is_none());
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn claude_uses_a_recent_session_with_usage_when_the_latest_has_none() {
+        let name = format!("rustty-claude-{}-{}", std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos());
+        let home = std::env::temp_dir().join(name);
+        let project = home.join(".claude/projects/project");
+        std::fs::create_dir_all(&project).unwrap();
+        let older = project.join("older.jsonl");
+        let newest = project.join("newest.jsonl");
+        std::fs::write(&older, r#"{"message":{"model":"claude-opus-4-6","usage":{"input_tokens":100000}}}"#).unwrap();
+        File::open(&older).unwrap().set_modified(UNIX_EPOCH + Duration::from_secs(1)).unwrap();
+        std::fs::write(&newest, r#"{"type":"user","message":{"role":"user"}}"#).unwrap();
+
+        let fallback = read_claude_entry(&home);
+        std::fs::write(&newest, r#"{"message":{"model":"claude-opus-4-6","usage":{"input_tokens":300000}}}"#).unwrap();
+        let current = read_claude_entry(&home);
+        std::fs::remove_dir_all(&home).unwrap();
+
+        assert_eq!(fallback.unwrap().percent, 90);
+        assert_eq!(current.unwrap().percent, 70);
+    }
+
     #[test]
     fn captures_antigravity_gemini_weekly_and_five_hour_limits_from_screen() {
         let screen = "\
@@ -1813,5 +1885,47 @@ GEMINI MODELS
         let narrow = render_popover(36, 16, theme, &snap, None, None, false, Some(35)).expect("narrow");
         assert!(narrow.divider_h.is_some());
         assert_eq!(narrow.meters.len(), 2);
+    }
+
+    #[test]
+    fn macos_refresh_keeps_the_original_icon_and_sits_beside_the_title() {
+        let theme = crate::color::theme(0);
+        let snap = Snapshot { subtitle: "Quota · Models".into(), ..Snapshot::default() };
+        for grid_cols in [36, 90] {
+            for (refreshing, expected) in [(false, '↻'), (true, '…')] {
+                let pop = render_popover_with_style(grid_cols, 16, theme, &snap, None, None, refreshing, None, true).unwrap();
+                let (row, left, right) = pop.refresh_zone.unwrap();
+                let text = |row| {
+                    let start = usize::from(row * pop.cols);
+                    pop.cells[start..start + usize::from(pop.cols)].iter()
+                        .filter_map(|cell| char::from_u32(cell.cp)).collect::<String>()
+                };
+                assert!(row + 1 < pop.rows);
+                assert!(text(row).contains(expected));
+                assert!(text(row).contains("AI Limits"));
+                assert!(!text(row).contains("Refresh"));
+                assert!(!text(row).contains("Updating"));
+                assert_eq!(right - left, 4);
+                assert!((0..pop.rows).all(|row| !text(row).contains("Quota")));
+                assert_eq!(pop.hit(pop.origin_col + left, pop.origin_row + row), Some(PopoverHit::Refresh));
+                assert_ne!(pop.hit(pop.origin_col + right, pop.origin_row + row), Some(PopoverHit::Refresh));
+            }
+        }
+    }
+
+    #[test]
+    fn original_popover_keeps_its_subtitle_refresh_positions_and_hit_targets() {
+        let theme = crate::color::theme(0);
+        let snap = Snapshot::default();
+        assert_eq!(snap.subtitle, "Quota · Models");
+        for (grid_cols, expected) in [(90, (5, 6, 10)), (36, (1, 30, 34))] {
+            let pop = render_popover_with_style(
+                grid_cols, 16, theme, &snap, None, None, false, None, false,
+            ).unwrap();
+            assert_eq!(pop.refresh_zone, Some(expected));
+            let (row, left, _) = expected;
+            assert_eq!(pop.hit(pop.origin_col + left, pop.origin_row + row), Some(PopoverHit::Refresh));
+            assert!(pop.cells.iter().any(|cell| cell.cp == u32::from('↻')));
+        }
     }
 }

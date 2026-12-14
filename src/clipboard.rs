@@ -1,7 +1,10 @@
 use std::io::Write;
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
+#[cfg(target_os = "linux")]
+use std::process::Child;
+use std::process::{Command, Stdio};
 
+#[cfg(target_os = "linux")]
 /// Owns the clipboard selections. Each server stays alive until the next copy replaces it.
 pub struct Clipboard {
     clipboard: Option<Child>,
@@ -9,6 +12,7 @@ pub struct Clipboard {
     warned: bool,
 }
 
+#[cfg(target_os = "linux")]
 impl Default for Clipboard {
     fn default() -> Self {
         Self {
@@ -19,6 +23,7 @@ impl Default for Clipboard {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl Drop for Clipboard {
     fn drop(&mut self) {
         stop(&mut self.clipboard);
@@ -26,6 +31,7 @@ impl Drop for Clipboard {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl Clipboard {
     /// Puts `text` on the clipboard. `primary` also publishes the middle-click selection.
     pub fn set(&mut self, text: &str, primary: bool) {
@@ -72,6 +78,43 @@ impl Clipboard {
             return true;
         }
         false
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Default)]
+pub struct Clipboard {
+    primary: Option<String>,
+}
+
+#[cfg(target_os = "macos")]
+impl Clipboard {
+    pub fn set(&mut self, text: &str, primary: bool) {
+        if primary {
+            self.primary = Some(text.to_owned());
+        }
+        let result = (|| -> std::io::Result<()> {
+            let mut child = Command::new("/usr/bin/pbcopy")
+                .stdin(Stdio::piped())
+                .spawn()?;
+            let written = child.stdin.take().expect("piped stdin").write_all(text.as_bytes());
+            let status = child.wait()?;
+            written?;
+            if !status.success() {
+                return Err(std::io::Error::other("pbcopy failed"));
+            }
+            Ok(())
+        })();
+        if let Err(err) = result {
+            tracing::warn!(%err, "clipboard copy failed");
+        }
+    }
+
+    pub fn get(&self, primary: bool) -> Option<String> {
+        if primary {
+            return self.primary.clone();
+        }
+        command_output("/usr/bin/pbpaste", &[])
     }
 }
 
@@ -156,6 +199,7 @@ fn command_output(program: &str, args: &[&str]) -> Option<String> {
     String::from_utf8(output.stdout).ok()
 }
 
+#[cfg(target_os = "linux")]
 fn spawn_server(program: &str, args: &[&str], text: &str) -> Option<Child> {
     let mut child = Command::new(program)
         .args(args)
@@ -177,6 +221,7 @@ fn spawn_server(program: &str, args: &[&str], text: &str) -> Option<Child> {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn stop(slot: &mut Option<Child>) {
     if let Some(mut child) = slot.take() {
         let _ = child.kill();

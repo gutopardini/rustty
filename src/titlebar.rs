@@ -42,6 +42,24 @@ pub fn render(
     limits: bool,
     glass: bool,
 ) -> TitleBar {
+    render_with_inset(title, agent, cols, theme, maximized, layout, settings, limits, glass, 0)
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn render_macos(
+    title: &str, agent: Option<Agent>, cols: u16, theme: Theme,
+    limits: bool, glass: bool, native_inset: u16,
+) -> TitleBar {
+    let layout = ButtonLayout { left: Vec::new(), right: Vec::new() };
+    render_with_inset(title, agent, cols, theme, false, &layout, true, limits, glass, native_inset)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_with_inset(
+    title: &str, agent: Option<Agent>, cols: u16, theme: Theme,
+    maximized: bool, layout: &ButtonLayout, settings: bool, limits: bool,
+    glass: bool, native_inset: u16,
+) -> TitleBar {
     let cols = usize::from(cols);
     let bg = theme.bar.pack();
     let fg = theme.fg.pack();
@@ -51,7 +69,7 @@ pub fn render(
     // The buttons go only when the title keeps at least the icon and a few letters.
     let show = count > 0 && cols >= button * count + 6.min(cols);
     let mut ranges = [0..0, 0..0, 0..0];
-    let mut left_end = 0;
+    let mut left_end = usize::from(native_inset).min(cols);
     let mut right_start = cols;
     if show {
         for &kind in &layout.left {
@@ -238,5 +256,17 @@ mod tests {
         assert_eq!(left.settings, 9..12);
         let none = render("shell", None, 80, theme, false, &ButtonLayout::parse(""), true, false, false);
         assert_eq!(none.settings, 77..80);
+    }
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn native_window_controls_have_clear_space_and_actions_stay_on_the_right() {
+        let bar = super::render_macos(
+            "Rustty — a long project directory that needs truncation",
+            None, 30, crate::color::theme(0), true, false, 9,
+        );
+        assert!(bar.cells[..9].iter().all(|cell| cell.cp == 0));
+        assert!(bar.close.is_empty() && bar.minimize.is_empty() && bar.maximize.is_empty());
+        assert_eq!(bar.settings, 27..30);
+        assert_eq!(bar.limits, 24..27);
     }
 }

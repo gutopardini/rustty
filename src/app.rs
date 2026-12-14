@@ -15,14 +15,20 @@ use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
 use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
+#[cfg(target_os = "macos")]
+use winit::platform::macos::{ActiveEventLoopExtMacOS, WindowAttributesExtMacOS};
+#[cfg(target_os = "linux")]
 use winit::platform::x11::WindowAttributesExtX11;
 use winit::window::{CursorIcon, Icon, ResizeDirection, Window, WindowId};
 
+#[cfg(target_os = "linux")]
 use crate::activate::Activator;
 use crate::activity::{self, TabActivity, TabStatus};
 use crate::agent::{self, Agent};
+#[cfg(target_os = "linux")]
 use crate::blur::Blur;
 use crate::desktop::{TitleAction, TitlebarPrefs};
+#[cfg(target_os = "linux")]
 use crate::dnd::{Dnd, DndEvent};
 use crate::clipboard::{self, Clipboard};
 use crate::color::{self, Theme};
@@ -38,6 +44,7 @@ use crate::gpu::{
 };
 use crate::input::{self, Input};
 use crate::limits::{self, Health as LimitsHealth, Popover, PopoverHit};
+#[cfg(target_os = "linux")]
 use crate::notify::Notifier;
 use crate::npu::{Indexer, Scheduler};
 use crate::openwith::{self, ContextMenu, MenuAction, OpenWithState};
@@ -54,8 +61,12 @@ enum Wake {
     Closed(u64),
     Limits(limits::Snapshot),
     TabSignal(u64, TermSignals),
+    #[cfg(target_os = "macos")]
+    MacTitlePress { double: bool },
+    #[cfg(target_os = "linux")]
     ActivateTab { tab_id: u64, token: Option<String> },
     OpenWith(OpenWithState),
+    #[cfg(target_os = "linux")]
     DroppedFiles(Vec<PathBuf>),
     Poll(PollResult),
 }
@@ -488,11 +499,18 @@ fn fill_pending(fd: &std::os::fd::OwnedFd, buf: &mut [u8], first: usize, pending
     }
 }
 
+fn tab_subject(tab: &Tab) -> &str {
+    #[cfg(target_os = "linux")]
+    return &tab.title;
+    #[cfg(target_os = "macos")]
+    return crate::macos::tab_caption(&tab.title, tab.agent);
+}
+
 fn visible_title(tab: &Tab) -> String {
     if let Some(label) = &tab.label {
         label.clone()
     } else {
-        tabs::display_title(&tab.title).to_string()
+        tabs::display_title(tab_subject(tab)).to_string()
     }
 }
 
@@ -531,13 +549,22 @@ struct App {
     window: Option<Arc<Window>>,
     gpu: Option<Renderer>,
     /// Compositor blur behind the window. Asked for the first time glass mode is on.
+    #[cfg(target_os = "linux")]
     blur: Option<Blur>,
+    #[cfg(target_os = "linux")]
     blur_tried: bool,
+    #[cfg(target_os = "macos")]
+    backdrop: Option<crate::macos::glass::Backdrop>,
+    #[cfg(target_os = "macos")]
+    title_drag: Option<crate::macos::window_drag::TitleDrag>,
     /// Wayland `xdg-activation-v1` handle used to raise the window when a notification is clicked.
+    #[cfg(target_os = "linux")]
     activator: Option<Activator>,
     /// Native Wayland `wl_data_device` drag-and-drop receiver (winit 0.30 omits Wayland DND).
+    #[cfg(target_os = "linux")]
     dnd: Option<Dnd>,
     /// Background D-Bus notification sender and click listener.
+    #[cfg(target_os = "linux")]
     notifier: Notifier,
     /// True while this window has desktop focus.
     window_focused: bool,
@@ -572,6 +599,8 @@ struct App {
     bar_dirty: bool,
     bar: Bar,
     title_bar: TitleBar,
+    #[cfg(target_os = "macos")]
+    macos_caption: String,
     last_title_click: Option<Instant>,
     settings_hot: bool,
     limits_hot: bool,
@@ -666,20 +695,27 @@ struct App {
 
 impl App {
     fn open_window(&mut self, event_loop: &ActiveEventLoop) -> anyhow::Result<()> {
+        #[cfg(target_os = "macos")]
+        event_loop.set_allows_automatic_window_tabbing(false);
         let icon = Icon::from_rgba(
             include_bytes!("../assets/brand/rustty-window.rgba").to_vec(),
             64,
             64,
         )
         .context("loading the window icon")?;
+        let attributes = Window::default_attributes().with_title("Rustty");
+        #[cfg(target_os = "linux")]
+        let attributes = attributes.with_name("rustty", "rustty").with_decorations(false);
+        #[cfg(target_os = "macos")]
+        let attributes = attributes
+            .with_titlebar_transparent(true)
+            .with_title_hidden(true)
+            .with_fullsize_content_view(true);
         let window = Arc::new(
             event_loop
                 .create_window(
-                    Window::default_attributes()
-                        .with_title("Rustty")
-                        .with_name("rustty", "rustty")
+                    attributes
                         .with_window_icon(Some(icon))
-                        .with_decorations(false)
                         // The corners are cut round, as on the desktop's own windows.
                         .with_transparent(true)
                         .with_inner_size(LogicalSize::new(1100.0, 700.0)),
@@ -690,13 +726,25 @@ impl App {
         let mut gpu = Renderer::new(Arc::clone(&window), self.vsync)?;
         gpu.set_clear(color::theme(self.ui.style).bg);
         gpu.set_glass(self.ui.glass.then_some(self.ui.glass_tune.opacity));
-        self.activator = Activator::new(&window);
-        let dnd_proxy = self.proxy.clone();
-        self.dnd = Dnd::new(&window, move |paths| {
-            let _ = dnd_proxy.send_event(Wake::DroppedFiles(paths));
-        });
+        #[cfg(target_os = "linux")]
+        {
+            self.activator = Activator::new(&window);
+            let dnd_proxy = self.proxy.clone();
+            self.dnd = Dnd::new(&window, move |paths| {
+                let _ = dnd_proxy.send_event(Wake::DroppedFiles(paths));
+            });
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let proxy = self.proxy.clone();
+            self.title_drag = crate::macos::window_drag::TitleDrag::new(&window, move |double| {
+                let _ = proxy.send_event(Wake::MacTitlePress { double });
+            });
+        }
         self.window = Some(window);
         self.gpu = Some(gpu);
+        #[cfg(target_os = "macos")]
+        self.refresh_macos_caption();
         self.ensure_blur();
         self.fit();
         self.redraw();
@@ -705,8 +753,20 @@ impl App {
 
     fn redraw(&self) {
         if let Some(window) = &self.window {
+            #[cfg(target_os = "macos")]
+            if let Some(drag) = &self.title_drag {
+                drag.update(self.macos_title_drag_region(window, self.chrome_height()));
+            }
             window.request_redraw();
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn macos_title_drag_region(&self, window: &Window, height: u32) -> Option<crate::macos::window_drag::Region> {
+        macos_title_drag_region(
+            window, height, self.face.cell_w(), &self.title_bar,
+            self.confirm_close || self.open_with.is_some(),
+        )
     }
 
     fn rescale(&mut self, scale: f64) {
@@ -777,7 +837,18 @@ impl App {
         let rows = self.grid_rows.max(1);
         let id = self.next_id;
         self.next_id += 1;
-        let session = Session::spawn(id, cols, rows, self.npu.indexer(), self.proxy.clone(), self.ui.cwd.as_deref())?;
+        let cwd = self.ui.cwd.as_deref();
+        // Finder launches with "/" as its working directory. Keep terminal launches
+        // and the configured directory under the same rules as Linux.
+        #[cfg(target_os = "macos")]
+        let finder_home = std::env::current_dir()
+            .ok()
+            .filter(|dir| dir == Path::new("/"))
+            .and_then(|_| std::env::var_os("HOME"))
+            .map(PathBuf::from);
+        #[cfg(target_os = "macos")]
+        let cwd = cwd.or(finder_home.as_deref());
+        let session = Session::spawn(id, cols, rows, self.npu.indexer(), self.proxy.clone(), cwd)?;
         let theme = color::theme(self.ui.style);
         session.update(|term| term.restyle(theme.fg, theme.bg));
         self.tabs.push(Tab {
@@ -819,9 +890,9 @@ impl App {
         self.voice_btn_hot = false;
         self.voice_stop_hot = false;
         self.voice_dirty = true;
-        let tab_id = self.tabs[index].id;
         self.tabs[index].activity.clear_attention();
-        self.notifier.dismiss(tab_id);
+        #[cfg(target_os = "linux")]
+        self.notifier.dismiss(self.tabs[index].id);
         for (tab_index, tab) in self.tabs.iter().enumerate() {
             tab.session.visible.store(tab_index == index, Ordering::Relaxed);
         }
@@ -845,6 +916,7 @@ impl App {
             self.voice = None;
             self.voice_dirty = true;
         }
+        #[cfg(target_os = "linux")]
         self.notifier.dismiss(self.tabs[index].id);
         if self.tab_edit.as_ref().is_some_and(|edit| edit.index == index) {
             self.tab_edit = None;
@@ -877,6 +949,10 @@ impl App {
         self.focus_tab(active);
     }
 
+    #[cfg(target_os = "macos")]
+    fn emit_tab_alert(&self, _index: usize, _alert: &activity::Alert) {}
+
+    #[cfg(target_os = "linux")]
     fn emit_tab_alert(&self, index: usize, alert: &activity::Alert) {
         let Some(tab) = self.tabs.get(index) else {
             return;
@@ -1019,6 +1095,8 @@ impl App {
             }
             self.redraw();
         }
+        #[cfg(target_os = "macos")]
+        self.refresh_macos_caption();
         let mut refresh_limits = result.captured_limit_persisted;
         if let Some(fp) = result.fingerprint
             && fp != self.limits_fingerprint
@@ -1159,7 +1237,7 @@ impl App {
             let titles: Vec<String> = self
                 .tabs
                 .iter()
-                .map(|tab| tab.label.clone().unwrap_or_else(|| tab.title.clone()))
+                .map(|tab| tab.label.clone().unwrap_or_else(|| tab_subject(tab).to_owned()))
                 .collect();
             let custom: Vec<bool> = self.tabs.iter().map(|tab| tab.label.is_some()).collect();
             let attention: Vec<bool> = self.tabs.iter().map(|tab| tab.activity.is_attention()).collect();
@@ -1169,8 +1247,7 @@ impl App {
             });
             let cell_w = self.face.cell_w().max(1);
             let cols = (size.width / cell_w).clamp(1, 1024) as u16;
-            let one_tab = self.tabs.len() <= 1;
-            self.bar = if one_tab {
+            self.bar = if tab_bar_px == 0 {
                 Bar { cells: Vec::new(), spans: Vec::new(), new_tab: None, selected: 0 }
             } else {
                 let track = self.ui.glass.then(|| {
@@ -1190,6 +1267,7 @@ impl App {
                     cols,
                     theme,
                     self.ui.glass,
+                    cfg!(target_os = "macos"),
                     track,
                     edit,
                     &custom,
@@ -1202,23 +1280,46 @@ impl App {
             let caption = if let Some((_, text, _, _)) = edited.as_ref().filter(|(index, ..)| *index == active) {
                 text.clone()
             } else {
-                visible_title(&self.tabs[active])
+                #[cfg(target_os = "linux")]
+                let caption = visible_title(&self.tabs[active]);
+                #[cfg(target_os = "macos")]
+                let caption = self.macos_caption.clone();
+                caption
             };
             let tab = &self.tabs[active];
-            self.title_bar = titlebar::render(
-                &caption,
-                tab.agent,
-                cols,
-                theme,
-                window.is_maximized(),
-                &self.desktop.buttons,
-                true,
-                self.ui.limits,
-                self.ui.glass,
-            );
+            #[cfg(target_os = "linux")]
+            {
+                self.title_bar = titlebar::render(
+                    &caption,
+                    tab.agent,
+                    cols,
+                    theme,
+                    window.is_maximized(),
+                    &self.desktop.buttons,
+                    true,
+                    self.ui.limits,
+                    self.ui.glass,
+                );
+            }
+            #[cfg(target_os = "macos")]
+            {
+                // Leave room for the three AppKit controls over the full-size content view.
+                let inset = ((crate::macos::window_drag::CONTROLS_INSET * window.scale_factor()).ceil() as u32)
+                    .div_ceil(cell_w) as u16;
+                self.title_bar = titlebar::render_macos(
+                    &caption, tab.agent, cols, theme, self.ui.limits, self.ui.glass, inset,
+                );
+                if let Some(drag) = &self.title_drag {
+                    drag.update(macos_title_drag_region(
+                        window, scrollbar.top, cell_w, &self.title_bar,
+                        self.confirm_close || self.open_with.is_some(),
+                    ));
+                }
+            }
             gpu.upload_title(&mut self.atlas, &self.face, &self.title_bar.cells, theme.bar);
             self.bar_dirty = false;
         }
+        #[cfg(target_os = "linux")]
         if let Some(blur) = &mut self.blur {
             // Sent before the present, whose commit applies the region.
             blur.sync(self.ui.glass, size.width, size.height, corner_radius(window), window.scale_factor());
@@ -1419,6 +1520,13 @@ impl App {
         let ping_pong = 0.5 - 0.5 * (secs * std::f32::consts::PI / STATUS_SWEEP_SECS).cos();
         let shapes = &mut self.scratch_shapes;
         shapes.clear();
+        #[cfg(target_os = "macos")]
+        if self.ui.glass {
+            crate::macos::glass::push_tab_shapes(
+                shapes, &self.bar, (size.width as f32, size.height as f32),
+                tab_bar_h, cell.0, scale as f32, &tune,
+            );
+        }
         push_tab_bar_shapes(
             shapes,
             &self.bar,
@@ -1433,8 +1541,13 @@ impl App {
             theme,
             self.ui.glass,
             light,
+            cfg!(target_os = "macos"),
         );
-        if self.ui.glass {
+        #[cfg(target_os = "macos")]
+        shapes.push(GlassShape::new(0.0, chrome_h - scale as f32, size.width as f32, scale as f32, GLASS_DIVIDER));
+        // Metal's opaque title strip covers shapes in the pass below the glyphs.
+        let glass_title_on_top = cfg!(target_os = "macos") && !gpu.supports_glass();
+        let push_glass_title = |shapes: &mut Vec<GlassShape>| {
             push_glass_title_shapes(
                 shapes,
                 &self.title_bar,
@@ -1447,6 +1560,9 @@ impl App {
                 window.is_maximized(),
                 &tune,
             );
+        };
+        if self.ui.glass && !glass_title_on_top {
+            push_glass_title(shapes);
         }
         if self.ui.glass
             && let Some(panel) = &self.panel
@@ -1609,7 +1725,9 @@ impl App {
                     .with_lit(if self.voice_stop_hot { 0.18 } else { 0.08 }),
             );
         }
-        if !self.ui.glass {
+        if self.ui.glass && glass_title_on_top {
+            push_glass_title(shapes);
+        } else if !self.ui.glass {
             // In opaque mode, draw both the AI limits layers and settings gear as matched,
             // centered vector icons on top of the title bar with the same optical size.
             if !self.title_bar.limits.is_empty() {
@@ -1949,6 +2067,8 @@ impl App {
             return;
         }
         self.ui.style = index;
+        #[cfg(target_os = "macos")]
+        self.ensure_blur();
         let theme = self.theme();
         if let Some(gpu) = &mut self.gpu {
             gpu.set_clear(theme.bg);
@@ -1986,6 +2106,18 @@ impl App {
         self.redraw();
     }
 
+    #[cfg(target_os = "macos")]
+    fn ensure_blur(&mut self) {
+        let enabled = self.ui.glass && self.gpu.as_ref().is_some_and(Renderer::supports_glass);
+        if enabled && self.backdrop.is_none() {
+            self.backdrop = self.window.as_deref().and_then(crate::macos::glass::Backdrop::new);
+        }
+        if let Some(backdrop) = &self.backdrop {
+            backdrop.update(enabled, is_light(self.theme()));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
     fn ensure_blur(&mut self) {
         if !self.ui.glass || self.blur_tried {
             return;
@@ -2583,7 +2715,7 @@ impl App {
     fn commit_label_edit(&mut self) {
         let Some(edit) = self.tab_edit.take() else { return };
         if let Some(tab) = self.tabs.get_mut(edit.index) {
-            tab.label = tabs::committed_label(&edit.draft.text, &tab.title);
+            tab.label = tabs::committed_label(&edit.draft.text, tab_subject(tab));
         }
         self.finish_label_edit();
     }
@@ -2615,10 +2747,26 @@ impl App {
         self.redraw();
     }
 
-    fn sync_window_title(&self) {
+    fn sync_window_title(&mut self) {
         let Some(tab) = self.tabs.get(self.active) else { return };
         let Some(window) = &self.window else { return };
         window.set_title(tab.label.as_deref().unwrap_or(&tab.title));
+        #[cfg(target_os = "macos")]
+        self.refresh_macos_caption();
+    }
+
+    #[cfg(target_os = "macos")]
+    fn refresh_macos_caption(&mut self) {
+        let Some(tab) = self.tabs.get(self.active) else { return };
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let caption = crate::macos::terminal_caption(
+            &self.shell_cwd(self.active), home.as_deref(), tab.agent, tab.label.as_deref(), &tab.title,
+        );
+        if self.macos_caption != caption {
+            self.macos_caption = caption;
+            self.bar_dirty = true;
+            self.redraw();
+        }
     }
 
     fn drag_tab(&mut self, x: f64) {
@@ -2760,9 +2908,11 @@ impl App {
 
     fn shell_cwd(&self, active: usize) -> PathBuf {
         let pid = self.tabs[active].session.pty.shell_pid();
-        std::fs::read_link(format!("/proc/{pid}/cwd"))
-            .ok()
-            .or_else(|| self.ui.cwd.clone())
+        #[cfg(target_os = "linux")]
+        let cwd = std::fs::read_link(format!("/proc/{pid}/cwd")).ok();
+        #[cfg(target_os = "macos")]
+        let cwd = crate::macos::process_cwd(pid);
+        cwd.or_else(|| self.ui.cwd.clone())
             .or_else(|| std::env::current_dir().ok())
             .unwrap_or_else(|| PathBuf::from("."))
     }
@@ -3426,7 +3576,6 @@ impl App {
         bar_h > 0 && bar_contains_y(window.inner_size().height, bar_h, y)
     }
 
-    /// The tab bar shows from the second tab on. With one tab its subject is in the title bar.
     fn tab_bar_height(&self) -> u32 {
         if self.tabs.len() > 1 { self.chrome_height() } else { 0 }
     }
@@ -3509,25 +3658,38 @@ fn open_target(target: &str) {
     if !web && !file {
         return;
     }
-    let target = target.to_string();
-    // Run off the UI thread so desktop-ID lookup, transient scope setup, and child reaping
-    // never stall rendering or leave `<defunct>` launcher processes behind.
-    if let Err(err) = std::thread::Builder::new()
-        .name("rustty-launch".into())
-        .spawn(move || {
-            let desktop_id = openwith::default_desktop_id(&target);
-            match crate::scope::launch_app(
-                desktop_id.as_deref(),
-                std::ffi::OsStr::new("xdg-open"),
-                &[std::ffi::OsStr::new(&target)],
-            ) {
-                Ok(status) if status.success() => {}
-                Ok(status) => tracing::warn!(%status, "link did not open"),
-                Err(err) => tracing::warn!(%err, "link did not open"),
-            }
-        })
+    #[cfg(target_os = "linux")]
     {
-        tracing::warn!(%err, "failed to spawn launcher thread");
+        let target = target.to_string();
+        // Run off the UI thread so desktop-ID lookup, transient scope setup, and child reaping
+        // never stall rendering or leave `<defunct>` launcher processes behind.
+        if let Err(err) = std::thread::Builder::new()
+            .name("rustty-launch".into())
+            .spawn(move || {
+                let desktop_id = openwith::default_desktop_id(&target);
+                match crate::scope::launch_app(
+                    desktop_id.as_deref(),
+                    std::ffi::OsStr::new("xdg-open"),
+                    &[std::ffi::OsStr::new(&target)],
+                ) {
+                    Ok(status) if status.success() => {}
+                    Ok(status) => tracing::warn!(%status, "link did not open"),
+                    Err(err) => tracing::warn!(%err, "link did not open"),
+                }
+            })
+        {
+            tracing::warn!(%err, "failed to spawn launcher thread");
+        }
+    }
+    #[cfg(target_os = "macos")]
+    if let Err(err) = std::process::Command::new("/usr/bin/open")
+        .arg(target)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    {
+        tracing::warn!(%err, "failed to open link");
     }
 }
 
@@ -3881,6 +4043,7 @@ fn push_tab_bar_shapes(
     theme: Theme,
     glass: bool,
     light: bool,
+    flat: bool,
 ) {
     if bar.spans.is_empty() || chrome_h == 0 {
         return;
@@ -3903,13 +4066,21 @@ fn push_tab_bar_shapes(
     } else {
         (theme.bar, 1.0)
     };
-    shapes.push(
-        GlassShape::new(0.0, bar_y, size.width as f32, chrome, GLASS_TAB_STRIP)
-            .with_radius(radius)
-            .with_icon(active_x0)
-            .with_lit(active_x1)
-            .with_tint(strip_rgb, strip_alpha),
-    );
+    if !(flat && glass) {
+        shapes.push(
+            GlassShape::new(0.0, bar_y, size.width as f32, chrome, GLASS_TAB_STRIP)
+                .with_radius(radius)
+                .with_icon(if flat { 0.0 } else { active_x0 })
+                .with_lit(if flat { 0.0 } else { active_x1 })
+                .with_tint(strip_rgb, strip_alpha),
+        );
+    }
+    if flat && active_x1 - active_x0 > 12.0 * s {
+        shapes.push(
+            GlassShape::new(active_x0 + 5.0 * s, bar_y + tab_h - 2.0 * s, active_x1 - active_x0 - 10.0 * s, 2.0 * s, GLASS_DOT)
+                .with_tint(theme.accent, 1.0),
+        );
+    }
 
     let hovered_tab = match hover {
         Some(tabs::BarHover::Tab { tab, .. }) => Some(tab),
@@ -3936,6 +4107,15 @@ fn push_tab_bar_shapes(
     let status_alpha = if glass { 1.0 } else { 0.4 };
     for (index, span) in bar.spans.iter().enumerate() {
         let status = statuses.get(index).copied().unwrap_or(TabStatus::Idle);
+        if flat && matches!(status, TabStatus::Working { progress: None }) {
+            if span.label_cols > 0 && span.label_at >= span.start + 3 {
+                let side = (5.0 * s).min(cw * 0.65);
+                let x = (f32::from(span.label_at) - 0.5) * cw - side * 0.5;
+                let y = bar_y + (tab_h - side) * 0.5;
+                shapes.push(GlassShape::new(x, y, side, side, GLASS_DOT)
+                    .with_tint(crate::color::Rgb::new(0xA0, 0xE0, 0xE4), 1.0));
+            }
+        }
         let (mode, amount) = match status {
             TabStatus::Idle => continue,
             TabStatus::Attention => (0.0, 1.0),
@@ -4153,7 +4333,7 @@ fn label_paste(event: &winit::event::KeyEvent, mods: ModifiersState) -> bool {
     if matches!(event.logical_key, Key::Named(NamedKey::Insert)) && mods.shift_key() {
         return true;
     }
-    if !mods.control_key() {
+    if !mods.control_key() && !(cfg!(target_os = "macos") && mods.super_key()) {
         return false;
     }
     matches!(event.key_without_modifiers().as_ref(), Key::Character(value) if value.eq_ignore_ascii_case("v"))
@@ -4161,6 +4341,23 @@ fn label_paste(event: &winit::event::KeyEvent, mods: ModifiersState) -> bool {
 
 fn strip_col(x: f64, cell_w: u32, cols: usize) -> u16 {
     ((x / f64::from(cell_w)) as usize).min(cols.saturating_sub(1)) as u16
+}
+
+#[cfg(target_os = "macos")]
+fn macos_title_drag_region(
+    window: &Window, height: u32, cell_w: u32, title: &TitleBar, blocked: bool,
+) -> Option<crate::macos::window_drag::Region> {
+    if blocked || title.cells.is_empty() || window.fullscreen().is_some() {
+        return None;
+    }
+    let scale = window.scale_factor();
+    let width = f64::from(window.inner_size().width);
+    let first_button = [&title.limits, &title.settings]
+        .into_iter()
+        .filter(|range| !range.is_empty())
+        .map(|range| f64::from(range.start) * f64::from(cell_w))
+        .fold(width, f64::min);
+    Some(crate::macos::window_drag::Region { height: f64::from(height) / scale, right: first_button / scale })
 }
 
 #[derive(Clone, Copy)]
@@ -4282,9 +4479,9 @@ impl ApplicationHandler<Wake> for App {
                     self.close_open_with();
                 }
                 if focused && let Some(tab) = self.tabs.get_mut(self.active) {
-                    let tab_id = tab.id;
                     let cleared = tab.activity.clear_attention();
-                    self.notifier.dismiss(tab_id);
+                    #[cfg(target_os = "linux")]
+                    self.notifier.dismiss(tab.id);
                     if cleared {
                         self.bar_dirty = true;
                         self.redraw();
@@ -4532,6 +4729,7 @@ impl ApplicationHandler<Wake> for App {
         }
     }
 
+    #[cfg(target_os = "linux")]
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
         // The Wayland objects ride on winit's wl_display, which closes when the loop ends.
         self.blur = None;
@@ -4539,8 +4737,23 @@ impl ApplicationHandler<Wake> for App {
         self.dnd = None;
     }
 
+    #[cfg(target_os = "macos")]
+    fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        self.title_drag = None;
+        self.backdrop = None;
+    }
+
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: Wake) {
         match event {
+            #[cfg(target_os = "macos")]
+            Wake::MacTitlePress { double } => {
+                self.pending_link = None;
+                self.cancel_label_edit();
+                self.last_title_click = None;
+                if double {
+                    self.title_action(self.desktop.double_click);
+                }
+            }
             Wake::Frame(id) => {
                 if let Some(tab) = self.tabs.iter().find(|tab| tab.id == id) {
                     tab.session.frame_pending.store(false, Ordering::Release);
@@ -4603,6 +4816,7 @@ impl ApplicationHandler<Wake> for App {
                     self.redraw();
                 }
             }
+            #[cfg(target_os = "linux")]
             Wake::ActivateTab { tab_id, token } => {
                 if let Some(index) = self.tabs.iter().position(|tab| tab.id == tab_id) {
                     self.close_settings();
@@ -4628,6 +4842,7 @@ impl ApplicationHandler<Wake> for App {
                     self.redraw();
                 }
             }
+            #[cfg(target_os = "linux")]
             Wake::DroppedFiles(paths) => {
                 if let Some(dnd) = &mut self.dnd {
                     dnd.finish_drop();
@@ -4650,6 +4865,7 @@ impl ApplicationHandler<Wake> for App {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        #[cfg(target_os = "linux")]
         if let Some(dnd) = &mut self.dnd {
             for event in dnd.poll() {
                 match event {
@@ -4805,10 +5021,13 @@ pub fn run() -> anyhow::Result<()> {
 
     let event_loop = EventLoop::<Wake>::with_user_event().build().context("event loop")?;
     let proxy = event_loop.create_proxy();
-    let notify_proxy = proxy.clone();
-    let notifier = Notifier::start(move |tab_id, token| {
-        let _ = notify_proxy.send_event(Wake::ActivateTab { tab_id, token });
-    });
+    #[cfg(target_os = "linux")]
+    let notifier = {
+        let notify_proxy = proxy.clone();
+        Notifier::start(move |tab_id, token| {
+            let _ = notify_proxy.send_event(Wake::ActivateTab { tab_id, token });
+        })
+    };
     let poll_tx = start_poll_worker(proxy.clone());
     let npu = Scheduler::start();
     let mut app = App {
@@ -4819,10 +5038,19 @@ pub fn run() -> anyhow::Result<()> {
         proxy,
         window: None,
         gpu: None,
+        #[cfg(target_os = "linux")]
         blur: None,
+        #[cfg(target_os = "linux")]
         blur_tried: false,
+        #[cfg(target_os = "macos")]
+        backdrop: None,
+        #[cfg(target_os = "macos")]
+        title_drag: None,
+        #[cfg(target_os = "linux")]
         activator: None,
+        #[cfg(target_os = "linux")]
         dnd: None,
+        #[cfg(target_os = "linux")]
         notifier,
         window_focused: true,
         window_occluded: false,
@@ -4856,6 +5084,8 @@ pub fn run() -> anyhow::Result<()> {
             settings: 0..0,
             limits: 0..0,
         },
+        #[cfg(target_os = "macos")]
+        macos_caption: String::new(),
         last_title_click: None,
         settings_hot: false,
         limits_hot: false,
@@ -4971,7 +5201,7 @@ mod tests {
         let title = crate::titlebar::render("shell", None, 100, theme, false, &ButtonLayout::parse("appmenu:close"), true, false, true);
         let size = PhysicalSize::new(1000, 600);
         let mut shapes = Vec::new();
-        push_tab_bar_shapes(&mut shapes, &bar, &[], &[], 0.0, None, size, 40, 10, 1.0, theme, true, false);
+        push_tab_bar_shapes(&mut shapes, &bar, &[], &[], 0.0, None, size, 40, 10, 1.0, theme, true, false, false);
         push_glass_title_shapes(
             &mut shapes,
             &title,
@@ -5010,14 +5240,14 @@ mod tests {
         // Active = 0 -> divider between 1 and 2, plus divider between 2 and '+' (2 total).
         let bar = crate::tabs::render_bar(&titles, &[], 0, 100, theme, false);
         let mut shapes = Vec::new();
-        push_tab_bar_shapes(&mut shapes, &bar, &[], &[], 0.0, None, size, 36, 10, 1.0, theme, false, false);
+        push_tab_bar_shapes(&mut shapes, &bar, &[], &[], 0.0, None, size, 36, 10, 1.0, theme, false, false, false);
         let dividers: Vec<_> = shapes.iter().filter(|shape| shape.kind == GLASS_DIVIDER).collect();
         assert_eq!(dividers.len(), 2);
 
         // Active = 2 (last tab) -> divider only between 0 and 1 (no divider before '+').
         let bar_last = crate::tabs::render_bar(&titles, &[], 2, 100, theme, false);
         let mut shapes_last = Vec::new();
-        push_tab_bar_shapes(&mut shapes_last, &bar_last, &[], &[], 0.0, None, size, 36, 10, 1.0, theme, false, false);
+        push_tab_bar_shapes(&mut shapes_last, &bar_last, &[], &[], 0.0, None, size, 36, 10, 1.0, theme, false, false, false);
         let dividers_last: Vec<_> = shapes_last.iter().filter(|shape| shape.kind == GLASS_DIVIDER).collect();
         assert_eq!(dividers_last.len(), 1);
 
@@ -5043,6 +5273,7 @@ mod tests {
             theme,
             true,
             false,
+            false,
         );
         let status_shapes: Vec<_> = shapes_status
             .iter()
@@ -5061,6 +5292,27 @@ mod tests {
         assert!(rect[0] >= 8.0);
         assert!(rect[1] + rect[3] < 600.0 - 36.0);
         assert!(tx > rect[0] && ty > rect[1]);
+    }
+
+    #[test]
+    fn flat_tabs_show_a_selection_underline_and_a_separate_activity_dot() {
+        let theme = crate::color::theme(0);
+        let titles = ["Rustty".to_owned(), "Codex".to_owned()];
+        let agents = [None, Some(Agent::Codex)];
+        let statuses = [TabStatus::Idle, TabStatus::Working { progress: None }];
+        let bar = crate::tabs::render_bar(&titles, &agents, 0, 80, theme, false);
+        let mut shapes = Vec::new();
+        push_tab_bar_shapes(
+            &mut shapes, &bar, &statuses, &agents, 0.0, None,
+            PhysicalSize::new(800, 500), 32, 10, 1.0, theme, false, false, true,
+        );
+        assert_eq!(shapes[0].lit, 0.0);
+        let indicators: Vec<_> = shapes.iter().filter(|shape| shape.kind == crate::gpu::GLASS_DOT).collect();
+        assert_eq!(indicators.len(), 2);
+        assert!(indicators[0].rect[2] > indicators[0].rect[3]);
+        assert_eq!(indicators[1].rect[2], indicators[1].rect[3]);
+        assert!(indicators[1].rect[0] > indicators[0].rect[0] + indicators[0].rect[2]);
+        assert!(shapes.iter().any(|shape| shape.kind == GLASS_TAB_STATUS));
     }
 
     #[test]

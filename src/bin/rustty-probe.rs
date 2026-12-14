@@ -1,4 +1,5 @@
-fn main() {
+#[cfg(target_os = "linux")]
+fn probe_npu() {
     match rustty::npu::Device::open() {
         Ok(device) => {
             let info = &device.info;
@@ -24,9 +25,14 @@ fn main() {
         }
         Err(err) => println!("NPU unavailable: {err}"),
     }
+}
+
+fn main() {
+    #[cfg(target_os = "linux")]
+    probe_npu();
 
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-        backends: wgpu::Backends::VULKAN,
+        backends: rustty::gpu::BACKEND,
         ..wgpu::InstanceDescriptor::new_without_display_handle()
     });
     match pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
@@ -42,6 +48,6 @@ fn main() {
             println!("  device     {:#06x}", info.device);
             println!("  driver     {} {}", info.driver, info.driver_info);
         }
-        Err(err) => println!("Vulkan GPU unavailable: {err}"),
+        Err(err) => println!("{} GPU unavailable: {err}", rustty::gpu::BACKEND_NAME),
     }
 }

@@ -4,15 +4,15 @@
 //! stay in VRAM, the parser stays off the present path, and only dirty rows
 //! are uploaded. Scrollback is staged for the Intel NPU.
 
-#![cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+compile_error!("Rustty supports Linux and macOS");
 
-#[cfg(not(target_os = "linux"))]
-compile_error!("Rustty builds on Linux only");
-
+#[cfg(target_os = "linux")]
 mod activate;
 pub mod activity;
 pub mod agent;
 pub mod app;
+#[cfg(target_os = "linux")]
 mod blur;
 pub mod cell;
 mod clipboard;
@@ -20,6 +20,7 @@ pub mod color;
 pub mod confirm;
 pub mod copy;
 pub mod desktop;
+#[cfg(target_os = "linux")]
 mod dnd;
 pub mod font;
 mod ft;
@@ -27,10 +28,14 @@ pub mod gpu;
 mod graphics;
 pub mod input;
 pub mod limits;
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(target_os = "linux")]
 mod notify;
 pub mod npu;
 pub mod openwith;
 pub mod pty;
+#[cfg(target_os = "linux")]
 mod scope;
 pub mod settings;
 pub mod simd;

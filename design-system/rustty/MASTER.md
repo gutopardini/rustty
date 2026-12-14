@@ -2,7 +2,7 @@
 
 ## Idea
 
-Rustty is a performance-focused CLI for LLMs: a native Linux terminal for people who spend the day in a shell. The project combines a Vulkan cell grid, independent tab sessions, and scrollback staged for the Intel NPU. The identity should feel precise, quick, and self-contained, and it should leave the terminal content in front.
+Rustty is a performance-focused CLI for LLMs: a native terminal for Linux and Apple Silicon Macs for people who spend the day in a shell. The project combines a GPU cell grid (Vulkan on Linux, Metal on macOS), independent tab sessions, and scrollback staged for the Intel NPU on Linux. The identity should feel precise, quick, and self-contained, and it should leave the terminal content in front.
 
 The `>` mark is the prompt. The block is the cursor, ready for the next command. Copper points back to the name Rustty and works as a wayfinding color, never as a background for body text. The dark rounded box makes the icon read as a terminal window.
 

@@ -3,7 +3,7 @@ name = "rustty"
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
-description = "Performance-focused terminal for LLM CLIs, rendered on the GPU in Rust, with NPU plans"
+description = "Performance-focused terminal for LLM CLIs on Linux and macOS (Apple Silicon), rendered on the GPU in Rust, with NPU plans"
 readme = "README.md"
 publish = false
 

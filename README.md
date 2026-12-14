@@ -2,7 +2,7 @@
 
 <img src="assets/brand/rustty-lockup.svg?v=5" alt="Rustty" width="280">
 
-A performance-focused CLI for LLMs. Written in Rust, drawn on the GPU, with the NPU on the roadmap.
+A performance-focused CLI for LLMs on **Linux** and **macOS (Apple Silicon)**. Written in Rust, drawn on the GPU (Vulkan / Metal), with the NPU on the roadmap.
 
 <img src="docs/rustty-glass.png?v=5" alt="Rustty in Glass mode" width="820">
 
@@ -26,7 +26,7 @@ The gear in the title bar, or `Ctrl+,`, opens font, size, and theme. The choice 
 
 </div>
 
-The same panel turns on **Glass mode**. The window becomes translucent and the desktop behind it is blurred by the compositor through `ext-background-effect-v1`, which GNOME 51 and Plasma 6.7 offer. The bottom tab bar adopts compact, Chrome-inspired tabs with concave curves connecting the active tab seamlessly to the terminal, subtle dividers, a `+` new-tab button, smooth title overflow fade, and hover tooltips, while the top bar controls become round glass. The shapes are drawn in a shader. Text and explicit colors stay opaque. With Glass mode off, the window is opaque.
+The same panel turns on **Glass mode**. The window becomes translucent and the desktop behind it is blurred natively: on Linux through the Wayland `ext-background-effect-v1` protocol (GNOME 51 and Plasma 6.7), and on macOS through the native AppKit window backdrop (`NSVisualEffectView`). The bottom tab bar adopts compact, Chrome-inspired tabs on Linux (with concave curves connecting the active tab seamlessly to the terminal) and a flat native-style tab bar on macOS, with subtle dividers, a `+` new-tab button, smooth title overflow fade, and hover tooltips. The shapes are drawn in a shader. Text and explicit colors stay opaque. With Glass mode off, the window is opaque.
 
 With Glass mode on, **Look** in that panel opens the glass controls. `[-]` and `[+]` change the value for the style on screen, and the window follows at once. **Restore default** puts every glass value back. The same values are stored in `ui.conf`. A pair there is the dark theme, then the light theme.
 
@@ -50,7 +50,7 @@ Each tab in the bottom bar shows whether it is idle, working, or waiting for att
 
 - **Working:** a thin glowing accent bar slides side to side along the bottom edge of the tab while a foreground command or agent is actively running (detected from OSC title spinners, PTY activity, or explicit `OSC 9;4` progress — which renders as a determinate progress bar). The animation runs only while a tab is working and drops to zero frames when idle.
 - **Done / Attention:** when a background tab (or a tab in an unfocused window) finishes a task or signals attention via `OSC 9`, `OSC 99`, `OSC 777`, `BEL`, or a completed work burst, the bottom edge bar fills solidly across the tab with a soft upward glow and brightens the tab label until you view it.
-- **Clickable desktop notifications:** the same completion event sends a native D-Bus notification (`org.freedesktop.Notifications`) referencing the agent, tab number, and tab title (for example, `Claude · Aba 2 — rustty`). Clicking the notification raises Rustty natively on Wayland via `xdg-activation-v1` (with `focus_window` fallback on X11), jumps straight to that tab, and dismisses the notification. Viewing or closing the tab dismisses any pending notification automatically.
+- **Clickable desktop notifications (Linux):** the same completion event sends a native D-Bus notification (`org.freedesktop.Notifications`) referencing the agent, tab number, and tab title (for example, `Claude · Aba 2 — rustty`). Clicking the notification raises Rustty natively on Wayland via `xdg-activation-v1` (with `focus_window` fallback on X11), jumps straight to that tab, and dismisses the notification. Viewing or closing the tab dismisses any pending notification automatically.
 
 ## AI Limits
 
@@ -99,7 +99,7 @@ And to `~/.gemini/antigravity-cli/settings.json` (`stack_with_default: true` kee
 
 ## The NPU
 
-`rustty-probe` reports the Vulkan device and, when present, the Intel NPU. Lines that leave the screen are hashed and written into a buffer mapped on that processor. The firmware does not run a graph until a compiled `RTY1` command buffer is submitted. That graph is the planned path for scrollback search. Until then, the index stays on the CPU and the screen stays on the GPU.
+`rustty-probe` reports the GPU device (Vulkan on Linux, Metal on macOS) and, on Linux when present, the Intel NPU. Lines that leave the screen are hashed and written into a buffer mapped on that processor. The firmware does not run a graph until a compiled `RTY1` command buffer is submitted. That graph is the planned path for scrollback search. Until then, the index stays on the CPU and the screen stays on the GPU.
 
 `rustty-bench` measures the parser.
 
@@ -107,8 +107,8 @@ And to `~/.gemini/antigravity-cli/settings.json` (`stack_with_default: true` kee
 
 | Shortcut | Action |
 | --- | --- |
-| `Ctrl+Shift+T` | open a tab |
-| `Ctrl+Shift+W` or `Ctrl+Shift+Q` | close the tab |
+| `Ctrl+Shift+T` / `⌘T` (macOS) | open a tab |
+| `Ctrl+Shift+W`, `Ctrl+Shift+Q` / `⌘W` (macOS) | close the tab |
 | `Ctrl+Shift+←` / `→` | previous / next tab |
 | `Ctrl+PageUp` / `PageDown` | previous / next tab |
 | `Ctrl+Shift+1` … `9` | jump to a tab |
@@ -116,11 +116,11 @@ And to `~/.gemini/antigravity-cli/settings.json` (`stack_with_default: true` kee
 | drag | select text; the selection is copied when the button is released |
 | drag a tab | move that tab along the bar |
 | double-click / triple-click | select a word / the line |
-| `Ctrl+Shift+C` | copy the selection |
-| `Ctrl+Shift+V` | paste |
+| `Ctrl+Shift+C` / `⌘C` (macOS) | copy the selection |
+| `Ctrl+Shift+V` / `⌘V` (macOS) | paste |
 | middle-click | paste the primary selection |
-| drag & drop files | insert shell-escaped paths into the active session |
-| right-click link or path | open the **Open with…** context menu |
+| drag & drop files (Linux) | insert shell-escaped paths into the active session |
+| right-click link or path (Linux) | open the **Open with…** context menu |
 | `Ctrl+,` | appearance |
 | `Ctrl+Shift+L` | AI limits |
 
@@ -136,7 +136,7 @@ Anything else goes to the shell.
 
 A click on an `http://` or `https://` address opens it in the browser. A click on a file path opens that file in the default application for its type. A trailing `:line` or `:line:column` is ignored, and a relative path is resolved from the shell's directory. An application that is already open receives the target. A new window appears only when none is open.
 
-Right-clicking any detected file path, directory, or URL opens a floating **Open with…** menu populated from the desktop's XDG MIME handlers (`gio` / `.desktop` entries), letting you pick which installed application launches the target, toggle **Always use for `<mime>`** to update per-type defaults (`xdg-mime default`), or copy the resolved path/link. Dropping files or folders onto the window inserts their POSIX shell-escaped paths directly into the active session (respecting bracketed paste).
+On Linux, right-clicking any detected file path, directory, or URL opens a floating **Open with…** menu populated from the desktop's XDG MIME handlers (`gio` / `.desktop` entries), letting you pick which installed application launches the target, toggle **Always use for `<mime>`** to update per-type defaults (`xdg-mime default`), or copy the resolved path/link. Dropping files or folders onto the window on Wayland inserts their POSIX shell-escaped paths directly into the active session (respecting bracketed paste).
 
 ## Roadmap
 

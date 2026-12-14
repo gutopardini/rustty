@@ -1,8 +1,9 @@
 //! Rustty is a performance-focused CLI for LLMs.
 //!
-//! The terminal is written in Rust. The cell grid is drawn on the GPU: glyphs
+//! The terminal is written in Rust for Linux and macOS (Apple Silicon). The
+//! cell grid is drawn on the GPU (Vulkan on Linux, Metal on macOS): glyphs
 //! stay in VRAM, the parser stays off the present path, and only dirty rows
-//! are uploaded. Scrollback is staged for the Intel NPU.
+//! are uploaded. On Linux, scrollback is staged for the Intel NPU.
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 compile_error!("Rustty supports Linux and macOS");

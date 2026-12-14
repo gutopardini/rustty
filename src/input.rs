@@ -47,6 +47,11 @@ pub fn encode_parts(
     if state == ElementState::Released || is_modifier(logical) {
         return None;
     }
+    // A dead key (Shift+6 is dead circumflex on US Intl) has no text of its own.
+    // Falling through to the unshifted key would type "6" and eat the accent.
+    if matches!(logical, Key::Dead(_)) && text.map(|value| value.is_empty()).unwrap_or(true) {
+        return None;
+    }
     let ctrl = mods.control_key();
     let alt = mods.alt_key();
     let shift = mods.shift_key();
@@ -396,6 +401,41 @@ mod tests {
                 Some(Input::Bytes(bytes)) => assert_eq!(bytes, b"\x1b\r"),
                 other => panic!("inesperado: {other:?}"),
             }
+        }
+    }
+
+    #[test]
+    fn shifted_dead_circumflex_does_not_type_six() {
+        match encode_parts(
+            &Key::Dead(Some('^')),
+            None,
+            None,
+            &Key::Character("6".into()),
+            ElementState::Pressed,
+            ModifiersState::SHIFT,
+            false,
+            24,
+        ) {
+            None => {}
+            other => panic!("inesperado: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn composed_circumflex_is_the_accented_letter() {
+        let key = Key::Character("ê".into());
+        match encode_parts(
+            &key,
+            Some("ê"),
+            None,
+            &Key::Character("e".into()),
+            ElementState::Pressed,
+            ModifiersState::empty(),
+            false,
+            24,
+        ) {
+            Some(Input::Bytes(bytes)) => assert_eq!(bytes, "ê".as_bytes()),
+            other => panic!("inesperado: {other:?}"),
         }
     }
 

@@ -1267,7 +1267,6 @@ impl App {
                     cols,
                     theme,
                     self.ui.glass,
-                    cfg!(target_os = "macos"),
                     track,
                     edit,
                     &custom,
@@ -1520,13 +1519,6 @@ impl App {
         let ping_pong = 0.5 - 0.5 * (secs * std::f32::consts::PI / STATUS_SWEEP_SECS).cos();
         let shapes = &mut self.scratch_shapes;
         shapes.clear();
-        #[cfg(target_os = "macos")]
-        if self.ui.glass {
-            crate::macos::glass::push_tab_shapes(
-                shapes, &self.bar, (size.width as f32, size.height as f32),
-                tab_bar_h, cell.0, scale as f32, &tune,
-            );
-        }
         push_tab_bar_shapes(
             shapes,
             &self.bar,
@@ -1541,7 +1533,6 @@ impl App {
             theme,
             self.ui.glass,
             light,
-            cfg!(target_os = "macos"),
         );
         #[cfg(target_os = "macos")]
         shapes.push(GlassShape::new(0.0, chrome_h - scale as f32, size.width as f32, scale as f32, GLASS_DIVIDER));
@@ -4043,7 +4034,6 @@ fn push_tab_bar_shapes(
     theme: Theme,
     glass: bool,
     light: bool,
-    flat: bool,
 ) {
     if bar.spans.is_empty() || chrome_h == 0 {
         return;
@@ -4066,21 +4056,13 @@ fn push_tab_bar_shapes(
     } else {
         (theme.bar, 1.0)
     };
-    if !(flat && glass) {
-        shapes.push(
-            GlassShape::new(0.0, bar_y, size.width as f32, chrome, GLASS_TAB_STRIP)
-                .with_radius(radius)
-                .with_icon(if flat { 0.0 } else { active_x0 })
-                .with_lit(if flat { 0.0 } else { active_x1 })
-                .with_tint(strip_rgb, strip_alpha),
-        );
-    }
-    if flat && active_x1 - active_x0 > 12.0 * s {
-        shapes.push(
-            GlassShape::new(active_x0 + 5.0 * s, bar_y + tab_h - 2.0 * s, active_x1 - active_x0 - 10.0 * s, 2.0 * s, GLASS_DOT)
-                .with_tint(theme.accent, 1.0),
-        );
-    }
+    shapes.push(
+        GlassShape::new(0.0, bar_y, size.width as f32, chrome, GLASS_TAB_STRIP)
+            .with_radius(radius)
+            .with_icon(active_x0)
+            .with_lit(active_x1)
+            .with_tint(strip_rgb, strip_alpha),
+    );
 
     let hovered_tab = match hover {
         Some(tabs::BarHover::Tab { tab, .. }) => Some(tab),
@@ -4107,15 +4089,6 @@ fn push_tab_bar_shapes(
     let status_alpha = if glass { 1.0 } else { 0.4 };
     for (index, span) in bar.spans.iter().enumerate() {
         let status = statuses.get(index).copied().unwrap_or(TabStatus::Idle);
-        if flat && matches!(status, TabStatus::Working { progress: None }) {
-            if span.label_cols > 0 && span.label_at >= span.start + 3 {
-                let side = (5.0 * s).min(cw * 0.65);
-                let x = (f32::from(span.label_at) - 0.5) * cw - side * 0.5;
-                let y = bar_y + (tab_h - side) * 0.5;
-                shapes.push(GlassShape::new(x, y, side, side, GLASS_DOT)
-                    .with_tint(crate::color::Rgb::new(0xA0, 0xE0, 0xE4), 1.0));
-            }
-        }
         let (mode, amount) = match status {
             TabStatus::Idle => continue,
             TabStatus::Attention => (0.0, 1.0),
@@ -5201,7 +5174,7 @@ mod tests {
         let title = crate::titlebar::render("shell", None, 100, theme, false, &ButtonLayout::parse("appmenu:close"), true, false, true);
         let size = PhysicalSize::new(1000, 600);
         let mut shapes = Vec::new();
-        push_tab_bar_shapes(&mut shapes, &bar, &[], &[], 0.0, None, size, 40, 10, 1.0, theme, true, false, false);
+        push_tab_bar_shapes(&mut shapes, &bar, &[], &[], 0.0, None, size, 40, 10, 1.0, theme, true, false);
         push_glass_title_shapes(
             &mut shapes,
             &title,
@@ -5240,14 +5213,14 @@ mod tests {
         // Active = 0 -> divider between 1 and 2, plus divider between 2 and '+' (2 total).
         let bar = crate::tabs::render_bar(&titles, &[], 0, 100, theme, false);
         let mut shapes = Vec::new();
-        push_tab_bar_shapes(&mut shapes, &bar, &[], &[], 0.0, None, size, 36, 10, 1.0, theme, false, false, false);
+        push_tab_bar_shapes(&mut shapes, &bar, &[], &[], 0.0, None, size, 36, 10, 1.0, theme, false, false);
         let dividers: Vec<_> = shapes.iter().filter(|shape| shape.kind == GLASS_DIVIDER).collect();
         assert_eq!(dividers.len(), 2);
 
         // Active = 2 (last tab) -> divider only between 0 and 1 (no divider before '+').
         let bar_last = crate::tabs::render_bar(&titles, &[], 2, 100, theme, false);
         let mut shapes_last = Vec::new();
-        push_tab_bar_shapes(&mut shapes_last, &bar_last, &[], &[], 0.0, None, size, 36, 10, 1.0, theme, false, false, false);
+        push_tab_bar_shapes(&mut shapes_last, &bar_last, &[], &[], 0.0, None, size, 36, 10, 1.0, theme, false, false);
         let dividers_last: Vec<_> = shapes_last.iter().filter(|shape| shape.kind == GLASS_DIVIDER).collect();
         assert_eq!(dividers_last.len(), 1);
 
@@ -5273,7 +5246,6 @@ mod tests {
             theme,
             true,
             false,
-            false,
         );
         let status_shapes: Vec<_> = shapes_status
             .iter()
@@ -5285,6 +5257,13 @@ mod tests {
         assert_eq!(status_shapes[1].icon, 1.0); // Working ping-pong
         assert!((status_shapes[1].lit - 0.42).abs() < 1e-4);
         assert!((status_shapes[1].tint[2] - f32::from(Agent::Codex.color().b) / 255.0).abs() < 1e-4);
+        // Working/attention lights stay strictly inside their Chrome tab bounds (no outside pill overflow or extra dots).
+        assert!(!shapes_status.iter().any(|shape| shape.kind == crate::gpu::GLASS_DOT));
+        let tab1_x0 = f32::from(bar_last.spans[1].start) * 10.0;
+        let tab1_x1 = f32::from(bar_last.spans[1].end) * 10.0;
+        assert!(status_shapes[1].rect[0] >= tab1_x0);
+        assert!(status_shapes[1].rect[0] + status_shapes[1].rect[2] <= tab1_x1);
+        assert_eq!(status_shapes[1].rect[1] + status_shapes[1].rect[3], 600.0 - 4.0);
 
         // Tooltip stays inside the window and sits above the bottom bar.
         let tip = crate::tabs::render_tooltip("Full tab title for hover card", 60, 1, theme).expect("tip");
@@ -5292,27 +5271,6 @@ mod tests {
         assert!(rect[0] >= 8.0);
         assert!(rect[1] + rect[3] < 600.0 - 36.0);
         assert!(tx > rect[0] && ty > rect[1]);
-    }
-
-    #[test]
-    fn flat_tabs_show_a_selection_underline_and_a_separate_activity_dot() {
-        let theme = crate::color::theme(0);
-        let titles = ["Rustty".to_owned(), "Codex".to_owned()];
-        let agents = [None, Some(Agent::Codex)];
-        let statuses = [TabStatus::Idle, TabStatus::Working { progress: None }];
-        let bar = crate::tabs::render_bar(&titles, &agents, 0, 80, theme, false);
-        let mut shapes = Vec::new();
-        push_tab_bar_shapes(
-            &mut shapes, &bar, &statuses, &agents, 0.0, None,
-            PhysicalSize::new(800, 500), 32, 10, 1.0, theme, false, false, true,
-        );
-        assert_eq!(shapes[0].lit, 0.0);
-        let indicators: Vec<_> = shapes.iter().filter(|shape| shape.kind == crate::gpu::GLASS_DOT).collect();
-        assert_eq!(indicators.len(), 2);
-        assert!(indicators[0].rect[2] > indicators[0].rect[3]);
-        assert_eq!(indicators[1].rect[2], indicators[1].rect[3]);
-        assert!(indicators[1].rect[0] > indicators[0].rect[0] + indicators[0].rect[2]);
-        assert!(shapes.iter().any(|shape| shape.kind == GLASS_TAB_STATUS));
     }
 
     #[test]

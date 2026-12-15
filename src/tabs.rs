@@ -93,7 +93,7 @@ pub fn render_bar(
     theme: Theme,
     glass: bool,
 ) -> Bar {
-    render_bar_in(titles, agents, active, cols, theme, glass, false, None, None, &[], &[], None)
+    render_bar_in(titles, agents, active, cols, theme, glass, None, None, &[], &[], None)
 }
 
 /// `track` optionally constrains the usable column range inside the bar.
@@ -105,7 +105,6 @@ pub(crate) fn render_bar_in(
     cols: u16,
     theme: Theme,
     glass: bool,
-    compact: bool,
     track: Option<(u16, u16)>,
     edit: Option<LabelEdit<'_>>,
     custom: &[bool],
@@ -139,9 +138,8 @@ pub(crate) fn render_bar_in(
         0
     };
     let tabs_room = room - new_tab_w;
-    let max_tab_cols = if compact { 16 } else { MAX_TAB_COLS };
-    let (base, extra) = if count * max_tab_cols <= tabs_room {
-        (max_tab_cols, 0)
+    let (base, extra) = if count * MAX_TAB_COLS <= tabs_room {
+        (MAX_TAB_COLS, 0)
     } else {
         (tabs_room / count, tabs_room % count)
     };
@@ -227,7 +225,7 @@ pub(crate) fn render_bar_in(
                 (theme.muted.pack(), DIM)
             };
             cells[col as usize] = Cell {
-                cp: u32::from(if compact { 'x' } else { '×' }),
+                cp: u32::from('×'),
                 fg: close_fg,
                 bg,
                 flags: close_flags,
@@ -936,7 +934,7 @@ mod tests {
     fn narrow_inactive_tab_reveals_close_on_hover_and_wide_tabs_keep_close_aligned() {
         let theme = crate::color::theme(0);
         let titles: Vec<String> = (0..8).map(|i| format!("session {i}")).collect();
-        let bar = render_bar_in(&titles, &[], 0, 82, theme, false, false, Some((1, 81)), None, &[], &[], None);
+        let bar = render_bar_in(&titles, &[], 0, 82, theme, false, Some((1, 81)), None, &[], &[], None);
         // Narrow inactive tabs (< 12 cols) hide close until hovered.
         assert!(bar.spans[1].end - bar.spans[1].start < 12);
         assert!(bar.spans[1].close.is_none());
@@ -949,7 +947,6 @@ mod tests {
             82,
             theme,
             false,
-            false,
             Some((1, 81)),
             None,
             &[],
@@ -960,25 +957,6 @@ mod tests {
         assert_eq!(hovered.cells[usize::from(slot)].cp, u32::from('×'));
         assert_eq!(hovered.cells[usize::from(slot)].fg, theme.fg.pack());
         assert_eq!(hit(&hovered, slot), Some(BarHit::Close(1)));
-    }
-
-    #[test]
-    fn compact_tabs_keep_the_existing_add_and_close_actions() {
-        let titles = ["Rustty".to_owned()];
-        let theme = crate::color::theme(0);
-        let bar = render_bar_in(&titles, &[], 0, 80, theme, false, true, None, None, &[], &[], None);
-        let span = &bar.spans[0];
-        assert_eq!(span.end - span.start, 16);
-        let close = span.close.expect("close control");
-        assert_eq!(hit(&bar, close), Some(BarHit::Close(0)));
-        assert_eq!(hit(&bar, bar.new_tab.as_ref().unwrap().start), Some(BarHit::NewTab));
-
-        let hovered = render_bar_in(
-            &titles, &[], 0, 80, theme, false, true, None, None, &[], &[],
-            Some(BarHover::Tab { tab: 0, close: true }),
-        );
-        let close = hovered.spans[0].close.expect("close control");
-        assert_eq!(hit(&hovered, close), Some(BarHit::Close(0)));
     }
 
     #[test]
@@ -1019,7 +997,6 @@ mod tests {
             80,
             theme,
             false,
-            false,
             None,
             Some(edit),
             &[],
@@ -1036,7 +1013,7 @@ mod tests {
         let caret = bar.cells.iter().find(|cell| cell.flags & REVERSE != 0).expect("caret");
         assert_eq!(caret.cp, u32::from(' '));
         let middle = LabelEdit { index: 0, text: "beta", cursor: 1, cursor_on: true };
-        let bar = render_bar_in(&["beta".into(), "old".into()], &[], 0, 80, theme, false, false, None, Some(middle), &[], &[], None);
+        let bar = render_bar_in(&["beta".into(), "old".into()], &[], 0, 80, theme, false, None, Some(middle), &[], &[], None);
         let span = bar.spans[0];
         let caret = bar.cells[span.label_at as usize..]
             .iter()
@@ -1048,7 +1025,7 @@ mod tests {
     #[test]
     fn a_custom_label_keeps_a_leading_mark() {
         let theme = crate::color::theme(0);
-        let bar = render_bar_in(&["* notes".into()], &[], 0, 40, theme, false, false, None, None, &[true], &[], None);
+        let bar = render_bar_in(&["* notes".into()], &[], 0, 40, theme, false, None, None, &[true], &[], None);
         let text: String = bar.cells.iter().filter_map(|cell| char::from_u32(cell.cp)).collect();
         assert!(text.contains('*'), "{text}");
     }

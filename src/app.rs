@@ -37,8 +37,9 @@ use crate::copy::{BlockKind, CopyBlock, TranscriptBlock, TranscriptCache};
 use crate::font::{Atlas, Face};
 use crate::gpu::{
     GlassShape, Renderer, GLASS_BAR, GLASS_BLOCK_CARD, GLASS_BUTTON, GLASS_COPY_BUTTON,
-    GLASS_DIVIDER, GLASS_DOT, GLASS_LIMITS_CARD, GLASS_LIMITS_ICON, GLASS_SHEET, GLASS_TAB_HOVER,
-    GLASS_TAB_STATUS, GLASS_TAB_STRIP, GLASS_TOOLTIP, GLASS_VOICE_BAR, GLASS_VOICE_BUTTON,
+    GLASS_DIVIDER, GLASS_DOT, GLASS_KEYCAP, GLASS_LIMITS_CARD, GLASS_LIMITS_ICON, GLASS_SHEET,
+    GLASS_TAB_HOVER, GLASS_TAB_STATUS, GLASS_TAB_STRIP, GLASS_TOOLTIP, GLASS_VOICE_BAR,
+    GLASS_VOICE_BUTTON,
     GLASS_VOICE_PILL, ICON_CHECK, ICON_CLOSE, ICON_COPY, ICON_LIMITS_CRIT, ICON_LIMITS_OK,
     ICON_LIMITS_WARN, ICON_MAXIMIZE, ICON_MINIMIZE, ICON_PLUS, ICON_RESTORE,
 };
@@ -1563,6 +1564,9 @@ impl App {
             shapes.push(sheet(rect, origin, cell, 0.0, scale, theme, tune.sheet, tune.radius));
         }
         let overlay = shapes.len();
+        if let Some(panel) = &self.panel {
+            push_keycaps(shapes, panel, origin, cell, scale);
+        }
         self.copy_block_rects.clear();
         let show_copy_blocks = show_terminal
             && !self.limits_open
@@ -4296,6 +4300,22 @@ fn sheet(
     GlassShape::new(x, y, w, h, GLASS_SHEET)
         .with_radius((f64::from(radius) * scale) as f32)
         .with_tint(theme.panel, alpha)
+}
+
+/// Transparent key outlines over the shortcut map. The fill stays clear, so glass mode
+/// shows the sheet and opaque mode shows the panel color.
+fn push_keycaps(shapes: &mut Vec<GlassShape>, panel: &Panel, origin: (f32, f32), cell: (f32, f32), scale: f64) {
+    let inset_x = (0.75 * scale as f32).max(0.5);
+    let inset_y = (1.25 * scale as f32).max(1.0);
+    for &(col, end, row) in &panel.keycaps {
+        let span = f32::from(end.saturating_sub(col));
+        let x = origin.0 + f32::from(panel.origin_col + col) * cell.0 + inset_x;
+        let y = origin.1 + f32::from(panel.origin_row + row) * cell.1 + inset_y;
+        let w = (span * cell.0 - 2.0 * inset_x).max(1.0);
+        let h = (cell.1 - 2.0 * inset_y).max(1.0);
+        let radius = (h * 0.28).min(4.0 * scale as f32);
+        shapes.push(GlassShape::new(x, y, w, h, GLASS_KEYCAP).with_radius(radius));
+    }
 }
 
 fn bar_contains_y(height: u32, bar_h: u32, y: f64) -> bool {

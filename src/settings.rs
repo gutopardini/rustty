@@ -862,6 +862,8 @@ pub struct Panel {
     pub cols: u16,
     pub rows: u16,
     pub cells: Vec<Cell>,
+    /// Shortcut keycaps in panel-local cells: `(start_col, end_col, row)`.
+    pub keycaps: Vec<(u16, u16, u16)>,
     zones: Vec<Zone>,
 }
 
@@ -983,7 +985,7 @@ pub fn render_panel(
         zones.push(Zone { col: 0, end: cols, row, action: PanelHit::Style(index) });
     }
 
-    Some(Panel { origin_col, origin_row, cols, rows, cells, zones })
+    Some(Panel { origin_col, origin_row, cols, rows, cells, keycaps: Vec::new(), zones })
 }
 
 /// How far the glass list can scroll for a grid of `grid_rows`.
@@ -1071,7 +1073,7 @@ fn render_glass(grid_cols: u16, grid_rows: u16, theme: Theme, page: GlassPage) -
         }
     }
 
-    Some(Panel { origin_col, origin_row, cols, rows, cells, zones })
+    Some(Panel { origin_col, origin_row, cols, rows, cells, keycaps: Vec::new(), zones })
 }
 
 /// How far the shortcut list can scroll for a grid of `grid_rows`.
@@ -1094,7 +1096,12 @@ fn keys_body(rows: u16) -> (u16, u16, bool) {
 }
 
 fn render_keys(grid_cols: u16, grid_rows: u16, theme: Theme, scroll: u16) -> Option<Panel> {
-    let cols = 42u16.min(grid_cols.saturating_sub(1)).max(0);
+    let title_width = KEYS.iter().map(|(_, action)| action.chars().count()).max().unwrap_or(0) as u16;
+    let chord_width = KEYS.iter().map(|(shortcut, _)| chord_span(shortcut)).max().unwrap_or(0);
+    // Title on the left, every shortcut starting on the same column.
+    let shortcut_col = 1 + title_width + 2;
+    let need = shortcut_col + chord_width + 1;
+    let cols = need.min(grid_cols.saturating_sub(1)).max(0);
     let rows = grid_rows.saturating_sub(1);
     if cols < 20 || rows < 4 || grid_cols < 21 {
         return None;
@@ -1106,6 +1113,7 @@ fn render_keys(grid_cols: u16, grid_rows: u16, theme: Theme, scroll: u16) -> Opt
     let origin_row = grid_rows.saturating_sub(rows);
     let mut cells = vec![Cell::blank(theme.fg.pack(), theme.panel.pack()); usize::from(cols) * usize::from(rows)];
     let mut zones = Vec::new();
+    let mut keycaps = Vec::new();
     let width = usize::from(cols);
     let bg = theme.panel.pack();
 
@@ -1120,10 +1128,9 @@ fn render_keys(grid_cols: u16, grid_rows: u16, theme: Theme, scroll: u16) -> Opt
         let index = usize::from(scroll) + usize::from(slot);
         let Some((shortcut, action)) = KEYS.get(index) else { break };
         let row = list_row + slot;
-        paint(&mut cells, width, row, 1, shortcut, theme.accent.pack(), bg, 0);
-        let action_col = 1 + shortcut.chars().count() as u16 + 2;
-        let room = usize::from(cols.saturating_sub(action_col + 1));
-        paint(&mut cells, width, row, action_col, &fit(action, room), theme.fg.pack(), bg, 0);
+        let title_room = usize::from(shortcut_col.saturating_sub(2));
+        paint(&mut cells, width, row, 1, &fit(action, title_room), theme.fg.pack(), bg, 0);
+        paint_shortcut(&mut cells, &mut keycaps, width, cols, row, shortcut_col, shortcut, theme.accent.pack(), bg);
     }
 
     if footer {
@@ -1142,7 +1149,46 @@ fn render_keys(grid_cols: u16, grid_rows: u16, theme: Theme, scroll: u16) -> Opt
         }
     }
 
-    Some(Panel { origin_col, origin_row, cols, rows, cells, zones })
+    Some(Panel { origin_col, origin_row, cols, rows, cells, keycaps, zones })
+}
+
+/// Columns a chord occupies, including a blank cell of padding on either side of each key.
+fn chord_span(shortcut: &str) -> u16 {
+    let mut width = 0u16;
+    for (index, token) in shortcut.split('+').enumerate() {
+        if index > 0 {
+            width = width.saturating_add(1);
+        }
+        width = width.saturating_add(token.chars().count() as u16 + 2);
+    }
+    width
+}
+
+/// Draws each `+`-separated token as its own key, starting at `col`.
+fn paint_shortcut(
+    cells: &mut [Cell],
+    keycaps: &mut Vec<(u16, u16, u16)>,
+    width: usize,
+    cols: u16,
+    row: u16,
+    mut col: u16,
+    shortcut: &str,
+    fg: u32,
+    bg: u32,
+) {
+    for (index, token) in shortcut.split('+').enumerate() {
+        if index > 0 {
+            col = col.saturating_add(1);
+        }
+        let len = token.chars().count() as u16;
+        let end = col.saturating_add(len).saturating_add(2);
+        if end >= cols {
+            break;
+        }
+        paint(cells, width, row, col + 1, token, fg, bg, 0);
+        keycaps.push((col, end, row));
+        col = end;
+    }
 }
 
 fn paint_info(cells: &mut [Cell], zones: &mut Vec<Zone>, width: usize, cols: u16, row: u16, theme: Theme) {
@@ -1314,7 +1360,14 @@ mod tests {
         assert_eq!(keys.hit(keys.origin_col + 1, keys.origin_row), Some(PanelHit::KeysBack));
         let key_row = &keys.cells[usize::from(keys.cols)..usize::from(keys.cols) * 2];
         let key_text: String = key_row.iter().filter_map(|cell| char::from_u32(cell.cp)).collect();
-        assert!(key_text.contains("Ctrl+Shift+T") && key_text.contains("new tab"), "{key_text}");
+        let title_at = key_text.find("new tab").expect("title");
+        let chord_at = key_text.find("Ctrl").expect("chord");
+        assert!(title_at < chord_at, "{key_text}");
+        assert!(!key_text.contains("Ctrl+Shift"), "{key_text}");
+        let caps: Vec<_> = keys.keycaps.iter().copied().filter(|(_, _, row)| *row == 1).collect();
+        assert_eq!(caps, vec![(19, 25, 1), (26, 33, 1), (34, 37, 1)], "{caps:?}");
+        let copy = keys.keycaps.iter().find(|(_, _, row)| *row == 13).expect("copy");
+        assert_eq!(copy.0, 19, "every shortcut starts on the same column");
         assert!((tune.opacity - 0.79).abs() < 1e-4);
         assert!((tune.body_top.dark - 0.045).abs() < 1e-4);
         assert!((tune.body_top.light - 0.21).abs() < 1e-4);

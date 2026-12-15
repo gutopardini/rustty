@@ -69,6 +69,7 @@ const COPY_BUTTON: u32 = 14u;
 const VOICE_BUTTON: u32 = 15u;
 const VOICE_PILL: u32 = 16u;
 const VOICE_BAR: u32 = 17u;
+const KEYCAP: u32 = 18u;
 
 struct VsOut {
     @builtin(position) pos: vec4<f32>,
@@ -433,6 +434,17 @@ fn fs(in: VsOut) -> @location(0) vec4<f32> {
     // 0 at the top edge of the shape, 1 at the bottom.
     let t = clamp((p.y - shape.rect.y) / max(shape.rect.w, 1.0), 0.0, 1.0);
     let depth = -d;
+
+    if (shape.kind == KEYCAP) {
+        // Stroke only. The center stays clear so the glass sheet, or the panel, is the fill.
+        // The stroke is the inverse of the theme, heavier along the bottom edge like a key.
+        let rim_rgb = select(vec3<f32>(1.0), vec3<f32>(0.0), light);
+        let along_bottom = smoothstep(0.62, 1.0, t);
+        let rim_w = mix(1.15 * s, 1.85 * s, along_bottom);
+        let rim_a = mix(select(0.55, 0.38, light), select(0.82, 0.55, light), along_bottom);
+        let rim = (1.0 - smoothstep(0.0, rim_w, abs(d))) * rim_a;
+        return vec4<f32>(rim_rgb * rim, rim);
+    }
 
     if (shape.kind == TAB_HOVER) {
         var out = vec4<f32>(0.0);

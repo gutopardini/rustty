@@ -40,6 +40,8 @@ pub const VOICE_BUTTON: u32 = 15;
 pub const VOICE_PILL: u32 = 16;
 /// Individual live audio waveform bar rendered inside `VOICE_PILL`.
 pub const VOICE_BAR: u32 = 17;
+/// Transparent keycap around a shortcut token. Fill stays clear so glass (or the panel) shows through.
+pub const KEYCAP: u32 = 18;
 
 pub const ICON_NONE: f32 = 0.0;
 pub const ICON_GEAR: f32 = 1.0;
@@ -54,7 +56,7 @@ pub const ICON_PLUS: f32 = 9.0;
 pub const ICON_COPY: f32 = 10.0;
 pub const ICON_CHECK: f32 = 11.0;
 
-const MAX_SHAPES: usize = 192;
+const MAX_SHAPES: usize = 384;
 
 /// A rounded rectangle in physical pixels.
 #[repr(C)]

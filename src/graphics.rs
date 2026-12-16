@@ -181,6 +181,9 @@ impl Graphics {
     }
 
     pub(crate) fn scroll(&mut self, top: u16, bottom: u16, lines: i16, screen_rows: u16) {
+        if self.placements.is_empty() {
+            return;
+        }
         let top = i32::from(top);
         let bottom = i32::from(bottom) + 1;
         let full_screen = top == 0 && bottom == i32::from(screen_rows);

@@ -1,11 +1,19 @@
 use crate::cell::Cell;
 
 const MIX: u64 = 0x100000001b3;
-const SEED: u64 = 0x517cc1b727220a95;
+pub(crate) const SEED: u64 = 0x517cc1b727220a95;
 
 #[inline(always)]
 fn mix(hash: u64, word: u64) -> u64 {
     hash.wrapping_mul(MIX) ^ word
+}
+
+/// One cell, in the same order as [`hash_cells`].
+#[inline(always)]
+pub(crate) fn mix_cell(hash: u64, cell: Cell) -> u64 {
+    let low = u64::from(cell.cp) | (u64::from(cell.fg) << 32);
+    let high = u64::from(cell.bg) | (u64::from(cell.flags) << 32);
+    mix(mix(hash, low), high)
 }
 
 fn hash_words(mut hash: u64, bytes: &[u8]) -> u64 {

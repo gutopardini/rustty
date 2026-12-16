@@ -2999,11 +2999,17 @@ impl Term {
         }
     }
 
-    /// Common path: one-column ASCII, with no wrap and no wide glyph underneath.
+    /// One-column glyphs, with no wrap and no wide glyph underneath.
+    /// Printable ASCII skips the width table. Other one-column scalars use it too.
     #[inline(always)]
     fn put_ascii(&mut self, ch: char) -> bool {
-        let byte = ch as u32;
-        if byte < 0x20 || byte >= 0x7f || self.pending_wrap || self.insert_mode || self.hyperlink.is_some() {
+        let cp = ch as u32;
+        if cp < 0x20 || self.pending_wrap || self.insert_mode || self.hyperlink.is_some() {
+            return false;
+        }
+        // Printable ASCII is one column. Other one-column scalars take the same store
+        // and leave double-width glyphs on the slow path.
+        if cp >= 0x7f && (cp < 0x80 || columns(ch) != 1) {
             return false;
         }
         let row = self.cursor.row;
@@ -3016,6 +3022,9 @@ impl Term {
         let fg = self.pen.fg.pack();
         let bg = self.pen.bg.pack();
         let flags = self.pen.flags;
+        if cp >= 0x80 {
+            self.output_seen = true;
+        }
         let line = &mut self.screen_mut().lines[row_i];
         let live = col_i < usize::from(line.used);
         if (live && line.cells[col_i].flags & (WIDE | SPACER) != 0) || !line.links.is_empty() {
@@ -3024,7 +3033,7 @@ impl Term {
         if !live {
             line.prepare_gap(col_i);
         }
-        line.cells[col_i] = Cell { cp: byte, fg, bg, flags };
+        line.cells[col_i] = Cell { cp, fg, bg, flags };
         let new_col = col + 1;
         line.commit_used(new_col);
         self.cursor.col = new_col;

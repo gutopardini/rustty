@@ -17,7 +17,7 @@ use std::thread::JoinHandle;
 pub use device::{load_graph, Device, NpuInfo};
 
 use crate::cell::Cell;
-use crate::simd::hash_cells;
+use crate::simd::{mix_cell, SEED};
 
 #[cfg(target_os = "linux")]
 const RING_BYTES: u64 = 1024 * 1024;
@@ -277,12 +277,14 @@ fn trim_end(line: &[Cell], used: usize) -> usize {
         .map_or(0, |index| index + 1)
 }
 
-fn assemble(width: usize, hashed: &[Cell], hash: u64) -> [u8; ENTRY_BYTES] {
+fn assemble(width: usize, hashed: &[Cell]) -> [u8; ENTRY_BYTES] {
+    let mut hash = SEED;
     let mut preview = [0u8; 48];
     let mut ink = 0u16;
     let mut filled = 0usize;
     let mut first = 0u32;
     for cell in hashed {
+        hash = mix_cell(hash, *cell);
         let cp = cell.cp;
         if cp == 0 {
             continue;
@@ -319,7 +321,7 @@ pub(crate) fn pack_entry_bounded(line: &[Cell], used: usize) -> [u8; ENTRY_BYTES
     // A row is `cols` cells wide. The tail is blank padding; hashing it made a
     // fast dump spend more time on zeros than on the text that left the screen.
     let end = trim_end(line, used);
-    assemble(line.len(), &line[..end], hash_cells(&line[..end]))
+    assemble(line.len(), &line[..end])
 }
 
 #[cfg(target_os = "linux")]

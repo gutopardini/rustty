@@ -1,0 +1,13 @@
+{
+  "skills": {
+    "rust-performance-optimization": {
+      "commit": "e5a9c66b5c9b445cfea5dbb39b18e27d6c53758f",
+      "computedHash": "e8a5dd7eba2fa4dfc79c9aa941756636e7413ec3d0c4d959b70e38e8daa8d161",
+      "ref": "e5a9c66b5c9b445cfea5dbb39b18e27d6c53758f",
+      "skillPath": ".agent/skills/rust-performance-optimization/SKILL.md",
+      "source": "Glubus/Rhythm-Open-Exchange",
+      "sourceType": "github"
+    }
+  },
+  "version": 2
+}

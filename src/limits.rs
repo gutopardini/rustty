@@ -111,6 +111,7 @@ impl Snapshot {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Fingerprint {
     stamps: [Option<(u64, u64)>; 6],
+    installed: u8,
 }
 
 /// Clickable action inside the AI Limits popover.
@@ -502,18 +503,31 @@ fn file_stamp(path: &Path) -> Option<(u64, u64)> {
     Some((secs, meta.len()))
 }
 
-/// Takes 5 fast `stat()` calls (~25 us) to detect whether local quota sources changed.
+/// Takes fast `stat()` calls to detect whether local quota sources or installed CLIs changed.
 pub fn sources_fingerprint() -> Fingerprint {
     let custom = file_stamp(&json_path());
     let Some(home) = home_dir() else {
-        return Fingerprint { stamps: [custom, None, None, None, None, None] };
+        return Fingerprint { stamps: [custom, None, None, None, None, None], installed: 0 };
     };
-    let codex = latest_codex_file(&home).and_then(|p| file_stamp(&p));
-    let claude = latest_claude_file(&home).and_then(|p| file_stamp(&p));
-    let agy = latest_agy_file(&home).and_then(|p| file_stamp(&p));
-    let cursor = latest_cursor_file(&home).and_then(|p| file_stamp(&p));
-    let grok = latest_daemon_log(&home).and_then(|p| file_stamp(&p));
-    Fingerprint { stamps: [custom, codex, claude, agy, cursor, grok] }
+    let dirs = cli_search_dirs(&home);
+    let installed = installed_mask(&home, &dirs);
+    let has = |agent: Agent| installed & agent_bit(agent) != 0;
+    let codex = has(Agent::Codex)
+        .then(|| latest_codex_file(&home).and_then(|p| file_stamp(&p)))
+        .flatten();
+    let claude = has(Agent::Claude)
+        .then(|| latest_claude_file(&home).and_then(|p| file_stamp(&p)))
+        .flatten();
+    let agy = has(Agent::Antigravity)
+        .then(|| latest_agy_file(&home).and_then(|p| file_stamp(&p)))
+        .flatten();
+    let cursor = has(Agent::Cursor)
+        .then(|| latest_cursor_file(&home).and_then(|p| file_stamp(&p)))
+        .flatten();
+    let grok = has(Agent::Grok)
+        .then(|| latest_daemon_log(&home).and_then(|p| file_stamp(&p)))
+        .flatten();
+    Fingerprint { stamps: [custom, codex, claude, agy, cursor, grok], installed }
 }
 
 /// Collects metrics from `~/.config/rustty/limits.json`, local AI CLI files, and an optional
@@ -538,20 +552,33 @@ pub fn collect(cmd: Option<&str>, allow_cmd: bool) -> Snapshot {
         apply_json(&text, now_unix, &mut snap, &mut seen);
     }
 
-    // 3. Built-in O(1) local readers (zero subprocesses, tail-only or stat-only reads).
+    // 3. Built-in local readers (only for CLIs actually installed on this machine).
     if let Some(home) = home_dir() {
-        for entry in read_codex_entries(&home, now_unix) {
+        let dirs = cli_search_dirs(&home);
+        let installed = installed_mask(&home, &dirs);
+        retain_installed_entries(&mut snap.entries, installed);
+        let has = |agent: Agent| installed & agent_bit(agent) != 0;
+
+        if has(Agent::Codex) {
+            for entry in read_codex_entries(&home, now_unix) {
+                push_unique(&mut snap.entries, &mut seen, entry);
+            }
+        }
+        if has(Agent::Antigravity)
+            && let Some(entry) = read_agy_entry(&home)
+        {
             push_unique(&mut snap.entries, &mut seen, entry);
         }
-        if let Some(entry) = read_agy_entry(&home) {
+        if has(Agent::Claude)
+            && let Some(entry) = read_claude_entry(&home)
+        {
             push_unique(&mut snap.entries, &mut seen, entry);
         }
-        if let Some(entry) = read_claude_entry(&home) {
+        if let Some(entry) = read_grok_entry(&home, &dirs, now_unix) {
             push_unique(&mut snap.entries, &mut seen, entry);
-        }
-        if let Some(entry) = read_grok_entry(now_unix) {
-            push_unique(&mut snap.entries, &mut seen, entry);
-        } else if let Some(entry) = read_cursor_entry(&home) {
+        } else if has(Agent::Cursor)
+            && let Some(entry) = read_cursor_entry(&home)
+        {
             push_unique(&mut snap.entries, &mut seen, entry);
         }
     }
@@ -573,9 +600,13 @@ fn push_unique(entries: &mut Vec<Entry>, seen: &mut HashSet<String>, entry: Entr
 }
 
 fn run_collector_cmd(command: &str) -> Option<String> {
-    let mut child = Command::new("sh")
-        .arg("-c")
-        .arg(command)
+    let mut cmd = Command::new("sh");
+    cmd.arg("-c").arg(command);
+    run_command_with_timeout(&mut cmd)
+}
+
+fn run_command_with_timeout(cmd: &mut Command) -> Option<String> {
+    let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -605,6 +636,187 @@ fn run_collector_cmd(command: &str) -> Option<String> {
             Err(_) => return None,
         }
     }
+}
+
+fn cli_search_dirs(home: &Path) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let mut push = |dir: PathBuf| {
+        if !dir.as_os_str().is_empty() && !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    };
+    if let Some(path) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path) {
+            push(dir);
+        }
+    }
+    for dir in [
+        home.join(".local/bin"),
+        home.join("bin"),
+        home.join(".npm-global/bin"),
+        home.join(".bun/bin"),
+        home.join(".volta/bin"),
+        home.join(".local/share/mise/shims"),
+        home.join(".asdf/shims"),
+        PathBuf::from("/opt/homebrew/bin"),
+        PathBuf::from("/usr/local/bin"),
+        PathBuf::from("/usr/bin"),
+    ] {
+        push(dir);
+    }
+    dirs
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn find_in_dirs(dirs: &[PathBuf], names: &[&str]) -> Option<PathBuf> {
+    for name in names {
+        for dir in dirs {
+            let candidate = dir.join(name);
+            if is_executable_file(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+fn is_grok_host_target(path: &Path) -> bool {
+    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let text = resolved.to_string_lossy();
+    let base = resolved.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    text.contains("/.grok/") || base.starts_with("agent-host")
+}
+
+fn is_cursor_agent_target(path: &Path) -> bool {
+    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let text = resolved.to_string_lossy();
+    let base = resolved.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    !is_grok_host_target(&resolved)
+        && (text.contains("/cursor-agent/") || base == "cursor-agent")
+}
+
+fn find_grok_bin_in(home: &Path, dirs: &[PathBuf]) -> Option<PathBuf> {
+    find_in_dirs(dirs, &["grok"]).or_else(|| {
+        let local = home.join(".grok/bin/grok");
+        is_executable_file(&local).then_some(local)
+    })
+}
+
+fn cli_installed_in(home: &Path, dirs: &[PathBuf], agent: Agent) -> bool {
+    match agent {
+        Agent::Codex => {
+            find_in_dirs(dirs, &["codex", "codex-cli"]).is_some()
+                || is_executable_file(&home.join(".codex/packages/standalone/current/bin/codex"))
+        }
+        Agent::Claude => {
+            find_in_dirs(dirs, &["claude", "claude-code"]).is_some()
+                || is_executable_file(&home.join(".claude/local/claude"))
+        }
+        Agent::Antigravity => {
+            if find_in_dirs(dirs, &["agy", "antigravity", "antigravity-cli"]).is_some()
+                || is_executable_file(&home.join(".gemini/antigravity-cli/bin/agy"))
+                || is_executable_file(&home.join(".antigravity/antigravity/bin/agy"))
+            {
+                return true;
+            }
+            #[cfg(target_os = "macos")]
+            {
+                if Path::new("/Applications/Antigravity.app").is_dir()
+                    || home.join("Applications/Antigravity.app").is_dir()
+                {
+                    return true;
+                }
+            }
+            false
+        }
+        Agent::Grok => find_grok_bin_in(home, dirs).is_some(),
+        Agent::Cursor => {
+            if find_in_dirs(dirs, &["cursor", "cursor-cli"]).is_some() {
+                return true;
+            }
+            if dirs.iter().any(|dir| {
+                let candidate = dir.join("cursor-agent");
+                is_executable_file(&candidate) && !is_grok_host_target(&candidate)
+            }) {
+                return true;
+            }
+            if dirs.iter().any(|dir| {
+                let candidate = dir.join("agent");
+                is_executable_file(&candidate) && is_cursor_agent_target(&candidate)
+            }) {
+                return true;
+            }
+            #[cfg(target_os = "macos")]
+            {
+                if Path::new("/Applications/Cursor.app").is_dir()
+                    || home.join("Applications/Cursor.app").is_dir()
+                {
+                    return true;
+                }
+            }
+            false
+        }
+        Agent::Kiro => {
+            if find_in_dirs(dirs, &["kiro", "kiro-cli", "kiro-cli.bin", "kiro-cli-chat"]).is_some() {
+                return true;
+            }
+            #[cfg(target_os = "macos")]
+            {
+                if Path::new("/Applications/Kiro.app").is_dir()
+                    || home.join("Applications/Kiro.app").is_dir()
+                {
+                    return true;
+                }
+            }
+            false
+        }
+    }
+}
+
+const ALL_AGENTS: [Agent; 6] = [
+    Agent::Claude,
+    Agent::Codex,
+    Agent::Kiro,
+    Agent::Antigravity,
+    Agent::Cursor,
+    Agent::Grok,
+];
+
+const fn agent_bit(agent: Agent) -> u8 {
+    1u8 << (agent as u8)
+}
+
+fn installed_mask(home: &Path, dirs: &[PathBuf]) -> u8 {
+    let mut mask = 0u8;
+    for agent in ALL_AGENTS {
+        if cli_installed_in(home, dirs, agent) {
+            mask |= agent_bit(agent);
+        }
+    }
+    mask
+}
+
+/// Drops entries tied to a known AI CLI that is no longer installed, while keeping
+/// custom user entries without an associated built-in agent.
+fn retain_installed_entries(entries: &mut Vec<Entry>, installed: u8) {
+    entries.retain(|entry| entry.agent.is_none_or(|agent| installed & agent_bit(agent) != 0));
 }
 
 /// Reads at most the last `TAIL_BYTES` bytes of `path`.
@@ -858,23 +1070,31 @@ fn read_cursor_entry(home: &Path) -> Option<Entry> {
 
 /// Plan usage from `grok usage --json`. `usedPercent` is how much of the window is spent;
 /// the bar shows what is left. Cached so a busy daemon log does not spawn `grok` on every poll.
-fn read_grok_entry(now_unix: u64) -> Option<Entry> {
+fn read_grok_entry(home: &Path, dirs: &[PathBuf], now_unix: u64) -> Option<Entry> {
     static CACHE: Mutex<Option<(Instant, Option<Entry>)>> = Mutex::new(None);
+    let Some(bin) = find_grok_bin_in(home, dirs) else {
+        if let Ok(mut guard) = CACHE.lock() {
+            *guard = None;
+        }
+        return None;
+    };
     if let Ok(guard) = CACHE.lock()
         && let Some((at, entry)) = guard.as_ref()
         && at.elapsed() < CMD_COOLDOWN
     {
         return entry.clone();
     }
-    let entry = fetch_grok_plan(now_unix);
+    let entry = fetch_grok_plan(&bin, now_unix);
     if let Ok(mut guard) = CACHE.lock() {
         *guard = Some((Instant::now(), entry.clone()));
     }
     entry
 }
 
-fn fetch_grok_plan(now_unix: u64) -> Option<Entry> {
-    let text = run_collector_cmd("grok usage --json")?;
+fn fetch_grok_plan(bin: &Path, now_unix: u64) -> Option<Entry> {
+    let mut cmd = Command::new(bin);
+    cmd.args(["usage", "--json"]);
+    let text = run_command_with_timeout(&mut cmd)?;
     parse_grok_usage(&text, now_unix)
 }
 
@@ -1911,6 +2131,112 @@ GEMINI MODELS
                 assert_ne!(pop.hit(pop.origin_col + right, pop.origin_row + row), Some(PopoverHit::Refresh));
             }
         }
+    }
+
+    #[test]
+    fn cli_installation_checks_ignore_removed_and_grok_unified_binaries() {
+        #[cfg(unix)]
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let name = format!(
+            "rustty-cli-check-{}-{}",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos(),
+        );
+        let root = std::env::temp_dir().join(name);
+        let home = root.join("home");
+        let bin = root.join("bin");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&bin).unwrap();
+        let dirs = vec![bin.clone()];
+
+        let make_exec = |path: &Path| {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::fs::write(path, "#!/bin/sh\n").unwrap();
+            #[cfg(unix)]
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+
+        // Empty bin dir: no CLI is considered installed even if leftover data dirs exist.
+        std::fs::create_dir_all(home.join(".grok/agent-host/daemon-logs")).unwrap();
+        std::fs::create_dir_all(home.join(".cursor/projects/p/agent-transcripts/s")).unwrap();
+        assert!(!cli_installed_in(&home, &dirs, Agent::Grok));
+        assert!(!cli_installed_in(&home, &dirs, Agent::Cursor));
+        assert!(!cli_installed_in(&home, &dirs, Agent::Codex));
+        assert!(!cli_installed_in(&home, &dirs, Agent::Claude));
+        assert!(!cli_installed_in(&home, &dirs, Agent::Antigravity));
+
+        // Non-executable file does not count as an installed CLI.
+        let non_exec = bin.join("grok");
+        std::fs::write(&non_exec, "not executable").unwrap();
+        #[cfg(unix)]
+        {
+            std::fs::set_permissions(&non_exec, std::fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(!cli_installed_in(&home, &dirs, Agent::Grok));
+        }
+        std::fs::remove_file(&non_exec).unwrap();
+
+        // Unified Grok host: `grok` counts as Grok, while `cursor-agent` -> `~/.grok/bin/agent-host`
+        // does not trigger the legacy Cursor reader.
+        let agent_host = home.join(".grok/bin/agent-host");
+        make_exec(&agent_host);
+        #[cfg(unix)]
+        {
+            symlink(&agent_host, bin.join("grok")).unwrap();
+            symlink(&agent_host, bin.join("cursor-agent")).unwrap();
+            assert!(cli_installed_in(&home, &dirs, Agent::Grok));
+            assert!(!cli_installed_in(&home, &dirs, Agent::Cursor));
+
+            // Removing the target (broken symlink) marks Grok uninstalled immediately.
+            std::fs::remove_file(&agent_host).unwrap();
+            assert!(!cli_installed_in(&home, &dirs, Agent::Grok));
+            assert!(!cli_installed_in(&home, &dirs, Agent::Cursor));
+
+            // A standalone Cursor CLI symlink counts as Cursor.
+            let cursor_target = home.join(".local/share/cursor-agent/versions/1/cursor-agent");
+            make_exec(&cursor_target);
+            symlink(&cursor_target, bin.join("agent")).unwrap();
+            assert!(cli_installed_in(&home, &dirs, Agent::Cursor));
+        }
+
+        // Standard CLIs are detected once executable.
+        make_exec(&bin.join("codex"));
+        make_exec(&bin.join("claude"));
+        make_exec(&bin.join("agy"));
+        make_exec(&bin.join("kiro-cli"));
+        assert!(cli_installed_in(&home, &dirs, Agent::Codex));
+        assert!(cli_installed_in(&home, &dirs, Agent::Claude));
+        assert!(cli_installed_in(&home, &dirs, Agent::Antigravity));
+        assert!(cli_installed_in(&home, &dirs, Agent::Kiro));
+
+        // Entries from limits.json tied to removed CLIs are filtered out, while installed CLIs
+        // and custom entries without a built-in agent are preserved.
+        let mut snap = Snapshot::default();
+        let mut seen = HashSet::new();
+        let json = r#"{
+            "items": [
+                {"id": "gemini", "label": "Gemini", "percent": 90, "agent": "antigravity"},
+                {"id": "grok", "label": "Grok", "percent": 80, "agent": "grok"},
+                {"id": "custom", "label": "OpenRouter", "percent": 70}
+            ]
+        }"#;
+        apply_json(json, 2_000_000_000, &mut snap, &mut seen);
+        let mask = installed_mask(&home, &dirs);
+        retain_installed_entries(&mut snap.entries, mask);
+        let ids: Vec<&str> = snap.entries.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(ids, vec!["gemini", "custom"]);
+
+        // Removing `agy` flips the mask and drops Gemini from the filtered list.
+        std::fs::remove_file(bin.join("agy")).unwrap();
+        let mask_after = installed_mask(&home, &dirs);
+        assert_ne!(mask, mask_after);
+        retain_installed_entries(&mut snap.entries, mask_after);
+        let ids_after: Vec<&str> = snap.entries.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(ids_after, vec!["custom"]);
+
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

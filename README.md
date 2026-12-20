@@ -108,7 +108,9 @@ And to `~/.gemini/antigravity-cli/settings.json` (`stack_with_default: true` kee
 | Shortcut | Action |
 | --- | --- |
 | `Ctrl+Shift+T` / `⌘T` (macOS) | open a tab |
+| `Alt+Shift+T` / `⌘Shift+T` (macOS) | reopen the last closed tab |
 | `Ctrl+Shift+W`, `Ctrl+Shift+Q` / `⌘W` (macOS) | close the tab |
+| right-click `+` or tab bar | reopen closed tabs & tab actions menu |
 | `Ctrl+Shift+←` / `→` | previous / next tab |
 | `Ctrl+PageUp` / `PageDown` | previous / next tab |
 | `Ctrl+Shift+1` … `9` | jump to a tab |
@@ -138,11 +140,21 @@ A click on an `http://` or `https://` address opens it in the browser. A click o
 
 On Linux, right-clicking any detected file path, directory, or URL opens a floating **Open with…** menu populated from the desktop's XDG MIME handlers (`gio` / `.desktop` entries), letting you pick which installed application launches the target, toggle **Always use for `<mime>`** to update per-type defaults (`xdg-mime default`), or copy the resolved path/link. Dropping files or folders onto the window on Wayland inserts their POSIX shell-escaped paths directly into the active session (respecting bracketed paste).
 
+## Tab & session restore
+
+Rustty persists per-window tab state (order, active tab, working directories via OSC 7 and process inspection, custom labels, and active LLM CLI session IDs) plus a 25-entry recently closed tab stack:
+
+- **Reopen closed tabs:** press `Alt+Shift+T` (`⌘Shift+T` on macOS) or right-click `+` / the tab bar to reopen closed tabs in their original position, pick from **Recently closed**, or duplicate/rename/close tabs.
+- **Session & crash restore:** configure **Restore tabs** in **Appearance** (`restore=crash|always|off` in `ui.conf`):
+  - `crash` *(default)*: starts clean after a normal exit and shows a non-blocking **Restore** banner after an abrupt crash.
+  - `always`: automatically reopens tabs from the previous session on launch, and automatically resumes active Claude (`claude --resume`), Codex (`codex resume`), and Antigravity (`agy --resume`) conversations in their working directories.
+  - `off`: disables disk persistence across restarts (in-session reopen still works).
+- Pass `--no-restore` (or `RUSTTY_NO_RESTORE=1`) to bypass restoration for a single launch.
+
 ## Roadmap
 
 Planned features and open areas for feedback and contributions:
 
-- **Chrome-style tab & session restore:** reopen recently closed tabs and automatically restore open windows, tabs, custom labels, and working directories after an abrupt close or crash.
 - **NPU scrollback search:** run scrollback search on the Intel NPU once a compiled `RTY1` command buffer graph is integrated.
 - **Voice dictation & local NPU/GPU transcription:** add a top-bar microphone toggle (plus keyboard shortcut) with PipeWire audio capture, a live GPU waveform pill, and local speech-to-text (Whisper on the Intel NPU via OpenVINO, with Vulkan GPU/CPU or configurable backend fallback) that inserts editable text directly into the active AI CLI or shell via bracketed paste.
 

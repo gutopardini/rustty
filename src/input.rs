@@ -8,6 +8,7 @@ pub enum Input {
     Bytes(Vec<u8>),
     Scroll(isize),
     NewTab,
+    ReopenTab,
     CloseTab,
     NextTab,
     PrevTab,
@@ -58,8 +59,14 @@ pub fn encode_parts(
 
     #[cfg(target_os = "macos")]
     if mods.super_key() {
-        if ctrl || alt || shift {
+        if ctrl || alt {
             return None;
+        }
+        if shift {
+            return match key_char(plain)?.to_ascii_lowercase() {
+                't' => Some(Input::ReopenTab),
+                _ => None,
+            };
         }
         return match key_char(plain)?.to_ascii_lowercase() {
             'c' => Some(Input::Copy),
@@ -68,6 +75,15 @@ pub fn encode_parts(
             'w' => Some(Input::CloseTab),
             _ => None,
         };
+    }
+
+    if alt && shift && !ctrl && !mods.super_key() {
+        if key_char(plain)
+            .or_else(|| key_char(logical))
+            .is_some_and(|ch| ch.eq_ignore_ascii_case(&'t'))
+        {
+            return Some(Input::ReopenTab);
+        }
     }
 
     if shift && !ctrl {
@@ -476,6 +492,18 @@ mod tests {
         let key = Key::Named(NamedKey::PageUp);
         match press(key, None, None, ModifiersState::SHIFT) {
             Some(Input::Scroll(n)) => assert_eq!(n, 20),
+            other => panic!("inesperado: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn alt_shift_t_reopens_a_closed_tab() {
+        let key = Key::Character("T".into());
+        let mods = ModifiersState::ALT | ModifiersState::SHIFT;
+        assert!(matches!(press(key, Some("T"), None, mods), Some(Input::ReopenTab)));
+        // Plain Alt+T still goes to the shell (readline transpose-words).
+        match press(Key::Character("t".into()), Some("t"), None, ModifiersState::ALT) {
+            Some(Input::Bytes(bytes)) => assert_eq!(bytes, b"\x1bt"),
             other => panic!("inesperado: {other:?}"),
         }
     }

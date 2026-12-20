@@ -353,6 +353,7 @@ pub struct TermSignals {
     pub progress: Option<TermProgress>,
     pub title: Option<String>,
     pub clipboard: Option<String>,
+    pub cwd: Option<std::path::PathBuf>,
     pub output: bool,
 }
 
@@ -363,6 +364,7 @@ impl TermSignals {
             || self.progress.is_some()
             || self.title.is_some()
             || self.clipboard.is_some()
+            || self.cwd.is_some()
     }
 }
 
@@ -427,6 +429,7 @@ pub struct Term {
     progress_pending: Option<TermProgress>,
     signal_title: Option<String>,
     clipboard_pending: Option<String>,
+    cwd_pending: Option<std::path::PathBuf>,
     transcript_blocks: Arc<Vec<TranscriptBlock>>,
     output_seen: bool,
     osc99_draft: Option<Osc99Draft>,
@@ -490,6 +493,7 @@ impl Term {
             progress_pending: None,
             signal_title: None,
             clipboard_pending: None,
+            cwd_pending: None,
             transcript_blocks: Arc::new(Vec::new()),
             output_seen: false,
             osc99_draft: None,
@@ -806,6 +810,7 @@ impl Term {
             progress: self.progress_pending.take(),
             title: self.signal_title.take(),
             clipboard: self.clipboard_pending.take(),
+            cwd: self.cwd_pending.take(),
             output: std::mem::replace(&mut self.output_seen, false),
         }
     }
@@ -2687,6 +2692,12 @@ impl Perform for Term {
                 format!("\x1b]{code};rgb:{r:04x}/{g:04x}/{b:04x}\x1b\\").as_bytes(),
             );
         }
+        if params[0] == b"7" {
+            if let Some(cwd) = parse_osc7_cwd(params[1]) {
+                self.cwd_pending = Some(cwd);
+            }
+            return;
+        }
         if params[0] == b"8" {
             self.hyperlink = parse_osc8_uri(params);
             return;
@@ -2877,6 +2888,63 @@ impl Term {
             self.osc99_draft = Some(draft);
         }
     }
+}
+
+fn parse_osc7_cwd(raw: &[u8]) -> Option<std::path::PathBuf> {
+    let uri = std::str::from_utf8(raw).ok()?.trim();
+    if uri.len() > MAX_OSC8_URI_LEN {
+        return None;
+    }
+    let rest = uri.strip_prefix("file://").or_else(|| uri.strip_prefix("FILE://"))?;
+    let slash = rest.find('/')?;
+    let host = &rest[..slash];
+    if !host.is_empty() && !host.eq_ignore_ascii_case("localhost") && !is_local_hostname(host) {
+        return None;
+    }
+    let encoded_path = &rest[slash..];
+    let decoded = percent_decode_strict(encoded_path)?;
+    if decoded.is_empty() || decoded.contains(&0) {
+        return None;
+    }
+    use std::os::unix::ffi::OsStrExt;
+    Some(std::path::PathBuf::from(std::ffi::OsStr::from_bytes(&decoded)))
+}
+
+fn is_local_hostname(host: &str) -> bool {
+    static LOCAL_HOST: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    let local = LOCAL_HOST.get_or_init(|| {
+        let mut buf = [0u8; 256];
+        let rc = unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) };
+        if rc != 0 {
+            return None;
+        }
+        let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+        std::str::from_utf8(&buf[..end]).ok().map(str::to_owned)
+    });
+    local
+        .as_deref()
+        .is_some_and(|local| local.eq_ignore_ascii_case(host))
+}
+
+fn percent_decode_strict(input: &str) -> Option<Vec<u8>> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let hi = (bytes[i + 1] as char).to_digit(16)?;
+            let lo = (bytes[i + 2] as char).to_digit(16)?;
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    Some(out)
 }
 
 fn join_osc_text(parts: &[&[u8]]) -> String {
@@ -4238,6 +4306,26 @@ mod tests {
         b.snapshot_into(&mut reused);
         assert_eq!(reused.cells.as_ptr(), ptr_before, "snapshot_into reallocated cells buffer");
         assert_eq!(reused.cells.capacity(), cap_before);
+    }
+
+    #[test]
+    fn osc7_decodes_local_cwd_and_rejects_remote_hosts() {
+        let mut term = Term::new(40, 4);
+        term.advance(b"\x1b]7;file:///home/guto/my%20repo/rustty\x07");
+        let sig = term.take_signals();
+        assert!(sig.has_urgent());
+        assert_eq!(sig.cwd, Some(std::path::PathBuf::from("/home/guto/my repo/rustty")));
+
+        term.advance(b"\x1b]7;file://localhost/tmp/work\x1b\\");
+        assert_eq!(term.take_signals().cwd, Some(std::path::PathBuf::from("/tmp/work")));
+
+        // Remote host must be ignored.
+        term.advance(b"\x1b]7;file://remote.example.invalid/var/log\x07");
+        assert_eq!(term.take_signals().cwd, None);
+
+        // Malformed percent encoding must be ignored.
+        term.advance(b"\x1b]7;file:///tmp/bad%ZZ\x07");
+        assert_eq!(term.take_signals().cwd, None);
     }
 
     #[test]

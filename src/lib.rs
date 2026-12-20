@@ -38,6 +38,7 @@ pub mod openwith;
 pub mod pty;
 #[cfg(target_os = "linux")]
 mod scope;
+pub mod session;
 pub mod settings;
 pub mod simd;
 pub mod tabs;

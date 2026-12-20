@@ -86,6 +86,16 @@ impl Dialog {
 }
 
 pub fn render(grid_cols: u16, grid_rows: u16, theme: Theme, tabs: usize) -> Option<Dialog> {
+    render_with_restore(grid_cols, grid_rows, theme, tabs, false)
+}
+
+pub fn render_with_restore(
+    grid_cols: u16,
+    grid_rows: u16,
+    theme: Theme,
+    tabs: usize,
+    will_restore: bool,
+) -> Option<Dialog> {
     let cols = grid_cols.min(MAX_COLS);
     let height = grid_rows.min(MAX_ROWS);
     if cols == 0 || height == 0 {
@@ -119,17 +129,27 @@ pub fn render(grid_cols: u16, grid_rows: u16, theme: Theme, tabs: usize) -> Opti
     } else {
         0
     };
-    let warning = [
-        &["Open sessions will be closed."][..],
-        &["Open sessions", "will be closed."][..],
-        &["Sessions", "will close."][..],
-    ]
-    .into_iter()
-    .find(|lines| {
-        lines.len() <= usize::from(spare)
-            && lines.iter().all(|line| line.chars().count() <= usize::from(content))
-    })
-    .unwrap_or(&[]);
+    let warning_candidates: &[&[&str]] = if will_restore {
+        &[
+            &["Processes will stop. Tabs will reopen."],
+            &["Processes will stop.", "Tabs will reopen."],
+            &["Tabs will reopen."],
+        ]
+    } else {
+        &[
+            &["Open sessions will be closed."],
+            &["Open sessions", "will be closed."],
+            &["Sessions", "will close."],
+        ]
+    };
+    let warning = warning_candidates
+        .iter()
+        .copied()
+        .find(|lines| {
+            lines.len() <= usize::from(spare)
+                && lines.iter().all(|line| line.chars().count() <= usize::from(content))
+        })
+        .unwrap_or(&[]);
 
     let spare = spare - warning.len() as u16;
     let gap = u16::from(spare >= 1);

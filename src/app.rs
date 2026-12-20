@@ -50,6 +50,11 @@ use crate::notify::Notifier;
 use crate::npu::{Indexer, Scheduler};
 use crate::openwith::{self, ContextMenu, MenuAction, OpenWithState};
 use crate::pty::Pty;
+use crate::session::{
+    self, BannerAction, BootRecovery, ClosedStack, ClosedTab, RenderedBanner, RenderedTabMenu,
+    RestoreBanner, RestoreMode, SessionSnapshot, SessionStore, TabEntry, TabMenuAction,
+    TabMenuState, TabMenuTarget,
+};
 use crate::settings::{self, Panel, PanelHit, Ui};
 use crate::tabs::{self, Bar, BarHit};
 use crate::term::{Snapshot, Term, TermSignals};
@@ -80,7 +85,7 @@ struct PollJob {
 
 #[derive(Debug)]
 struct PollResult {
-    tabs: Vec<(u64, bool, Option<Agent>)>,
+    tabs: Vec<(u64, bool, Option<Agent>, Option<PathBuf>, Option<String>)>,
     transcript_blocks: Vec<(Agent, Arc<Vec<TranscriptBlock>>)>,
     captured_limit_persisted: bool,
     fingerprint: Option<limits::Fingerprint>,
@@ -94,7 +99,7 @@ fn start_poll_worker(proxy: EventLoopProxy<Wake>) -> Option<std::sync::mpsc::Syn
             let mut last_screen_capture: Option<(String, u8, Option<u8>)> = None;
             let mut screen_seen: Vec<(usize, u64)> = Vec::new();
             let mut transcripts = TranscriptCache::default();
-            let mut last_tabs: Option<Vec<(u64, bool, Option<Agent>)>> = None;
+            let mut last_tabs: Option<Vec<(u64, bool, Option<Agent>, Option<PathBuf>, Option<String>)>> = None;
             let mut last_transcripts: Option<Vec<(Agent, usize)>> = None;
             let mut last_fingerprint: Option<limits::Fingerprint> = None;
             while let Ok(job) = rx.recv() {
@@ -102,13 +107,21 @@ fn start_poll_worker(proxy: EventLoopProxy<Wake>) -> Option<std::sync::mpsc::Syn
                 let mut seen_agents: Vec<Agent> = Vec::new();
                 for (id, fg_group, shell_pid) in job.tabs {
                     let has_fg_job = fg_group.is_some_and(|group| group > 0 && group != shell_pid);
-                    let agent = fg_group.and_then(|group| agent::foreground(group, shell_pid));
+                    let found = fg_group.and_then(|group| agent::foreground_process(group, shell_pid));
+                    let agent = found.map(|(a, _)| a);
+                    #[cfg(target_os = "linux")]
+                    let cwd = std::fs::read_link(format!("/proc/{shell_pid}/cwd")).ok();
+                    #[cfg(target_os = "macos")]
+                    let cwd = crate::macos::process_cwd(shell_pid);
+                    let session_id = found.and_then(|(a, pid)| {
+                        agent::session_id(a, pid, fg_group.unwrap_or(0), cwd.as_deref())
+                    });
                     if let Some(a) = agent
                         && !seen_agents.contains(&a)
                     {
                         seen_agents.push(a);
                     }
-                    tabs.push((id, has_fg_job, agent));
+                    tabs.push((id, has_fg_job, agent, cwd, session_id));
                 }
                 let transcript_blocks: Vec<(Agent, Arc<Vec<TranscriptBlock>>)> = seen_agents
                     .into_iter()
@@ -476,7 +489,17 @@ struct Tab {
     title: String,
     /// Name typed on the tab. The shell title stays in `title` and comes back when this is cleared.
     label: Option<String>,
+    /// Latest known working directory (from spawn, OSC 7, or background poll).
+    cwd: Option<PathBuf>,
     agent: Option<Agent>,
+    /// Active session/conversation ID for the currently running foreground agent.
+    agent_session: Option<String>,
+    /// Most recent AI agent seen on this tab, preserved for "Recently closed" metadata.
+    last_agent: Option<Agent>,
+    /// Optional validated LLM CLI resume command queued to run right after the shell initializes.
+    pending_cmd: Option<(String, Instant)>,
+    /// True once the user typed, pasted, renamed, or navigated in this tab.
+    user_touched: bool,
     activity: TabActivity,
     session: Session,
 }
@@ -540,6 +563,10 @@ const AUTOSCROLL_TICK: Duration = Duration::from_millis(35);
 const STATUS_ANIM_TICK: Duration = Duration::from_millis(25);
 /// One-way sweep duration for the indeterminate ping-pong status bar.
 const STATUS_SWEEP_SECS: f32 = 1.35;
+/// Debounce window before coalesced session checkpoints are flushed to disk.
+const SESSION_SAVE_DEBOUNCE: Duration = Duration::from_millis(1500);
+/// Short delay after spawning a restored shell before sending an LLM CLI resume command.
+const RESUME_CMD_DELAY: Duration = Duration::from_millis(250);
 
 struct App {
     tabs: Vec<Tab>,
@@ -585,6 +612,21 @@ struct App {
     open_with_menu: Option<ContextMenu>,
     open_with_layout: Option<([f32; 4], f32, f32)>,
     open_with_dirty: bool,
+    /// Tab & session persistence, closed-tab LIFO stack, crash restore banner, and tab bar menu.
+    session_store: SessionStore,
+    closed_tabs: ClosedStack,
+    session_dirty_since: Option<Instant>,
+    session_flushed_clean: bool,
+    initial_win_size: Option<(u32, u32)>,
+    initial_maximized: bool,
+    restore_banner: Option<RestoreBanner>,
+    restore_banner_view: Option<RenderedBanner>,
+    restore_banner_layout: Option<([f32; 4], f32, f32)>,
+    restore_banner_dirty: bool,
+    tab_menu: Option<TabMenuState>,
+    tab_menu_view: Option<RenderedTabMenu>,
+    tab_menu_layout: Option<([f32; 4], f32, f32)>,
+    tab_menu_dirty: bool,
     /// The tab whose complete frame is currently on the GPU.
     presented_tab: Option<u64>,
     face: Face,
@@ -712,6 +754,10 @@ impl App {
             .with_titlebar_transparent(true)
             .with_title_hidden(true)
             .with_fullsize_content_view(true);
+        let (init_w, init_h) = self
+            .initial_win_size
+            .map(|(w, h)| (f64::from(w.clamp(480, 4096)), f64::from(h.clamp(320, 4096))))
+            .unwrap_or((1100.0, 700.0));
         let window = Arc::new(
             event_loop
                 .create_window(
@@ -719,10 +765,13 @@ impl App {
                         .with_window_icon(Some(icon))
                         // The corners are cut round, as on the desktop's own windows.
                         .with_transparent(true)
-                        .with_inner_size(LogicalSize::new(1100.0, 700.0)),
+                        .with_inner_size(LogicalSize::new(init_w, init_h)),
                 )
                 .context("creating the window")?,
         );
+        if self.initial_maximized {
+            window.set_maximized(true);
+        }
         self.rescale(window.scale_factor());
         let mut gpu = Renderer::new(Arc::clone(&window), self.vsync)?;
         gpu.set_clear(color::theme(self.ui.style).bg);
@@ -766,7 +815,7 @@ impl App {
     fn macos_title_drag_region(&self, window: &Window, height: u32) -> Option<crate::macos::window_drag::Region> {
         macos_title_drag_region(
             window, height, self.face.cell_w(), &self.title_bar,
-            self.confirm_close || self.open_with.is_some(),
+            self.confirm_close || self.open_with.is_some() || self.tab_menu.is_some(),
         )
     }
 
@@ -834,11 +883,26 @@ impl App {
     }
 
     fn open_tab(&mut self) -> std::io::Result<()> {
+        let index = self.tabs.len();
+        self.open_tab_at(index, None, None, None, None, None, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn open_tab_at(
+        &mut self,
+        index: usize,
+        saved_cwd: Option<PathBuf>,
+        label: Option<String>,
+        initial_title: Option<String>,
+        last_agent: Option<Agent>,
+        agent_session: Option<String>,
+        resume_cmd: Option<String>,
+    ) -> std::io::Result<()> {
         let cols = self.grid_cols.max(2);
         let rows = self.grid_rows.max(1);
         let id = self.next_id;
         self.next_id += 1;
-        let cwd = self.ui.cwd.as_deref();
+        let resolved = session::resolve_cwd(saved_cwd.as_deref(), self.ui.cwd.as_deref());
         // Finder launches with "/" as its working directory. Keep terminal launches
         // and the configured directory under the same rules as Linux.
         #[cfg(target_os = "macos")]
@@ -848,32 +912,292 @@ impl App {
             .and_then(|_| std::env::var_os("HOME"))
             .map(PathBuf::from);
         #[cfg(target_os = "macos")]
-        let cwd = cwd.or(finder_home.as_deref());
-        let session = Session::spawn(id, cols, rows, self.npu.indexer(), self.proxy.clone(), cwd)?;
+        let resolved = resolved.or(finder_home);
+        let session = Session::spawn(
+            id,
+            cols,
+            rows,
+            self.npu.indexer(),
+            self.proxy.clone(),
+            resolved.as_deref(),
+        )?;
         let theme = color::theme(self.ui.style);
         session.update(|term| term.restyle(theme.fg, theme.bg));
-        self.tabs.push(Tab {
-            id,
-            title: "shell".into(),
-            label: None,
-            agent: None,
-            activity: TabActivity::new(),
-            session,
-        });
+        let insert_at = index.min(self.tabs.len());
+        let title = initial_title
+            .filter(|t| !t.trim().is_empty())
+            .unwrap_or_else(|| "shell".into());
+        let initial_cwd = resolved.or_else(|| std::env::current_dir().ok());
+        let pending_cmd = resume_cmd.map(|cmd| (cmd, Instant::now() + RESUME_CMD_DELAY));
+        self.tabs.insert(
+            insert_at,
+            Tab {
+                id,
+                title,
+                label,
+                cwd: initial_cwd,
+                agent: None,
+                agent_session,
+                last_agent,
+                pending_cmd,
+                user_touched: false,
+                activity: TabActivity::new(),
+                session,
+            },
+        );
         if self.tabs.len() == 2 {
             // The tab bar appears and takes its rows from the grid.
             self.fit();
         }
-        self.focus_tab(self.tabs.len() - 1);
+        self.focus_tab(insert_at);
+        self.mark_session_dirty();
         Ok(())
+    }
+
+    fn live_tab_cwd(&self, index: usize) -> Option<PathBuf> {
+        let tab = self.tabs.get(index)?;
+        let pid = tab.session.pty.shell_pid();
+        #[cfg(target_os = "linux")]
+        let live = std::fs::read_link(format!("/proc/{pid}/cwd")).ok();
+        #[cfg(target_os = "macos")]
+        let live = crate::macos::process_cwd(pid);
+        live.or_else(|| tab.cwd.clone())
+    }
+
+    /// Returns `(agent, should_resume, session_id)` for a tab right before persisting or closing.
+    fn live_tab_agent_state(
+        &self,
+        index: usize,
+        cwd: Option<&Path>,
+    ) -> (Option<Agent>, bool, Option<String>) {
+        let Some(tab) = self.tabs.get(index) else {
+            return (None, false, None);
+        };
+        let pty = &tab.session.pty;
+        if let Some(group) = pty.foreground_group()
+            && let Some((agent, pid)) = agent::foreground_process(group, pty.shell_pid())
+        {
+            let sid = agent::session_id(agent, pid, group, cwd).or_else(|| {
+                (tab.agent == Some(agent))
+                    .then(|| tab.agent_session.clone())
+                    .flatten()
+            });
+            return (Some(agent), true, sid);
+        }
+        // If a restore command was still queued (closed immediately after launch), keep it intact.
+        if tab.pending_cmd.is_some()
+            && let Some(agent) = tab.last_agent
+        {
+            return (Some(agent), true, tab.agent_session.clone());
+        }
+        (tab.last_agent, false, None)
+    }
+
+    fn mark_session_dirty(&mut self) {
+        if self.ui.restore == RestoreMode::Off {
+            return;
+        }
+        if self.session_dirty_since.is_none() {
+            self.session_dirty_since = Some(Instant::now());
+        }
+    }
+
+    fn current_session_snapshot(&self, clean: bool) -> SessionSnapshot {
+        let tabs: Vec<TabEntry> = self
+            .tabs
+            .iter()
+            .enumerate()
+            .map(|(i, tab)| {
+                let cwd = self.live_tab_cwd(i);
+                let (agent, resume_agent, session_id) = self.live_tab_agent_state(i, cwd.as_deref());
+                TabEntry {
+                    cwd,
+                    label: tab.label.clone(),
+                    title: tab.title.clone(),
+                    agent,
+                    resume_agent,
+                    session_id,
+                }
+            })
+            .collect();
+        let (win_w, win_h, maximized) = self
+            .window
+            .as_ref()
+            .map(|window| {
+                let scale = window.scale_factor().max(0.5);
+                let size = window.inner_size();
+                let w = (f64::from(size.width) / scale).round() as u32;
+                let h = (f64::from(size.height) / scale).round() as u32;
+                (Some(w), Some(h), window.is_maximized())
+            })
+            .unwrap_or((
+                self.initial_win_size.map(|(w, _)| w),
+                self.initial_win_size.map(|(_, h)| h),
+                self.initial_maximized,
+            ));
+        self.session_store
+            .build_snapshot(tabs, self.active, win_w, win_h, maximized, clean)
+    }
+
+    fn flush_session(&mut self, clean: bool) {
+        self.session_dirty_since = None;
+        if self.ui.restore == RestoreMode::Off {
+            self.session_store.remove_own_session();
+            return;
+        }
+        let snap = self.current_session_snapshot(clean);
+        self.session_store.save_session(&snap);
+    }
+
+    fn flush_clean_exit(&mut self, keep_open_tabs: bool) {
+        if self.session_flushed_clean {
+            return;
+        }
+        self.session_flushed_clean = true;
+        self.session_dirty_since = None;
+        if self.ui.restore == RestoreMode::Off {
+            self.session_store.remove_own_session();
+            return;
+        }
+        self.session_store.save_closed(&self.closed_tabs);
+        if keep_open_tabs && !self.tabs.is_empty() {
+            let snap = self.current_session_snapshot(true);
+            self.session_store.save_session(&snap);
+        } else {
+            self.session_store.remove_own_session();
+        }
+    }
+
+    fn reopen_closed_tab(&mut self) {
+        let Some(closed) = self.closed_tabs.pop() else {
+            return;
+        };
+        self.restore_closed_entry(closed);
+    }
+
+    fn reopen_recent_tab(&mut self, recent_offset: usize) {
+        let Some(closed) = self.closed_tabs.remove_recent(recent_offset) else {
+            return;
+        };
+        self.restore_closed_entry(closed);
+    }
+
+    fn restore_closed_entry(&mut self, closed: ClosedTab) {
+        if self.ui.restore != RestoreMode::Off {
+            self.session_store.save_closed(&self.closed_tabs);
+        }
+        let target_index = closed.original_index.min(self.tabs.len());
+        let resume_cmd = closed
+            .resume_agent
+            .then_some(closed.agent)
+            .flatten()
+            .map(|agent| session::agent_resume_command(agent, closed.session_id.as_deref()));
+        if let Err(err) = self.open_tab_at(
+            target_index,
+            closed.cwd,
+            closed.label,
+            Some(closed.title),
+            closed.agent,
+            closed.session_id,
+            resume_cmd,
+        ) {
+            tracing::warn!(%err, "closed tab did not reopen");
+        }
+    }
+
+    fn restore_snapshot_tabs(&mut self, snapshot: &SessionSnapshot, replace_untouched: bool) {
+        if snapshot.tabs.is_empty() {
+            return;
+        }
+        let replace_first = replace_untouched
+            && self.tabs.len() == 1
+            && !self.tabs[0].user_touched
+            && self.tabs[0].label.is_none();
+        let base_index = if replace_first { 0 } else { self.tabs.len() };
+        let mut opened = 0usize;
+        for entry in &snapshot.tabs {
+            let insert_at = base_index + opened;
+            let resume_cmd = entry
+                .resume_agent
+                .then_some(entry.agent)
+                .flatten()
+                .map(|agent| session::agent_resume_command(agent, entry.session_id.as_deref()));
+            match self.open_tab_at(
+                insert_at,
+                entry.cwd.clone(),
+                entry.label.clone(),
+                Some(entry.title.clone()),
+                entry.agent,
+                entry.session_id.clone(),
+                resume_cmd,
+            ) {
+                Ok(()) => opened += 1,
+                Err(err) => tracing::warn!(%err, "restored tab did not open"),
+            }
+        }
+        if replace_first && opened > 0 {
+            // Drop the temporary untouched startup tab that shifted right to `opened`.
+            if opened < self.tabs.len() {
+                self.tabs.remove(opened);
+            }
+        }
+        if opened > 0 {
+            let target = (base_index + snapshot.active.min(opened - 1)).min(self.tabs.len() - 1);
+            if self.tabs.len() > 1 {
+                self.fit();
+            }
+            self.focus_tab(target);
+            self.flush_session(false);
+        }
+    }
+
+    fn accept_restore_banner(&mut self) {
+        let Some(banner) = self.restore_banner.take() else {
+            return;
+        };
+        self.restore_banner_view = None;
+        self.restore_banner_layout = None;
+        self.restore_banner_dirty = true;
+        self.session_store.consume_files(&banner.source_files);
+        self.restore_snapshot_tabs(&banner.snapshot, true);
+        self.redraw();
+    }
+
+    fn dismiss_restore_banner(&mut self) {
+        let Some(banner) = self.restore_banner.take() else {
+            return;
+        };
+        self.restore_banner_view = None;
+        self.restore_banner_layout = None;
+        self.restore_banner_dirty = true;
+        self.session_store.consume_files(&banner.source_files);
+        let now = session::now_unix();
+        for (idx, entry) in banner.snapshot.tabs.into_iter().enumerate() {
+            self.closed_tabs.push(ClosedTab {
+                original_index: idx,
+                cwd: entry.cwd,
+                label: entry.label,
+                title: entry.title,
+                agent: entry.agent,
+                resume_agent: entry.resume_agent,
+                session_id: entry.session_id,
+                closed_at: now,
+            });
+        }
+        if self.ui.restore != RestoreMode::Off {
+            self.session_store.save_closed(&self.closed_tabs);
+        }
+        self.redraw();
     }
 
     fn focus_tab(&mut self, index: usize) {
         if index >= self.tabs.len() {
             return;
         }
+        let changed = self.active != index;
         self.active = index;
         self.close_open_with();
+        self.close_tab_menu();
         self.tooltip_shown = false;
         self.tooltip_at = None;
         self.clear_selection();
@@ -904,6 +1228,9 @@ impl App {
         if !title.is_empty() {
             self.tabs[index].title = title;
         }
+        if changed {
+            self.mark_session_dirty();
+        }
         self.bar_dirty = true;
         self.sync_window_title();
         self.redraw();
@@ -912,6 +1239,26 @@ impl App {
     fn close_tab(&mut self, index: usize) {
         if index >= self.tabs.len() {
             return;
+        }
+        self.close_tab_menu();
+        let closed_cwd = self.live_tab_cwd(index);
+        let (agent, resume_agent, session_id) =
+            self.live_tab_agent_state(index, closed_cwd.as_deref());
+        {
+            let tab = &self.tabs[index];
+            self.closed_tabs.push(ClosedTab {
+                original_index: index,
+                cwd: closed_cwd,
+                label: tab.label.clone(),
+                title: tab.title.clone(),
+                agent,
+                resume_agent,
+                session_id,
+                closed_at: session::now_unix(),
+            });
+        }
+        if self.ui.restore != RestoreMode::Off {
+            self.session_store.save_closed(&self.closed_tabs);
         }
         if self.voice.as_ref().is_some_and(|v| v.tab_id == self.tabs[index].id) {
             self.voice = None;
@@ -933,6 +1280,7 @@ impl App {
         self.tooltip_at = None;
         self.confirm_dirty |= self.confirm_close;
         if self.tabs.is_empty() {
+            self.flush_clean_exit(false);
             return;
         }
         if self.active > index {
@@ -948,6 +1296,7 @@ impl App {
         }
         let active = self.active;
         self.focus_tab(active);
+        self.mark_session_dirty();
     }
 
     #[cfg(target_os = "macos")]
@@ -1034,14 +1383,31 @@ impl App {
         let window_focused = self.window_focused;
         let empty_transcript: Arc<Vec<TranscriptBlock>> = Arc::new(Vec::new());
         let mut active_blocks_updated = false;
-        for (id, has_fg_job, agent) in result.tabs {
+        let mut session_changed = false;
+        for (id, has_fg_job, agent, cwd, session_id) in result.tabs {
             let Some(index) = self.tabs.iter().position(|tab| tab.id == id) else {
                 continue;
             };
             let tab = &mut self.tabs[index];
             if agent != tab.agent {
                 tab.agent = agent;
+                if agent.is_some() {
+                    tab.last_agent = agent;
+                } else {
+                    tab.agent_session = None;
+                }
+                session_changed = true;
                 changed = true;
+            }
+            if agent.is_some() && session_id.is_some() && tab.agent_session != session_id {
+                tab.agent_session = session_id;
+                session_changed = true;
+            }
+            if let Some(cwd) = cwd
+                && tab.cwd.as_ref() != Some(&cwd)
+            {
+                tab.cwd = Some(cwd);
+                session_changed = true;
             }
             let blocks = agent
                 .and_then(|a| {
@@ -1085,6 +1451,9 @@ impl App {
         }
         for (index, alert) in alerts {
             self.emit_tab_alert(index, &alert);
+        }
+        if session_changed {
+            self.mark_session_dirty();
         }
         if changed || active_blocks_updated {
             if changed {
@@ -1175,6 +1544,8 @@ impl App {
             self.confirm_dirty || (self.confirm_close && (self.bar_dirty || terminal_dirty));
         let animate_status = std::mem::replace(&mut self.status_anim_dirty, false);
         let draw_open_with = self.open_with_dirty;
+        let draw_tab_menu = self.tab_menu_dirty;
+        let draw_restore_banner = self.restore_banner_dirty;
         let draw_blocks = std::mem::replace(&mut self.blocks_dirty, false);
         let draw_voice = std::mem::replace(&mut self.voice_dirty, false);
         if snap.is_none()
@@ -1184,6 +1555,8 @@ impl App {
             && !paint_selection
             && !animate_status
             && !draw_open_with
+            && !draw_tab_menu
+            && !draw_restore_banner
             && !draw_blocks
             && !draw_voice
         {
@@ -1312,7 +1685,7 @@ impl App {
                 if let Some(drag) = &self.title_drag {
                     drag.update(macos_title_drag_region(
                         window, scrollbar.top, cell_w, &self.title_bar,
-                        self.confirm_close || self.open_with.is_some(),
+                        self.confirm_close || self.open_with.is_some() || self.tab_menu.is_some(),
                     ));
                 }
             }
@@ -1340,6 +1713,7 @@ impl App {
                 self.ui.style,
                 self.ui.glass,
                 self.ui.limits,
+                self.ui.restore,
                 page,
                 keys,
             );
@@ -1369,12 +1743,20 @@ impl App {
         let origin = (self.grid_left as f32, (scrollbar.top + self.grid_pad_top) as f32);
         let mut tooltip_card: Option<[f32; 4]> = None;
         let mut menu_highlight_rect: Option<[f32; 4]> = None;
+        let mut banner_buttons: Vec<([f32; 4], bool)> = Vec::new();
         let mut voice_pill_layout: Option<VoicePillLayout> = None;
         if draw_confirm || self.tab_edit.is_some() {
             self.tooltip_uploaded = false;
             self.open_with_dirty = false;
+            self.tab_menu_dirty = false;
             self.close_dialog = if self.confirm_close {
-                confirm::render(self.grid_cols, self.grid_rows, theme, self.tabs.len())
+                confirm::render_with_restore(
+                    self.grid_cols,
+                    self.grid_rows,
+                    theme,
+                    self.tabs.len(),
+                    self.ui.restore == RestoreMode::Always,
+                )
             } else if let Some(edit) = &self.tab_edit {
                 confirm::render_rename(
                     self.grid_cols,
@@ -1395,6 +1777,7 @@ impl App {
         } else if self.limits_dirty || self.limits_open {
             self.tooltip_uploaded = false;
             self.open_with_dirty = false;
+            self.tab_menu_dirty = false;
             if self.limits_open {
                 let anchor = (!self.title_bar.limits.is_empty()).then_some(self.title_bar.settings.end.max(self.title_bar.limits.end));
                 self.limits_popover = limits::render_popover(
@@ -1429,6 +1812,31 @@ impl App {
             self.open_with_menu = Some(menu);
             self.open_with_layout = Some((rect, tx, ty));
             self.open_with_dirty = false;
+            self.tab_menu_view = None;
+            self.tab_menu_layout = None;
+            self.tab_menu_dirty = false;
+            self.tooltip_uploaded = true;
+            tooltip_card = Some(rect);
+        } else if let Some(state) = &self.tab_menu {
+            let max_cols = ((size.width / self.face.cell_w().max(1)).saturating_sub(4)).clamp(28, 48) as u16;
+            let menu = state.render(theme, max_cols);
+            let (rect, tx, ty) = context_menu_layout(state.anchor_px, menu.cols, menu.rows, size, scrollbar.top, tab_bar_px, cell, scale);
+            gpu.upload_floating_cells(&mut self.atlas, &self.face, tx, ty, menu.cols, menu.rows, &menu.cells);
+            if let Some(hl_row) = menu.highlight_row {
+                let pad_x = (4.0 * scale as f32).round();
+                menu_highlight_rect = Some([
+                    rect[0] + pad_x,
+                    ty + f32::from(hl_row) * cell.1,
+                    (rect[2] - 2.0 * pad_x).max(2.0),
+                    cell.1,
+                ]);
+            }
+            self.tab_menu_view = Some(menu);
+            self.tab_menu_layout = Some((rect, tx, ty));
+            self.tab_menu_dirty = false;
+            self.open_with_menu = None;
+            self.open_with_layout = None;
+            self.open_with_dirty = false;
             self.tooltip_uploaded = true;
             tooltip_card = Some(rect);
         } else if self.file_drag_hover && !self.ui.open {
@@ -1452,11 +1860,15 @@ impl App {
             self.open_with_menu = None;
             self.open_with_layout = None;
             self.open_with_dirty = false;
+            self.tab_menu_view = None;
+            self.tab_menu_layout = None;
+            self.tab_menu_dirty = false;
             self.tooltip_uploaded = true;
             tooltip_card = Some(rect);
         } else if show_terminal
             && !self.limits_open
             && self.open_with.is_none()
+            && self.tab_menu.is_none()
             && self.tab_edit.is_none()
             && let Some(voice_session) = self.voice.as_ref().filter(|v| v.tab_id == tab_id)
         {
@@ -1479,6 +1891,9 @@ impl App {
             self.open_with_menu = None;
             self.open_with_layout = None;
             self.open_with_dirty = false;
+            self.tab_menu_view = None;
+            self.tab_menu_layout = None;
+            self.tab_menu_dirty = false;
             self.tooltip_uploaded = true;
             voice_pill_layout = Some(layout);
         } else if !self.ui.open
@@ -1493,6 +1908,9 @@ impl App {
             self.open_with_menu = None;
             self.open_with_layout = None;
             self.open_with_dirty = false;
+            self.tab_menu_view = None;
+            self.tab_menu_layout = None;
+            self.tab_menu_dirty = false;
             let full_title = visible_title(tab_state);
             let max_cols = ((size.width / self.face.cell_w().max(1)).saturating_sub(4)).clamp(1, 72) as u16;
             if let Some(tooltip) = tabs::render_tooltip(&full_title, max_cols, span.start, theme) {
@@ -1504,12 +1922,68 @@ impl App {
                 gpu.upload_tooltip(&mut self.atlas, &self.face, None, 0.0, 0.0);
                 self.tooltip_uploaded = false;
             }
-        } else if self.tooltip_uploaded || self.open_with_dirty {
+        } else if !self.ui.open
+            && !self.confirm_close
+            && !self.limits_open
+            && self.tab_edit.is_none()
+            && let Some(banner) = &self.restore_banner
+        {
+            let max_cols = ((size.width / self.face.cell_w().max(1)).saturating_sub(4)).clamp(28, 42) as u16;
+            let view = banner.render(theme, max_cols);
+            let s = scale as f32;
+            let pad_x = (10.0 * s).round();
+            let pad_y = (8.0 * s).round();
+            let card_w = f32::from(view.cols) * cell.0 + 2.0 * pad_x;
+            let card_h = f32::from(view.rows) * cell.1 + 2.0 * pad_y;
+            let margin = (14.0 * s).round();
+            let card_x = (size.width as f32 - card_w - margin).max(8.0 * s).round();
+            let card_y = (chrome_h + 12.0 * s).round();
+            let tx = card_x + pad_x;
+            let ty = card_y + pad_y;
+            let rect = [card_x, card_y, card_w, card_h];
+            gpu.upload_floating_cells(&mut self.atlas, &self.face, tx, ty, view.cols, view.rows, &view.cells);
+            let btn_y = ty + f32::from(view.button_row) * cell.1;
+            let restore_rect = [
+                tx + f32::from(view.restore_cols.start) * cell.0,
+                btn_y,
+                f32::from(view.restore_cols.end - view.restore_cols.start) * cell.0,
+                cell.1,
+            ];
+            let dismiss_rect = [
+                tx + f32::from(view.dismiss_cols.start) * cell.0,
+                btn_y,
+                f32::from(view.dismiss_cols.end - view.dismiss_cols.start) * cell.0,
+                cell.1,
+            ];
+            banner_buttons.push((dismiss_rect, banner.hover == Some(BannerAction::Dismiss)));
+            banner_buttons.push((restore_rect, true));
+            self.restore_banner_view = Some(view);
+            self.restore_banner_layout = Some((rect, tx, ty));
+            self.restore_banner_dirty = false;
+            self.open_with_menu = None;
+            self.open_with_layout = None;
+            self.open_with_dirty = false;
+            self.tab_menu_view = None;
+            self.tab_menu_layout = None;
+            self.tab_menu_dirty = false;
+            self.tooltip_uploaded = true;
+            tooltip_card = Some(rect);
+        } else if self.tooltip_uploaded
+            || self.open_with_dirty
+            || self.tab_menu_dirty
+            || self.restore_banner_dirty
+        {
             gpu.upload_tooltip(&mut self.atlas, &self.face, None, 0.0, 0.0);
             self.tooltip_uploaded = false;
             self.open_with_menu = None;
             self.open_with_layout = None;
             self.open_with_dirty = false;
+            self.tab_menu_view = None;
+            self.tab_menu_layout = None;
+            self.tab_menu_dirty = false;
+            self.restore_banner_view = None;
+            self.restore_banner_layout = None;
+            self.restore_banner_dirty = false;
         }
         let limits_health = self.limits_snap.health();
         self.scratch_tab_statuses.clear();
@@ -1571,6 +2045,7 @@ impl App {
         let show_copy_blocks = show_terminal
             && !self.limits_open
             && self.open_with.is_none()
+            && self.tab_menu.is_none()
             && self.tab_edit.is_none()
             && self.presented_tab == Some(tab_id)
             && !self.copy_blocks.is_empty();
@@ -1790,6 +2265,15 @@ impl App {
                         .with_lit(if light { 0.09 } else { 0.13 }),
                 );
             }
+            for (btn_rect, lit) in banner_buttons {
+                if lit {
+                    shapes.push(
+                        GlassShape::new(btn_rect[0], btn_rect[1], btn_rect[2], btn_rect[3], GLASS_TAB_HOVER)
+                            .with_radius((6.0 * scale as f32).min(btn_rect[3] * 0.5))
+                            .with_lit(if light { 0.11 } else { 0.15 }),
+                    );
+                }
+            }
         }
         gpu.set_glass_shapes(shapes, overlay, scale as f32, light, &tune);
         if let Err(err) = gpu.render(show_terminal && self.presented_tab == Some(tab_id)) {
@@ -1803,6 +2287,7 @@ impl App {
 
     fn toggle_settings(&mut self) {
         self.close_open_with();
+        self.close_tab_menu();
         self.ui.open = !self.ui.open;
         if !self.ui.open {
             self.close_settings();
@@ -1816,6 +2301,7 @@ impl App {
 
     fn toggle_limits(&mut self) {
         self.close_open_with();
+        self.close_tab_menu();
         if !self.ui.limits {
             return;
         }
@@ -1833,12 +2319,148 @@ impl App {
         self.redraw();
     }
 
+    fn close_tab_menu(&mut self) {
+        if self.tab_menu.is_some() || self.tab_menu_view.is_some() {
+            self.tab_menu = None;
+            self.tab_menu_view = None;
+            self.tab_menu_layout = None;
+            self.tab_menu_dirty = true;
+            if self.restore_banner.is_some() {
+                self.restore_banner_dirty = true;
+            }
+            self.redraw();
+        }
+    }
+
+    fn open_tab_menu_at_cursor(&mut self) -> bool {
+        if self.ui.open || self.confirm_close || self.limits_open || self.tab_edit.is_some() {
+            return false;
+        }
+        if self.tabs.len() <= 1 {
+            return false;
+        }
+        let Some((x, y)) = self.cursor else {
+            return false;
+        };
+        if !self.is_bar_y(y) {
+            return false;
+        }
+        let col = strip_col(x, self.face.cell_w(), self.bar.cells.len());
+        let target = match tabs::hit(&self.bar, col) {
+            Some(BarHit::NewTab) => TabMenuTarget::NewTabButton,
+            Some(BarHit::Select(idx) | BarHit::Close(idx)) => TabMenuTarget::Tab(idx),
+            None => TabMenuTarget::EmptyBar,
+        };
+        self.tooltip_shown = false;
+        self.tooltip_at = None;
+        self.tab_menu = Some(TabMenuState::build(
+            target,
+            (x as f32, y as f32),
+            self.tabs.len(),
+            &self.closed_tabs,
+        ));
+        self.tab_menu_dirty = true;
+        self.redraw();
+        true
+    }
+
+    fn tab_menu_contains(&self, x: f64, y: f64) -> bool {
+        let Some((rect, _, _)) = self.tab_menu_layout else {
+            return false;
+        };
+        let (px, py) = (x as f32, y as f32);
+        px >= rect[0] && px <= rect[0] + rect[2] && py >= rect[1] && py <= rect[1] + rect[3]
+    }
+
+    fn tab_menu_hit(&self, x: f64, y: f64) -> Option<(usize, TabMenuAction)> {
+        let (rect, _tx, ty) = self.tab_menu_layout?;
+        let menu = self.tab_menu_view.as_ref()?;
+        let (px, py) = (x as f32, y as f32);
+        if px < rect[0] || px > rect[0] + rect[2] || py < ty {
+            return None;
+        }
+        let cell_h = self.face.cell_h().max(1) as f32;
+        let local_row = ((py - ty) / cell_h).floor() as i32;
+        if local_row < 0 || local_row >= i32::from(menu.rows) {
+            return None;
+        }
+        menu.action_for_row(local_row as u16)
+    }
+
+    fn execute_tab_menu(&mut self, action: TabMenuAction) {
+        self.close_tab_menu();
+        match action {
+            TabMenuAction::ReopenLast => self.reopen_closed_tab(),
+            TabMenuAction::ReopenRecent(offset) => self.reopen_recent_tab(offset),
+            TabMenuAction::DuplicateTab(idx) => {
+                if idx < self.tabs.len() {
+                    let cwd = self.live_tab_cwd(idx);
+                    if let Err(err) = self.open_tab_at(idx + 1, cwd, None, None, None, None, None) {
+                        tracing::warn!(%err, "duplicate tab did not open");
+                    }
+                }
+            }
+            TabMenuAction::RenameTab(idx) => {
+                if idx < self.tabs.len() {
+                    self.start_label_edit(idx);
+                }
+            }
+            TabMenuAction::CloseTab(idx) => self.close_tab(idx),
+            TabMenuAction::CloseOtherTabs(keep) => {
+                if keep < self.tabs.len() {
+                    for i in (0..self.tabs.len()).rev() {
+                        if i != keep {
+                            self.close_tab(i);
+                        }
+                    }
+                }
+            }
+            TabMenuAction::CloseTabsToRight(anchor) => {
+                for i in (anchor + 1..self.tabs.len()).rev() {
+                    self.close_tab(i);
+                }
+            }
+        }
+    }
+
+    fn restore_banner_contains(&self, x: f64, y: f64) -> bool {
+        let Some((rect, _, _)) = self.restore_banner_layout else {
+            return false;
+        };
+        let (px, py) = (x as f32, y as f32);
+        px >= rect[0] && px <= rect[0] + rect[2] && py >= rect[1] && py <= rect[1] + rect[3]
+    }
+
+    fn restore_banner_hit(&self, x: f64, y: f64) -> Option<BannerAction> {
+        let (rect, tx, ty) = self.restore_banner_layout?;
+        let view = self.restore_banner_view.as_ref()?;
+        let (px, py) = (x as f32, y as f32);
+        if px < rect[0] || px > rect[0] + rect[2] || py < rect[1] || py > rect[1] + rect[3] {
+            return None;
+        }
+        let cell_w = self.face.cell_w().max(1) as f32;
+        let cell_h = self.face.cell_h().max(1) as f32;
+        let local_col = ((px - tx) / cell_w).floor() as i32;
+        let local_row = ((py - ty) / cell_h).floor() as i32;
+        if local_col < 0
+            || local_row < 0
+            || local_col >= i32::from(view.cols)
+            || local_row >= i32::from(view.rows)
+        {
+            return None;
+        }
+        view.hit(local_col as u16, local_row as u16)
+    }
+
     fn close_open_with(&mut self) {
         if self.open_with.is_some() || self.open_with_menu.is_some() {
             self.open_with = None;
             self.open_with_menu = None;
             self.open_with_layout = None;
             self.open_with_dirty = true;
+            if self.restore_banner.is_some() {
+                self.restore_banner_dirty = true;
+            }
             self.redraw();
         }
     }
@@ -1980,6 +2602,9 @@ impl App {
         self.limits_popover = None;
         self.limits_selected = None;
         self.limits_dirty = true;
+        if self.restore_banner.is_some() {
+            self.restore_banner_dirty = true;
+        }
         self.bar_dirty = true;
         self.redraw();
     }
@@ -2024,8 +2649,22 @@ impl App {
         self.redraw();
     }
 
+    fn cycle_restore_mode(&mut self) {
+        self.ui.restore = self.ui.restore.next();
+        if self.ui.restore == RestoreMode::Off {
+            self.session_store.remove_own_session();
+            self.session_dirty_since = None;
+        } else {
+            self.mark_session_dirty();
+        }
+        self.panel_dirty = true;
+        self.ui.save();
+        self.redraw();
+    }
+
     fn ask_close(&mut self) {
         self.close_open_with();
+        self.close_tab_menu();
         self.close_settings();
         self.close_limits();
         self.confirm_close = true;
@@ -2038,6 +2677,9 @@ impl App {
         self.confirm_close = false;
         self.confirm_dirty = true;
         self.close_dialog = None;
+        if self.restore_banner.is_some() {
+            self.restore_banner_dirty = true;
+        }
         self.redraw();
     }
 
@@ -2050,6 +2692,9 @@ impl App {
         self.keys_page = false;
         self.panel = None;
         self.panel_dirty = false;
+        if self.restore_banner.is_some() {
+            self.restore_banner_dirty = true;
+        }
         self.bar_dirty = true;
         if let Some(tab) = self.tabs.get(self.active) {
             tab.session.update(|term| term.damage_all());
@@ -2184,6 +2829,7 @@ impl App {
             PanelHit::NextFont => self.apply_font(1),
             PanelHit::Glass => self.toggle_glass(),
             PanelHit::Limits => self.toggle_limits_addon(),
+            PanelHit::Restore => self.cycle_restore_mode(),
             PanelHit::Style(index) => self.apply_style(index),
             PanelHit::GlassLook => {
                 self.glass_page = true;
@@ -2285,6 +2931,33 @@ impl App {
             match event.logical_key {
                 Key::Named(winit::keyboard::NamedKey::Escape) => self.cancel_close(),
                 Key::Named(winit::keyboard::NamedKey::Enter) => self.exit_confirmed = true,
+                _ => {}
+            }
+            return;
+        }
+        if self.tab_menu.is_some() {
+            match event.logical_key.as_ref() {
+                Key::Named(NamedKey::Escape) => self.close_tab_menu(),
+                Key::Named(NamedKey::ArrowUp) | Key::Character("k") => {
+                    if let Some(state) = &mut self.tab_menu {
+                        state.step_selection(-1);
+                        self.tab_menu_dirty = true;
+                        self.redraw();
+                    }
+                }
+                Key::Named(NamedKey::ArrowDown) | Key::Character("j") => {
+                    if let Some(state) = &mut self.tab_menu {
+                        state.step_selection(1);
+                        self.tab_menu_dirty = true;
+                        self.redraw();
+                    }
+                }
+                Key::Named(NamedKey::Enter) => {
+                    let act = self.tab_menu.as_ref().and_then(TabMenuState::selected_action);
+                    if let Some(action) = act {
+                        self.execute_tab_menu(action);
+                    }
+                }
                 _ => {}
             }
             return;
@@ -2406,6 +3079,7 @@ impl App {
                     }
                 }
                 self.clear_selection();
+                self.tabs[active].user_touched = true;
                 if self.tabs[active].activity.on_input(Instant::now()) {
                     self.bar_dirty = true;
                 }
@@ -2436,6 +3110,7 @@ impl App {
                     tracing::warn!(%err, "tab did not open");
                 }
             }
+            Some(Input::ReopenTab) => self.reopen_closed_tab(),
             Some(Input::CloseTab) => self.close_tab(active),
             Some(Input::NextTab) => {
                 let next = (active + 1) % self.tabs.len();
@@ -2711,7 +3386,9 @@ impl App {
         let Some(edit) = self.tab_edit.take() else { return };
         if let Some(tab) = self.tabs.get_mut(edit.index) {
             tab.label = tabs::committed_label(&edit.draft.text, tab_subject(tab));
+            tab.user_touched = true;
         }
+        self.mark_session_dirty();
         self.finish_label_edit();
     }
 
@@ -2823,6 +3500,7 @@ impl App {
         for (index, tab) in self.tabs.iter().enumerate() {
             tab.session.visible.store(index == to, Ordering::Relaxed);
         }
+        self.mark_session_dirty();
         self.bar_dirty = true;
         self.redraw();
     }
@@ -3056,6 +3734,35 @@ impl App {
             }
             self.close_open_with();
             return;
+        }
+        if self.tab_menu.is_some() {
+            if let Some((x, y)) = self.cursor {
+                if let Some((_, action)) = self.tab_menu_hit(x, y) {
+                    self.execute_tab_menu(action);
+                    return;
+                }
+                if self.tab_menu_contains(x, y) {
+                    return;
+                }
+            }
+            self.close_tab_menu();
+            return;
+        }
+        if self.restore_banner.is_some()
+            && !self.ui.open
+            && !self.limits_open
+            && let Some((x, y)) = self.cursor
+        {
+            if let Some(action) = self.restore_banner_hit(x, y) {
+                match action {
+                    BannerAction::Restore => self.accept_restore_banner(),
+                    BannerAction::Dismiss => self.dismiss_restore_banner(),
+                }
+                return;
+            }
+            if self.restore_banner_contains(x, y) {
+                return;
+            }
         }
         if self.tab_edit.is_some() && !self.rename_click() && !self.place_label_cursor() {
             self.cancel_label_edit();
@@ -3381,6 +4088,7 @@ impl App {
         let bracketed = self.key_bracketed;
         let bytes = clipboard::paste_bytes(&text, bracketed);
         self.clear_selection();
+        self.tabs[active].user_touched = true;
         if self.tabs[active].activity.on_input(Instant::now()) {
             self.bar_dirty = true;
         }
@@ -4444,19 +5152,29 @@ impl ApplicationHandler<Wake> for App {
                 if self.tabs.len() > 1 {
                     self.ask_close();
                 } else {
+                    self.flush_clean_exit(true);
                     event_loop.exit();
                 }
             }
             WindowEvent::RedrawRequested => self.draw(),
             WindowEvent::Resized(size) => {
                 self.close_open_with();
+                self.close_tab_menu();
                 self.fit_size(size);
+                self.mark_session_dirty();
+                if self.restore_banner.is_some() {
+                    self.restore_banner_dirty = true;
+                }
                 self.redraw();
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                 self.close_open_with();
+                self.close_tab_menu();
                 self.rescale(scale_factor);
                 self.fit();
+                if self.restore_banner.is_some() {
+                    self.restore_banner_dirty = true;
+                }
                 self.redraw();
             }
             WindowEvent::Occluded(occluded) => {
@@ -4470,6 +5188,7 @@ impl ApplicationHandler<Wake> for App {
                 self.report_focus(focused);
                 if !focused {
                     self.close_open_with();
+                    self.close_tab_menu();
                 }
                 if focused && let Some(tab) = self.tabs.get_mut(self.active) {
                     let cleared = tab.activity.clear_attention();
@@ -4506,7 +5225,11 @@ impl ApplicationHandler<Wake> for App {
             WindowEvent::ModifiersChanged(modifiers) => self.mods = modifiers.state(),
             WindowEvent::KeyboardInput { event, .. } => {
                 self.on_key(&event);
-                if self.tabs.is_empty() || self.exit_confirmed {
+                if self.exit_confirmed {
+                    self.flush_clean_exit(true);
+                    event_loop.exit();
+                } else if self.tabs.is_empty() {
+                    self.flush_clean_exit(false);
                     event_loop.exit();
                 }
             }
@@ -4535,6 +5258,45 @@ impl ApplicationHandler<Wake> for App {
                         }
                     }
                     return;
+                }
+                if self.tab_menu.is_some() {
+                    let hit = self.tab_menu_hit(position.x, position.y);
+                    let next_sel = hit.map(|(idx, _)| idx);
+                    if let Some(state) = &mut self.tab_menu
+                        && state.selected != next_sel
+                    {
+                        state.selected = next_sel;
+                        self.tab_menu_dirty = true;
+                        self.redraw();
+                    }
+                    let icon = if hit.is_some() { CursorIcon::Pointer } else { CursorIcon::Default };
+                    if icon != self.hover_icon {
+                        self.hover_icon = icon;
+                        if let Some(window) = &self.window {
+                            window.set_cursor(icon);
+                        }
+                    }
+                    return;
+                }
+                if self.restore_banner.is_some() && !self.ui.open && !self.limits_open && !self.confirm_close {
+                    let hit = self.restore_banner_hit(position.x, position.y);
+                    if let Some(banner) = &mut self.restore_banner
+                        && banner.hover != hit
+                    {
+                        banner.hover = hit;
+                        self.restore_banner_dirty = true;
+                        self.redraw();
+                    }
+                    if self.restore_banner_contains(position.x, position.y) {
+                        let icon = if hit.is_some() { CursorIcon::Pointer } else { CursorIcon::Default };
+                        if icon != self.hover_icon {
+                            self.hover_icon = icon;
+                            if let Some(window) = &self.window {
+                                window.set_cursor(icon);
+                            }
+                        }
+                        return;
+                    }
                 }
                 if self.scroll_drag {
                     self.drag_scroll(position.y);
@@ -4682,7 +5444,11 @@ impl ApplicationHandler<Wake> for App {
                     self.copy_hover_card.take().is_some() || self.copy_hover_btn.take().is_some();
                 let cleared_voice = std::mem::replace(&mut self.voice_btn_hot, false)
                     || std::mem::replace(&mut self.voice_stop_hot, false);
-                if cleared_bar || cleared_tip || cleared_settings || cleared_limits || cleared_copy || cleared_voice {
+                let cleared_banner = self
+                    .restore_banner
+                    .as_mut()
+                    .is_some_and(|banner| banner.hover.take().is_some());
+                if cleared_bar || cleared_tip || cleared_settings || cleared_limits || cleared_copy || cleared_voice || cleared_banner {
                     if cleared_bar || cleared_tip || cleared_settings || cleared_limits {
                         self.bar_dirty = true;
                     }
@@ -4691,6 +5457,9 @@ impl ApplicationHandler<Wake> for App {
                     }
                     if cleared_voice {
                         self.voice_dirty = true;
+                    }
+                    if cleared_banner {
+                        self.restore_banner_dirty = true;
                     }
                     self.redraw();
                 }
@@ -4702,19 +5471,28 @@ impl ApplicationHandler<Wake> for App {
                     (MouseButton::Middle | MouseButton::Right, ElementState::Pressed)
                         if self.title_click(button) => {}
                     (MouseButton::Right, ElementState::Pressed) => {
-                        let had_menu = self.open_with.is_some();
-                        if had_menu {
+                        if self.open_with.is_some() {
                             self.close_open_with();
                         }
-                        self.open_with_at_cursor();
+                        if self.tab_menu.is_some() {
+                            self.close_tab_menu();
+                        }
+                        if !self.open_tab_menu_at_cursor() {
+                            self.open_with_at_cursor();
+                        }
                     }
                     (MouseButton::Middle, ElementState::Pressed) => {
                         self.close_open_with();
+                        self.close_tab_menu();
                         self.paste(true);
                     }
                     _ => {}
                 }
-                if self.tabs.is_empty() || self.exit_confirmed {
+                if self.exit_confirmed {
+                    self.flush_clean_exit(true);
+                    event_loop.exit();
+                } else if self.tabs.is_empty() {
+                    self.flush_clean_exit(false);
                     event_loop.exit();
                 }
             }
@@ -4724,6 +5502,7 @@ impl ApplicationHandler<Wake> for App {
 
     #[cfg(target_os = "linux")]
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        self.flush_clean_exit(!self.tabs.is_empty());
         // The Wayland objects ride on winit's wl_display, which closes when the loop ends.
         self.blur = None;
         self.activator = None;
@@ -4732,6 +5511,7 @@ impl ApplicationHandler<Wake> for App {
 
     #[cfg(target_os = "macos")]
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        self.flush_clean_exit(!self.tabs.is_empty());
         self.title_drag = None;
         self.backdrop = None;
     }
@@ -4793,6 +5573,13 @@ impl ApplicationHandler<Wake> for App {
                 }
                 if let Some(clip) = &signals.clipboard {
                     self.clipboard.set(clip, false);
+                }
+                if let Some(cwd) = &signals.cwd
+                    && self.tabs[index].cwd.as_ref() != Some(cwd)
+                {
+                    self.tabs[index].cwd = Some(cwd.clone());
+                    self.tabs[index].user_touched = true;
+                    self.mark_session_dirty();
                 }
                 let focused = self.window_focused && index == self.active;
                 let (status_changed, alert) =
@@ -4961,6 +5748,28 @@ impl ApplicationHandler<Wake> for App {
                 until = until.min(at);
             }
         }
+        for tab in &mut self.tabs {
+            if let Some((_, at)) = &tab.pending_cmd {
+                if now >= *at {
+                    if let Some((cmd, _)) = tab.pending_cmd.take() {
+                        let line = format!(" {cmd}\r");
+                        if let Err(err) = tab.session.pty.write_all(line.as_bytes()) {
+                            tracing::warn!(%err, "resume command write");
+                        }
+                    }
+                } else {
+                    until = until.min(*at);
+                }
+            }
+        }
+        if let Some(since) = self.session_dirty_since {
+            let due = since + SESSION_SAVE_DEBOUNCE;
+            if now >= due {
+                self.flush_session(false);
+            } else {
+                until = until.min(due);
+            }
+        }
         // Promptly settle quiet heuristic working tabs without waiting for the 1 s agent poll.
         if let Some(next_settle) = self.tabs.iter().filter_map(|tab| tab.activity.next_settle()).min() {
             if now >= next_settle {
@@ -5003,6 +5812,19 @@ pub fn run() -> anyhow::Result<()> {
         .init();
 
     let ui = Ui::load();
+    let session_store = SessionStore::new();
+    let no_restore = session::restore_disabled_by_env_or_args();
+    let (boot_recovery, closed_tabs) = if no_restore {
+        (BootRecovery::None, ClosedStack::default())
+    } else {
+        session_store.recover_on_boot(ui.restore)
+    };
+    let (initial_win_size, initial_maximized) = match &boot_recovery {
+        BootRecovery::AutoRestore { snapshot, .. } => {
+            (snapshot.win_w.zip(snapshot.win_h), snapshot.maximized)
+        }
+        _ => (None, false),
+    };
     let font_size = ui.size;
     let vsync = std::env::var("RUSTTY_VSYNC").map(|value| value != "0").unwrap_or(true);
     let face = match ui.font_path() {
@@ -5057,6 +5879,20 @@ pub fn run() -> anyhow::Result<()> {
         open_with_menu: None,
         open_with_layout: None,
         open_with_dirty: false,
+        session_store,
+        closed_tabs,
+        session_dirty_since: None,
+        session_flushed_clean: false,
+        initial_win_size,
+        initial_maximized,
+        restore_banner: None,
+        restore_banner_view: None,
+        restore_banner_layout: None,
+        restore_banner_dirty: false,
+        tab_menu: None,
+        tab_menu_view: None,
+        tab_menu_layout: None,
+        tab_menu_dirty: false,
         presented_tab: None,
         face,
         atlas,
@@ -5155,7 +5991,38 @@ pub fn run() -> anyhow::Result<()> {
         voice: None,
         voice_dirty: false,
     };
-    app.open_tab().context("opening the pty")?;
+    match boot_recovery {
+        BootRecovery::AutoRestore {
+            snapshot,
+            source_files,
+        } => {
+            app.session_store.consume_files(&source_files);
+            app.restore_snapshot_tabs(&snapshot, false);
+            if app.tabs.is_empty() {
+                app.open_tab().context("opening the pty")?;
+            }
+            app.flush_session(false);
+        }
+        BootRecovery::PromptBanner {
+            snapshot,
+            crashed_windows,
+            source_files,
+        } => {
+            app.open_tab().context("opening the pty")?;
+            app.restore_banner = Some(RestoreBanner {
+                snapshot,
+                crashed_windows,
+                source_files,
+                hover: None,
+            });
+            app.restore_banner_dirty = true;
+            app.flush_session(false);
+        }
+        BootRecovery::None => {
+            app.open_tab().context("opening the pty")?;
+            app.flush_session(false);
+        }
+    }
     if app.ui.limits {
         app.refresh_limits(false);
     }

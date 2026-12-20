@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use crate::cell::Cell;
 use crate::color::{self, Theme, THEMES};
 use crate::font::{self, FontChoice};
+use crate::session::RestoreMode;
 
 #[derive(Clone, Debug)]
 pub struct Ui {
@@ -19,6 +20,8 @@ pub struct Ui {
     pub glass: bool,
     /// Shows the AI Limits addon button in the top bar and enables its popover.
     pub limits: bool,
+    /// Tab/session restoration policy (`crash`, `always`, `off`).
+    pub restore: RestoreMode,
     /// Optional shell command that prints JSON quota entries on demand when refreshing AI Limits.
     pub limits_cmd: Option<String>,
     /// Frost, shadow, pill, sheets and spacing of glass mode. Each field is a key in the file.
@@ -44,6 +47,7 @@ impl Ui {
             cwd: None,
             glass: false,
             limits: true,
+            restore: RestoreMode::default(),
             limits_cmd: None,
             glass_tune: GlassTune::default(),
         };
@@ -73,6 +77,11 @@ impl Ui {
                 "font" => self.select_path(PathBuf::from(value)),
                 "glass" => self.glass = matches!(value, "on" | "true" | "1" | "yes"),
                 "limits" => self.limits = matches!(value, "on" | "true" | "1" | "yes"),
+                "restore" => {
+                    if let Some(mode) = RestoreMode::parse(value) {
+                        self.restore = mode;
+                    }
+                }
                 "limits_cmd" => {
                     self.limits_cmd = (!value.is_empty()).then(|| value.to_string());
                 }
@@ -105,8 +114,9 @@ impl Ui {
             .unwrap_or_default();
         let glass = if self.glass { "on" } else { "off" };
         let limits = if self.limits { "on" } else { "off" };
+        let restore = self.restore.as_str();
         let text = format!(
-            "size={}\nstyle={}\nfont={}\nglass={glass}\nlimits={limits}\n{}{limits_cmd}{cwd}",
+            "size={}\nstyle={}\nfont={}\nglass={glass}\nlimits={limits}\nrestore={restore}\n{}{limits_cmd}{cwd}",
             self.size,
             color::theme(self.style).id,
             font,
@@ -791,6 +801,7 @@ pub enum PanelHit {
     NextFont,
     Glass,
     Limits,
+    Restore,
     Style(usize),
     /// Opens the glass controls.
     GlassLook,
@@ -813,6 +824,7 @@ pub enum PanelHit {
 /// Shortcuts Rustty handles itself. Anything else goes to the shell.
 const KEYS: &[(&str, &str)] = &[
     ("Ctrl+Shift+T", "new tab"),
+    ("Alt+Shift+T", "reopen tab"),
     ("Ctrl+Shift+W", "close tab"),
     ("Ctrl+Shift+Q", "close tab"),
     ("Ctrl+Tab", "next tab"),
@@ -888,10 +900,11 @@ impl Panel {
     }
 }
 
-/// Row of the glass switch, AI limits switch, and the first row of the style list below them.
+/// Row of the glass switch, AI limits switch, tab restore switch, and the first row of the style list.
 const GLASS_ROW: u16 = 6;
 const LIMITS_ROW: u16 = 8;
-const STYLE_LIST: u16 = 11;
+const RESTORE_ROW: u16 = 9;
+const STYLE_LIST: u16 = 12;
 
 #[allow(clippy::too_many_arguments)]
 pub fn render_panel(
@@ -903,6 +916,7 @@ pub fn render_panel(
     style: usize,
     glass: bool,
     limits: bool,
+    restore: RestoreMode,
     page: Option<GlassPage>,
     keys: Option<u16>,
 ) -> Option<Panel> {
@@ -962,6 +976,13 @@ pub fn render_panel(
     let lim_fg = if limits { theme.accent.pack() } else { theme.muted.pack() };
     paint(&mut cells, width, LIMITS_ROW, cols - 6, lim_switch, lim_fg, theme.panel.pack(), 0);
     zones.push(Zone { col: 0, end: cols, row: LIMITS_ROW, action: PanelHit::Limits });
+
+    paint(&mut cells, width, RESTORE_ROW, 1, "Restore tabs", theme.fg.pack(), theme.panel.pack(), 0);
+    let res_badge = restore.panel_badge();
+    let res_fg = if restore == RestoreMode::Off { theme.muted.pack() } else { theme.accent.pack() };
+    let res_col = cols.saturating_sub(res_badge.chars().count() as u16 + 1);
+    paint(&mut cells, width, RESTORE_ROW, res_col, res_badge, res_fg, theme.panel.pack(), 0);
+    zones.push(Zone { col: 0, end: cols, row: RESTORE_ROW, action: PanelHit::Restore });
 
     paint(&mut cells, width, STYLE_LIST - 1, 1, "Style", theme.muted.pack(), theme.panel.pack(), 0);
     for (index, item) in THEMES.iter().enumerate() {
@@ -1272,7 +1293,20 @@ mod tests {
     #[test]
     fn style_row_and_size_buttons_are_hits() {
         let theme = color::theme(0);
-        let panel = render_panel(80, 24, theme, "JetBrains Mono", 15.0, 0, false, true, None, None).expect("panel");
+        let panel = render_panel(
+            80,
+            24,
+            theme,
+            "JetBrains Mono",
+            15.0,
+            0,
+            false,
+            true,
+            RestoreMode::Crash,
+            None,
+            None,
+        )
+        .expect("panel");
         assert_eq!(panel.hit(panel.origin_col + 1, panel.origin_row + 4), Some(PanelHit::Smaller));
         assert_eq!(panel.hit(panel.origin_col + panel.cols - 2, panel.origin_row + 4), Some(PanelHit::Larger));
         assert_eq!(panel.hit(panel.origin_col + 4, panel.origin_row + 4), Some(PanelHit::Smaller));
@@ -1283,6 +1317,7 @@ mod tests {
         assert_eq!(panel.hit(panel.origin_col + 2, panel.origin_row + STYLE_LIST), Some(PanelHit::Style(0)));
         assert_eq!(panel.hit(panel.origin_col + 2, panel.origin_row + GLASS_ROW), Some(PanelHit::Glass));
         assert_eq!(panel.hit(panel.origin_col + 2, panel.origin_row + LIMITS_ROW), Some(PanelHit::Limits));
+        assert_eq!(panel.hit(panel.origin_col + 2, panel.origin_row + RESTORE_ROW), Some(PanelHit::Restore));
         let glass_row = &panel.cells[usize::from(panel.cols) * 6..usize::from(panel.cols) * 7];
         let glass_text: String = glass_row.iter().filter_map(|cell| char::from_u32(cell.cp)).collect();
         assert!(glass_text.contains("Glass mode") && glass_text.contains("[off]"), "{glass_text}");
@@ -1321,13 +1356,13 @@ mod tests {
     #[test]
     fn look_row_opens_the_glass_controls_for_the_style_on_screen() {
         let theme = color::theme(0);
-        let off = render_panel(80, 24, theme, "JetBrains Mono", 15.0, 0, false, true, None, None).expect("panel");
+        let off = render_panel(80, 24, theme, "JetBrains Mono", 15.0, 0, false, true, RestoreMode::Crash, None, None).expect("panel");
         assert_eq!(off.hit(off.origin_col + 2, off.origin_row + GLASS_ROW + 1), None);
-        let on = render_panel(80, 24, theme, "JetBrains Mono", 15.0, 0, true, true, None, None).expect("panel");
+        let on = render_panel(80, 24, theme, "JetBrains Mono", 15.0, 0, true, true, RestoreMode::Crash, None, None).expect("panel");
         assert_eq!(on.hit(on.origin_col + 2, on.origin_row + GLASS_ROW + 1), Some(PanelHit::GlassLook));
 
         let page = GlassPage { tune: GlassTune::default(), light: false, scroll: 0 };
-        let glass = render_panel(80, 24, theme, "JetBrains Mono", 15.0, 0, true, true, Some(page), None).expect("glass");
+        let glass = render_panel(80, 24, theme, "JetBrains Mono", 15.0, 0, true, true, RestoreMode::Crash, Some(page), None).expect("glass");
         assert_eq!(glass.hit(glass.origin_col + 1, glass.origin_row), Some(PanelHit::GlassBack));
         assert_eq!(
             glass.hit(glass.origin_col + 1, glass.origin_row + 2),
@@ -1356,7 +1391,7 @@ mod tests {
         tune.nudge(GlassControl::Opacity, 1, false);
         tune.nudge(GlassControl::BodyTop, 1, false);
         tune.nudge(GlassControl::BodyTop, -1, true);
-        let keys = render_panel(80, 24, theme, "JetBrains Mono", 15.0, 0, false, true, None, Some(0)).expect("keys");
+        let keys = render_panel(80, 24, theme, "JetBrains Mono", 15.0, 0, false, true, RestoreMode::Crash, None, Some(0)).expect("keys");
         assert_eq!(keys.hit(keys.origin_col + 1, keys.origin_row), Some(PanelHit::KeysBack));
         let key_row = &keys.cells[usize::from(keys.cols)..usize::from(keys.cols) * 2];
         let key_text: String = key_row.iter().filter_map(|cell| char::from_u32(cell.cp)).collect();
@@ -1366,7 +1401,7 @@ mod tests {
         assert!(!key_text.contains("Ctrl+Shift"), "{key_text}");
         let caps: Vec<_> = keys.keycaps.iter().copied().filter(|(_, _, row)| *row == 1).collect();
         assert_eq!(caps, vec![(19, 25, 1), (26, 33, 1), (34, 37, 1)], "{caps:?}");
-        let copy = keys.keycaps.iter().find(|(_, _, row)| *row == 13).expect("copy");
+        let copy = keys.keycaps.iter().find(|(_, _, row)| *row == 14).expect("copy");
         assert_eq!(copy.0, 19, "every shortcut starts on the same column");
         assert!((tune.opacity - 0.79).abs() < 1e-4);
         assert!((tune.body_top.dark - 0.045).abs() < 1e-4);

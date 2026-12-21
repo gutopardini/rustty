@@ -83,9 +83,19 @@ struct PollJob {
     check_fingerprint: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PollTab {
+    id: u64,
+    has_fg_job: bool,
+    agent: Option<Agent>,
+    cwd: Option<PathBuf>,
+    session_id: Option<String>,
+    agent_title: Option<String>,
+}
+
 #[derive(Debug)]
 struct PollResult {
-    tabs: Vec<(u64, bool, Option<Agent>, Option<PathBuf>, Option<String>)>,
+    tabs: Vec<PollTab>,
     transcript_blocks: Vec<(Agent, Arc<Vec<TranscriptBlock>>)>,
     captured_limit_persisted: bool,
     fingerprint: Option<limits::Fingerprint>,
@@ -99,7 +109,7 @@ fn start_poll_worker(proxy: EventLoopProxy<Wake>) -> Option<std::sync::mpsc::Syn
             let mut last_screen_capture: Option<(String, u8, Option<u8>)> = None;
             let mut screen_seen: Vec<(usize, u64)> = Vec::new();
             let mut transcripts = TranscriptCache::default();
-            let mut last_tabs: Option<Vec<(u64, bool, Option<Agent>, Option<PathBuf>, Option<String>)>> = None;
+            let mut last_tabs: Option<Vec<PollTab>> = None;
             let mut last_transcripts: Option<Vec<(Agent, usize)>> = None;
             let mut last_fingerprint: Option<limits::Fingerprint> = None;
             while let Ok(job) = rx.recv() {
@@ -116,12 +126,20 @@ fn start_poll_worker(proxy: EventLoopProxy<Wake>) -> Option<std::sync::mpsc::Syn
                     let session_id = found.and_then(|(a, pid)| {
                         agent::session_id(a, pid, fg_group.unwrap_or(0), cwd.as_deref())
                     });
+                    let agent_title = agent.and_then(|a| agent::session_title(a, session_id.as_deref()));
                     if let Some(a) = agent
                         && !seen_agents.contains(&a)
                     {
                         seen_agents.push(a);
                     }
-                    tabs.push((id, has_fg_job, agent, cwd, session_id));
+                    tabs.push(PollTab {
+                        id,
+                        has_fg_job,
+                        agent,
+                        cwd,
+                        session_id,
+                        agent_title,
+                    });
                 }
                 let transcript_blocks: Vec<(Agent, Arc<Vec<TranscriptBlock>>)> = seen_agents
                     .into_iter()
@@ -245,7 +263,9 @@ impl Session {
         cwd: Option<&std::path::Path>,
     ) -> std::io::Result<Self> {
         let pty = Arc::new(Pty::spawn(cols, rows, cwd)?);
-        let term = Arc::new(Mutex::new(Term::new(cols, rows)));
+        let mut term = Term::new(cols, rows);
+        term.set_copy_blocks_enabled(false);
+        let term = Arc::new(Mutex::new(term));
         let reader_fd = pty.reader_fd()?;
         let term_reader = Arc::clone(&term);
         let pty_writer = Arc::clone(&pty);
@@ -494,6 +514,8 @@ struct Tab {
     agent: Option<Agent>,
     /// Active session/conversation ID for the currently running foreground agent.
     agent_session: Option<String>,
+    /// External title for agents that do not emit OSC 0/2 titles (e.g. Antigravity `agy`).
+    agent_title: Option<String>,
     /// Most recent AI agent seen on this tab, preserved for "Recently closed" metadata.
     last_agent: Option<Agent>,
     /// Optional validated LLM CLI resume command queued to run right after the shell initializes.
@@ -524,6 +546,9 @@ fn fill_pending(fd: &std::os::fd::OwnedFd, buf: &mut [u8], first: usize, pending
 }
 
 fn tab_subject(tab: &Tab) -> &str {
+    if let Some(title) = tab.agent_title.as_deref() {
+        return title;
+    }
     #[cfg(target_os = "linux")]
     return &tab.title;
     #[cfg(target_os = "macos")]
@@ -938,6 +963,7 @@ impl App {
                 cwd: initial_cwd,
                 agent: None,
                 agent_session,
+                agent_title: None,
                 last_agent,
                 pending_cmd,
                 user_touched: false,
@@ -1013,7 +1039,7 @@ impl App {
                 TabEntry {
                     cwd,
                     label: tab.label.clone(),
-                    title: tab.title.clone(),
+                    title: tab.agent_title.clone().unwrap_or_else(|| tab.title.clone()),
                     agent,
                     resume_agent,
                     session_id,
@@ -1250,7 +1276,7 @@ impl App {
                 original_index: index,
                 cwd: closed_cwd,
                 label: tab.label.clone(),
-                title: tab.title.clone(),
+                title: tab.agent_title.clone().unwrap_or_else(|| tab.title.clone()),
                 agent,
                 resume_agent,
                 session_id,
@@ -1384,12 +1410,22 @@ impl App {
         let empty_transcript: Arc<Vec<TranscriptBlock>> = Arc::new(Vec::new());
         let mut active_blocks_updated = false;
         let mut session_changed = false;
-        for (id, has_fg_job, agent, cwd, session_id) in result.tabs {
+        let mut active_title_changed = false;
+        for poll_tab in result.tabs {
+            let PollTab {
+                id,
+                has_fg_job,
+                agent,
+                cwd,
+                session_id,
+                agent_title,
+            } = poll_tab;
             let Some(index) = self.tabs.iter().position(|tab| tab.id == id) else {
                 continue;
             };
             let tab = &mut self.tabs[index];
-            if agent != tab.agent {
+            let agent_changed = agent != tab.agent;
+            if agent_changed {
                 tab.agent = agent;
                 if agent.is_some() {
                     tab.last_agent = agent;
@@ -1403,12 +1439,22 @@ impl App {
                 tab.agent_session = session_id;
                 session_changed = true;
             }
+            let next_agent_title = if agent.is_some() { agent_title } else { None };
+            if tab.agent_title != next_agent_title {
+                tab.agent_title = next_agent_title;
+                session_changed = true;
+                changed = true;
+                if index == active && tab.label.is_none() && self.tab_edit.is_none() {
+                    active_title_changed = true;
+                }
+            }
             if let Some(cwd) = cwd
                 && tab.cwd.as_ref() != Some(&cwd)
             {
                 tab.cwd = Some(cwd);
                 session_changed = true;
             }
+            let copy_enabled = agent.is_some();
             let blocks = agent
                 .and_then(|a| {
                     result
@@ -1418,11 +1464,32 @@ impl App {
                         .map(|(_, list)| Arc::clone(list))
                 })
                 .unwrap_or_else(|| Arc::clone(&empty_transcript));
-            if let Ok(mut term) = tab.session.term.try_lock()
-                && term.set_transcript_blocks(blocks)
-                && index == active
-            {
-                self.copy_blocks = term.visible_copy_blocks();
+            let update_term = |term: &mut Term| -> Option<Vec<CopyBlock>> {
+                let enabled_changed = term.set_copy_blocks_enabled(copy_enabled);
+                let transcripts_changed = term.set_transcript_blocks(blocks);
+                if (enabled_changed || transcripts_changed) && index == active {
+                    Some(if copy_enabled {
+                        term.visible_copy_blocks()
+                    } else {
+                        Vec::new()
+                    })
+                } else {
+                    None
+                }
+            };
+            let updated_blocks = if agent_changed {
+                let mut term = tab.session.term.lock().unwrap_or_else(|err| err.into_inner());
+                update_term(&mut term)
+            } else if let Ok(mut term) = tab.session.term.try_lock() {
+                update_term(&mut term)
+            } else {
+                None
+            };
+            if let Some(next_blocks) = updated_blocks {
+                self.copy_blocks = next_blocks;
+                if self.copy_blocks.is_empty() {
+                    self.copy_block_rects.clear();
+                }
                 if self.copy_hover_card.is_some_and(|i| i >= self.copy_blocks.len()) {
                     self.copy_hover_card = None;
                 }
@@ -1454,6 +1521,9 @@ impl App {
         }
         if session_changed {
             self.mark_session_dirty();
+        }
+        if active_title_changed {
+            self.sync_window_title();
         }
         if changed || active_blocks_updated {
             if changed {
@@ -1585,7 +1655,9 @@ impl App {
                 self.voice_composer = snap.voice_composer;
                 self.voice_composer_band = snap.voice_composer_band;
                 self.copy_blocks.clear();
-                self.copy_blocks.extend_from_slice(&snap.copy_blocks);
+                if self.tabs[active].agent.is_some() {
+                    self.copy_blocks.extend_from_slice(&snap.copy_blocks);
+                }
                 if self.copy_hover_card.is_some_and(|i| i >= self.copy_blocks.len()) {
                     self.copy_hover_card = None;
                 }
@@ -2048,6 +2120,7 @@ impl App {
             && self.tab_menu.is_none()
             && self.tab_edit.is_none()
             && self.presented_tab == Some(tab_id)
+            && self.tabs[active].agent.is_some()
             && !self.copy_blocks.is_empty();
         if show_copy_blocks {
             let accent = self.tabs[active].agent.map_or(theme.accent, Agent::color);
@@ -2532,13 +2605,18 @@ impl App {
                     let mime = state.mime;
                     let target = state.target;
                     let set_default = state.set_default;
+                    #[cfg(target_os = "linux")]
+                    let activation_token =
+                        self.request_activation_token(app.desktop_id.strip_suffix(".desktop"));
+                    #[cfg(not(target_os = "linux"))]
+                    let activation_token: Option<String> = None;
                     std::thread::Builder::new()
                         .name("rustty-launch".into())
                         .spawn(move || {
                             if set_default {
                                 openwith::set_default_app(&mime, &app.desktop_id);
                             }
-                            openwith::launch_app(&app, &target);
+                            openwith::launch_app(&app, &target, activation_token.as_deref());
                         })
                         .ok();
                 }
@@ -2551,7 +2629,7 @@ impl App {
                 self.open_with_layout = None;
                 self.open_with_dirty = true;
                 self.redraw();
-                open_target(&state.target);
+                self.open_target(&state.target);
             }
             MenuAction::CopyTarget => {
                 let Some(state) = self.open_with.take() else {
@@ -3422,7 +3500,7 @@ impl App {
     fn sync_window_title(&mut self) {
         let Some(tab) = self.tabs.get(self.active) else { return };
         let Some(window) = &self.window else { return };
-        window.set_title(tab.label.as_deref().unwrap_or(&tab.title));
+        window.set_title(tab.label.as_deref().unwrap_or_else(|| tab_subject(tab)));
         #[cfg(target_os = "macos")]
         self.refresh_macos_caption();
     }
@@ -3432,7 +3510,7 @@ impl App {
         let Some(tab) = self.tabs.get(self.active) else { return };
         let home = std::env::var_os("HOME").map(PathBuf::from);
         let caption = crate::macos::terminal_caption(
-            &self.shell_cwd(self.active), home.as_deref(), tab.agent, tab.label.as_deref(), &tab.title,
+            &self.shell_cwd(self.active), home.as_deref(), tab.agent, tab.label.as_deref(), tab_subject(tab),
         );
         if self.macos_caption != caption {
             self.macos_caption = caption;
@@ -3998,6 +4076,7 @@ impl App {
             || self.open_with.is_some()
             || self.tab_edit.is_some()
             || self.selecting
+            || self.tabs.get(self.active).is_none_or(|tab| tab.agent.is_none())
         {
             return (None, None);
         }
@@ -4134,7 +4213,7 @@ impl App {
         }
         if !self.confirm_close && !self.ui.open && !self.limits_open {
                 if let Some(target) = self.link_at(x, y) {
-                    open_target(&target);
+                    self.open_target(&target);
                     return;
                 }
         }
@@ -4351,48 +4430,63 @@ fn expand_home(token: &str) -> Option<PathBuf> {
     Some(PathBuf::from(token))
 }
 
-fn open_target(target: &str) {
-    if target.contains(['\n', '\r', '\0']) {
-        return;
-    }
-    let web = target.starts_with("https://") || target.starts_with("http://");
-    let path = Path::new(target);
-    let file = target.starts_with('/') && (path.is_file() || path.is_dir());
-    if !web && !file {
-        return;
-    }
+impl App {
     #[cfg(target_os = "linux")]
-    {
-        let target = target.to_string();
-        // Run off the UI thread so desktop-ID lookup, transient scope setup, and child reaping
-        // never stall rendering or leave `<defunct>` launcher processes behind.
-        if let Err(err) = std::thread::Builder::new()
-            .name("rustty-launch".into())
-            .spawn(move || {
-                let desktop_id = openwith::default_desktop_id(&target);
-                match crate::scope::launch_app(
-                    desktop_id.as_deref(),
-                    std::ffi::OsStr::new("xdg-open"),
-                    &[std::ffi::OsStr::new(&target)],
-                ) {
-                    Ok(status) if status.success() => {}
-                    Ok(status) => tracing::warn!(%status, "link did not open"),
-                    Err(err) => tracing::warn!(%err, "link did not open"),
-                }
-            })
-        {
-            tracing::warn!(%err, "failed to spawn launcher thread");
-        }
+    fn request_activation_token(&mut self, app_id: Option<&str>) -> Option<String> {
+        self.activator.as_mut().and_then(|activator| activator.request_token(app_id))
     }
-    #[cfg(target_os = "macos")]
-    if let Err(err) = std::process::Command::new("/usr/bin/open")
-        .arg(target)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-    {
-        tracing::warn!(%err, "failed to open link");
+
+    fn open_target(&mut self, target: &str) {
+        if target.contains(['\n', '\r', '\0']) {
+            return;
+        }
+        let web = target.starts_with("https://") || target.starts_with("http://");
+        let path = Path::new(target);
+        let file = target.starts_with('/') && (path.is_file() || path.is_dir());
+        if !web && !file {
+            return;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let target = target.to_string();
+            let activation_token = self.request_activation_token(None);
+            // Run off the UI thread so desktop-ID lookup, transient scope setup, and child reaping
+            // never stall rendering or leave `<defunct>` launcher processes behind.
+            if let Err(err) = std::thread::Builder::new()
+                .name("rustty-launch".into())
+                .spawn(move || {
+                    let desktop_id = openwith::default_desktop_id(&target);
+                    if let Some(id) = desktop_id.as_deref()
+                        && openwith::is_dbus_activatable(id)
+                        && openwith::launch_dbus_activatable(id, &target, activation_token.as_deref())
+                    {
+                        return;
+                    }
+                    match crate::scope::launch_app(
+                        desktop_id.as_deref(),
+                        std::ffi::OsStr::new("xdg-open"),
+                        &[std::ffi::OsStr::new(&target)],
+                        activation_token.as_deref(),
+                    ) {
+                        Ok(status) if status.success() => {}
+                        Ok(status) => tracing::warn!(%status, "link did not open"),
+                        Err(err) => tracing::warn!(%err, "link did not open"),
+                    }
+                })
+            {
+                tracing::warn!(%err, "failed to spawn launcher thread");
+            }
+        }
+        #[cfg(target_os = "macos")]
+        if let Err(err) = std::process::Command::new("/usr/bin/open")
+            .arg(target)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+        {
+            tracing::warn!(%err, "failed to open link");
+        }
     }
 }
 
@@ -5646,6 +5740,10 @@ impl ApplicationHandler<Wake> for App {
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         #[cfg(target_os = "linux")]
+        if let Some(activator) = &mut self.activator {
+            activator.poll();
+        }
+        #[cfg(target_os = "linux")]
         if let Some(dnd) = &mut self.dnd {
             for event in dnd.poll() {
                 match event {
@@ -5743,7 +5841,7 @@ impl ApplicationHandler<Wake> for App {
         if let Some((at, url)) = self.pending_link.clone() {
             if now >= at {
                 self.pending_link = None;
-                open_target(&url);
+                self.open_target(&url);
             } else {
                 until = until.min(at);
             }

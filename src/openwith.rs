@@ -6,7 +6,11 @@
 
 use std::collections::HashSet;
 #[cfg(target_os = "linux")]
+use std::collections::HashMap;
+#[cfg(target_os = "linux")]
 use std::ffi::OsStr;
+#[cfg(target_os = "linux")]
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -26,6 +30,7 @@ pub struct AppEntry {
     pub name: String,
     pub exec: String,
     pub is_default: bool,
+    pub dbus_activatable: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -410,6 +415,7 @@ pub fn discover_apps(mime: &str) -> Vec<AppEntry> {
             name: parsed.name,
             exec: parsed.exec,
             is_default,
+            dbus_activatable: parsed.dbus_activatable,
         });
     }
 
@@ -461,6 +467,7 @@ pub fn discover_apps(mime: &str) -> Vec<AppEntry> {
                     name: parsed.name,
                     exec: parsed.exec,
                     is_default,
+                    dbus_activatable: parsed.dbus_activatable,
                 });
             }
         }
@@ -485,17 +492,64 @@ pub fn default_desktop_id(target: &str) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-/// Launches `target` with `app`, preferring `gio launch` and falling back to `Exec=`.
-/// Runs inside a dedicated systemd app scope when available so the launched app and
-/// its descendants do not inherit Rustty's cgroup.
+/// Returns `true` when `desktop_id`'s `.desktop` entry declares `DBusActivatable=true`.
 #[cfg(target_os = "linux")]
-pub fn launch_app(app: &AppEntry, target: &str) {
+pub fn is_dbus_activatable(desktop_id: &str) -> bool {
+    find_and_parse_desktop(&desktop_app_dirs(), desktop_id)
+        .is_some_and(|(_, parsed)| parsed.dbus_activatable)
+}
+
+/// Activates a `DBusActivatable=true` app directly over `org.freedesktop.Application.Open`
+/// so Wayland's `activation-token` reaches the target in `platform_data` (which `gio` CLI
+/// drops because it uses a bare `GAppLaunchContext`).
+#[cfg(target_os = "linux")]
+pub fn launch_dbus_activatable(desktop_id: &str, target: &str, activation_token: Option<&str>) -> bool {
+    let Some((bus_name, object_path)) = dbus_app_coords(desktop_id) else {
+        return false;
+    };
+    let uri = target_to_uri(target);
+    let Ok(conn) = zbus::blocking::Connection::session() else {
+        return false;
+    };
+    let mut platform_data: HashMap<&str, zbus::zvariant::Value<'_>> = HashMap::new();
+    if let Some(tok) = activation_token.filter(|t| !t.is_empty()) {
+        platform_data.insert("activation-token", zbus::zvariant::Value::from(tok));
+        platform_data.insert("desktop-startup-id", zbus::zvariant::Value::from(tok));
+    }
+    match conn.call_method(
+        Some(bus_name.as_str()),
+        object_path.as_str(),
+        Some("org.freedesktop.Application"),
+        "Open",
+        &(&[uri.as_str()][..], platform_data),
+    ) {
+        Ok(_) => true,
+        Err(err) => {
+            tracing::debug!(%err, app = %desktop_id, "D-Bus Open failed; falling back to launcher");
+            false
+        }
+    }
+}
+
+/// Launches `target` with `app`, preferring D-Bus activation (for `DBusActivatable=true` apps),
+/// then `gio launch`, and falling back to `Exec=`. Runs inside a dedicated systemd app scope
+/// when available so the launched app and its descendants do not inherit Rustty's cgroup.
+#[cfg(target_os = "linux")]
+pub fn launch_app(app: &AppEntry, target: &str, activation_token: Option<&str>) {
     if target.contains(['\n', '\r', '\0']) {
         return;
     }
+    if app.dbus_activatable && launch_dbus_activatable(&app.desktop_id, target, activation_token) {
+        return;
+    }
     let gio_args = [OsStr::new("launch"), app.desktop_path.as_os_str(), OsStr::new(target)];
-    if crate::scope::launch_app(Some(&app.desktop_id), OsStr::new("gio"), &gio_args)
-        .is_ok_and(|s| s.success())
+    if crate::scope::launch_app(
+        Some(&app.desktop_id),
+        OsStr::new("gio"),
+        &gio_args,
+        activation_token,
+    )
+    .is_ok_and(|s| s.success())
     {
         return;
     }
@@ -504,13 +558,18 @@ pub fn launch_app(app: &AppEntry, target: &str) {
         return;
     };
     let arg_refs: Vec<&OsStr> = args.iter().map(OsStr::new).collect();
-    if let Err(err) = crate::scope::launch_app(Some(&app.desktop_id), OsStr::new(prog), &arg_refs) {
+    if let Err(err) = crate::scope::launch_app(
+        Some(&app.desktop_id),
+        OsStr::new(prog),
+        &arg_refs,
+        activation_token,
+    ) {
         tracing::warn!(%err, app = %app.desktop_id, "failed to launch app");
     }
 }
 
 #[cfg(target_os = "macos")]
-pub fn launch_app(app: &AppEntry, target: &str) {
+pub fn launch_app(app: &AppEntry, target: &str, _activation_token: Option<&str>) {
     if target.contains(['\n', '\r', '\0']) {
         return;
     }
@@ -629,6 +688,7 @@ struct ParsedDesktop {
     mime_types: Vec<String>,
     hidden: bool,
     no_display: bool,
+    dbus_activatable: bool,
 }
 
 fn find_and_parse_desktop(dirs: &[PathBuf], desktop_id: &str) -> Option<(PathBuf, ParsedDesktop)> {
@@ -650,6 +710,7 @@ fn parse_desktop_entry(content: &str) -> Option<ParsedDesktop> {
     let mut mime_types = Vec::new();
     let mut hidden = false;
     let mut no_display = false;
+    let mut dbus_activatable = false;
 
     for raw in content.lines() {
         let line = raw.trim();
@@ -673,6 +734,7 @@ fn parse_desktop_entry(content: &str) -> Option<ParsedDesktop> {
             "Exec" if exec.is_none() => exec = Some(val.to_string()),
             "Hidden" => hidden = val.eq_ignore_ascii_case("true"),
             "NoDisplay" => no_display = val.eq_ignore_ascii_case("true"),
+            "DBusActivatable" => dbus_activatable = val.eq_ignore_ascii_case("true"),
             "MimeType" => {
                 for m in val.split(';').map(str::trim).filter(|s| !s.is_empty()) {
                     mime_types.push(m.to_string());
@@ -688,7 +750,42 @@ fn parse_desktop_entry(content: &str) -> Option<ParsedDesktop> {
         mime_types,
         hidden,
         no_display,
+        dbus_activatable,
     })
+}
+
+#[cfg(target_os = "linux")]
+fn dbus_app_coords(desktop_id: &str) -> Option<(String, String)> {
+    let bus_name = desktop_id.strip_suffix(".desktop")?.trim();
+    if bus_name.is_empty() || !bus_name.contains('.') {
+        return None;
+    }
+    let valid_bus = bus_name
+        .split('.')
+        .all(|seg| !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')));
+    if !valid_bus {
+        return None;
+    }
+    let object_path = format!("/{}", bus_name.replace('.', "/").replace('-', "_"));
+    Some((bus_name.to_string(), object_path))
+}
+
+#[cfg(target_os = "linux")]
+fn target_to_uri(target: &str) -> String {
+    if target.starts_with("http://") || target.starts_with("https://") || target.starts_with("file://") {
+        return target.to_string();
+    }
+    let mut uri = String::with_capacity("file://".len() + target.len());
+    uri.push_str("file://");
+    for &b in target.as_bytes() {
+        let safe = b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'.' | b'_' | b'~');
+        if safe {
+            uri.push(char::from(b));
+        } else {
+            let _ = write!(uri, "%{b:02X}");
+        }
+    }
+    uri
 }
 
 /// Expands a Desktop Entry `Exec=` command line for a single target path or URL.
@@ -895,6 +992,7 @@ MimeType=text/plain;text/markdown;
                     name: "Marker".into(),
                     exec: "marker %f".into(),
                     is_default: true,
+                    dbus_activatable: false,
                 },
                 AppEntry {
                     desktop_id: "code.desktop".into(),
@@ -902,6 +1000,7 @@ MimeType=text/plain;text/markdown;
                     name: "VS Code".into(),
                     exec: "code %F".into(),
                     is_default: false,
+                    dbus_activatable: false,
                 },
             ],
             set_default: false,
@@ -915,5 +1014,27 @@ MimeType=text/plain;text/markdown;
         assert_eq!(menu.row_actions[2].1, MenuAction::ToggleDefault);
         assert_eq!(menu.row_actions[3].1, MenuAction::CopyTarget);
         assert_eq!(menu.highlight_row, Some(menu.row_actions[1].0));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn builds_dbus_coords_and_encoded_file_uris() {
+        assert_eq!(
+            dbus_app_coords("org.gnome.Nautilus.desktop"),
+            Some(("org.gnome.Nautilus".into(), "/org/gnome/Nautilus".into()))
+        );
+        assert_eq!(
+            dbus_app_coords("com.example.my-app.desktop"),
+            Some(("com.example.my-app".into(), "/com/example/my_app".into()))
+        );
+        assert_eq!(dbus_app_coords("sublime_text.desktop"), None);
+        assert_eq!(
+            target_to_uri("https://example.com/a?b=1#c"),
+            "https://example.com/a?b=1#c"
+        );
+        assert_eq!(
+            target_to_uri("/home/user/my file#1.txt"),
+            "file:///home/user/my%20file%231.txt"
+        );
     }
 }

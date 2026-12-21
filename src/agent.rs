@@ -304,6 +304,124 @@ pub fn is_valid_session_id(id: &str) -> bool {
             .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_'))
 }
 
+/// Returns an external human-readable title for agents that do not emit OSC 0/2 titles.
+pub fn session_title(agent: Agent, session_id: Option<&str>) -> Option<String> {
+    match agent {
+        Agent::Antigravity => {
+            let id = session_id.filter(|s| is_valid_session_id(s))?;
+            let home = std::env::var_os("HOME").map(PathBuf::from)?;
+            agy_title_from_annotations(&home, id)
+        }
+        _ => None,
+    }
+}
+
+fn agy_title_from_annotations(home: &Path, session_id: &str) -> Option<String> {
+    let path = home
+        .join(".gemini")
+        .join("antigravity-cli")
+        .join("annotations")
+        .join(format!("{session_id}.pbtxt"));
+    let text = std::fs::read_to_string(path).ok()?;
+    let raw = pbtxt_string_field(&text, "title")?;
+    let cleaned: String = raw
+        .chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect();
+    let trimmed = cleaned.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+/// Minimal zero-dependency parser for a string field in protobuf text format (`key:"value"`),
+/// supporting UTF-8 literals as well as `\"`, `\\`, `\n`, `\t`, `\r`, `\xHH`, and `\OOO` escapes.
+fn pbtxt_string_field(text: &str, key: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    let key_bytes = key.as_bytes();
+    let mut pos = 0usize;
+    while pos + key_bytes.len() < bytes.len() {
+        let found = text[pos..].find(key)?;
+        let start = pos + found;
+        let boundary_ok = start == 0
+            || bytes[start - 1].is_ascii_whitespace()
+            || matches!(bytes[start - 1], b'{' | b',' | b';');
+        let mut idx = start + key_bytes.len();
+        if boundary_ok {
+            while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
+                idx += 1;
+            }
+            if idx < bytes.len() && bytes[idx] == b':' {
+                idx += 1;
+                while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
+                    idx += 1;
+                }
+                if idx < bytes.len() && bytes[idx] == b'"' {
+                    idx += 1;
+                    return decode_pbtxt_quoted(bytes, idx);
+                }
+            }
+        }
+        pos = start + key_bytes.len();
+    }
+    None
+}
+
+fn decode_pbtxt_quoted(bytes: &[u8], mut idx: usize) -> Option<String> {
+    let mut out = Vec::new();
+    while idx < bytes.len() {
+        let b = bytes[idx];
+        if b == b'"' {
+            return Some(String::from_utf8_lossy(&out).into_owned());
+        }
+        if b != b'\\' {
+            out.push(b);
+            idx += 1;
+            continue;
+        }
+        idx += 1;
+        if idx >= bytes.len() {
+            return None;
+        }
+        match bytes[idx] {
+            b'"' => { out.push(b'"'); idx += 1; }
+            b'\'' => { out.push(b'\''); idx += 1; }
+            b'\\' => { out.push(b'\\'); idx += 1; }
+            b'n' => { out.push(b'\n'); idx += 1; }
+            b'r' => { out.push(b'\r'); idx += 1; }
+            b't' => { out.push(b'\t'); idx += 1; }
+            b'x' | b'X' if idx + 2 < bytes.len() => {
+                if let (Some(hi), Some(lo)) = (
+                    (bytes[idx + 1] as char).to_digit(16),
+                    (bytes[idx + 2] as char).to_digit(16),
+                ) {
+                    out.push(((hi << 4) | lo) as u8);
+                    idx += 3;
+                } else {
+                    out.push(bytes[idx]);
+                    idx += 1;
+                }
+            }
+            c @ b'0'..=b'7' => {
+                let mut val = (c - b'0') as u32;
+                idx += 1;
+                for _ in 0..2 {
+                    if idx < bytes.len() && matches!(bytes[idx], b'0'..=b'7') {
+                        val = (val << 3) | (bytes[idx] - b'0') as u32;
+                        idx += 1;
+                    } else {
+                        break;
+                    }
+                }
+                out.push((val & 0xFF) as u8);
+            }
+            other => {
+                out.push(other);
+                idx += 1;
+            }
+        }
+    }
+    None
+}
+
 fn claude_session_from_pid_files(home: &Path, pids: &[i32], cwd: Option<&Path>) -> Option<String> {
     let sessions_dir = home.join(".claude").join("sessions");
     for &pid in pids {
@@ -418,7 +536,9 @@ fn codex_session_from_fds(pids: &[i32]) -> Option<String> {
 
 #[cfg(target_os = "linux")]
 fn agy_session_from_fds(pids: &[i32]) -> Option<String> {
-    let mut best: Option<(SystemTime, u64, String)> = None;
+    // Prefer `presence/<uuid>.lock` (held for the currently viewed conversation even when idle
+    // or immediately after `/resume`) over `conversations/<uuid>.db`.
+    let mut best: Option<(u8, SystemTime, u64, String)> = None;
     for &pid in pids {
         let fd_dir = PathBuf::from(format!("/proc/{pid}/fd"));
         let Ok(entries) = std::fs::read_dir(fd_dir) else {
@@ -428,7 +548,7 @@ fn agy_session_from_fds(pids: &[i32]) -> Option<String> {
             let Ok(target) = std::fs::read_link(entry.path()) else {
                 continue;
             };
-            let Some(id) = agy_uuid_from_conv_path(&target) else {
+            let Some((prio, id)) = agy_uuid_from_fd_path(&target) else {
                 continue;
             };
             let mtime = std::fs::metadata(&target)
@@ -441,14 +561,16 @@ fn agy_session_from_fds(pids: &[i32]) -> Option<String> {
                 .unwrap_or(0);
             let better = match &best {
                 None => true,
-                Some((prev_t, prev_fd, _)) => (mtime, fd_num) > (*prev_t, *prev_fd),
+                Some((prev_p, prev_t, prev_fd, _)) => {
+                    (prio, mtime, fd_num) > (*prev_p, *prev_t, *prev_fd)
+                }
             };
             if better {
-                best = Some((mtime, fd_num, id));
+                best = Some((prio, mtime, fd_num, id));
             }
         }
     }
-    best.map(|(_, _, id)| id)
+    best.map(|(_, _, _, id)| id)
 }
 
 fn codex_uuid_from_rollout_path(path: &Path) -> Option<String> {
@@ -461,20 +583,20 @@ fn codex_uuid_from_rollout_path(path: &Path) -> Option<String> {
     extract_trailing_uuid(stem)
 }
 
-fn agy_uuid_from_conv_path(path: &Path) -> Option<String> {
+fn agy_uuid_from_fd_path(path: &Path) -> Option<(u8, String)> {
     let text = path.to_string_lossy();
-    if !text.contains("/.gemini/antigravity-cli/conversations/") {
-        return None;
-    }
     let name = path.file_name()?.to_str()?;
-    let stem = name
-        .strip_suffix(".db")
-        .or_else(|| name.strip_suffix(".pb"))?;
-    if is_uuid(stem) {
-        Some(stem.to_string())
-    } else {
-        None
+    if text.contains("/.gemini/antigravity-cli/presence/") {
+        let stem = name.strip_suffix(".lock")?;
+        return is_uuid(stem).then(|| (2, stem.to_string()));
     }
+    if text.contains("/.gemini/antigravity-cli/conversations/") {
+        let stem = name
+            .strip_suffix(".db")
+            .or_else(|| name.strip_suffix(".pb"))?;
+        return is_uuid(stem).then(|| (1, stem.to_string()));
+    }
+    None
 }
 
 fn extract_trailing_uuid(text: &str) -> Option<String> {
@@ -790,15 +912,22 @@ mod tests {
             Some("01a290c5-3cb2-79e1-af00-fc4a7439f39d")
         );
 
+        let agy_lock = Path::new(
+            "/home/guto/.gemini/antigravity-cli/presence/d85972dd-2f48-4e50-881d-23a932564d5b.lock",
+        );
+        assert_eq!(
+            agy_uuid_from_fd_path(agy_lock),
+            Some((2, "d85972dd-2f48-4e50-881d-23a932564d5b".to_string()))
+        );
         let agy_path = Path::new(
             "/home/guto/.gemini/antigravity-cli/conversations/8960cf1e-8962-4cd1-8a90-008886b14022.db",
         );
         assert_eq!(
-            agy_uuid_from_conv_path(agy_path).as_deref(),
-            Some("8960cf1e-8962-4cd1-8a90-008886b14022")
+            agy_uuid_from_fd_path(agy_path),
+            Some((1, "8960cf1e-8962-4cd1-8a90-008886b14022".to_string()))
         );
         assert_eq!(
-            agy_uuid_from_conv_path(Path::new("/home/guto/.gemini/antigravity-cli/conversations/8960cf1e-8962-4cd1-8a90-008886b14022.db-wal")),
+            agy_uuid_from_fd_path(Path::new("/home/guto/.gemini/antigravity-cli/conversations/8960cf1e-8962-4cd1-8a90-008886b14022.db-wal")),
             None
         );
 
@@ -814,5 +943,19 @@ mod tests {
             Some("01a290c5-3cb2-79e1-af00-fc4a7439f39d")
         );
         assert!(!is_valid_session_id("bad;rm -rf /"));
+
+        // Protobuf text format title extraction (UTF-8, octal UTF-8, escaped quotes, word boundaries).
+        assert_eq!(
+            pbtxt_string_field(
+                r#"subtitle:"ignore" title:"Criação de \"LLMs.txt\"" marked_as_unread:false"#,
+                "title"
+            )
+            .as_deref(),
+            Some("Criação de \"LLMs.txt\"")
+        );
+        assert_eq!(
+            pbtxt_string_field(r#"title:"Cria\303\247\303\243o de LLMs""#, "title").as_deref(),
+            Some("Criação de LLMs")
+        );
     }
 }

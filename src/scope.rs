@@ -16,11 +16,22 @@ pub(crate) fn enabled() -> bool {
         && Path::new("/run/systemd/system").is_dir()
 }
 
+const DEFAULT_TAB_SLICE: &str = "background.slice";
+
+fn tab_slice() -> String {
+    std::env::var("RUSTTY_TAB_SLICE")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| DEFAULT_TAB_SLICE.to_string())
+}
+
 /// The child is still blocked before exec, with no descendants.
 pub(crate) fn separate(pid: i32) -> io::Result<()> {
     let serial = NEXT_SCOPE.fetch_add(1, Ordering::Relaxed);
     let unit = format!("rustty-{}-{pid}-{serial}.scope", std::process::id());
     let pid_arg = pid.to_string();
+    let slice = tab_slice();
     let deadline = Instant::now() + TIMEOUT;
     let mut request = Command::new("busctl")
         .args([
@@ -34,10 +45,13 @@ pub(crate) fn separate(pid: i32) -> io::Result<()> {
             "ssa(sv)a(sa(sv))",
             &unit,
             "fail",
-            "2",
+            "3",
             "Description",
             "s",
             "Rustty terminal session",
+            "Slice",
+            "s",
+            &slice,
             "PIDs",
             "au",
             "1",
@@ -89,28 +103,35 @@ pub(crate) fn separate(pid: i32) -> io::Result<()> {
 /// Launches an external command inside its own transient `app.slice` systemd scope
 /// before `exec`, preventing spawned desktop apps (and their zygote/child trees)
 /// from inheriting Rustty's own scope. Always waits on the launcher child to reap it.
-pub(crate) fn launch_app(desktop_id: Option<&str>, program: &OsStr, args: &[&OsStr]) -> io::Result<ExitStatus> {
+/// When `activation_token` is present, propagates it via `XDG_ACTIVATION_TOKEN` and
+/// `DESKTOP_STARTUP_ID` so the target app receives focus immediately under Wayland/X11.
+pub(crate) fn launch_app(
+    desktop_id: Option<&str>,
+    program: &OsStr,
+    args: &[&OsStr],
+    activation_token: Option<&str>,
+) -> io::Result<ExitStatus> {
     if enabled() {
         let serial = NEXT_SCOPE.fetch_add(1, Ordering::Relaxed);
         let unit = app_unit_name(desktop_id, std::process::id(), serial);
-        match Command::new("systemd-run")
-            .args([
-                "--user",
-                "--scope",
-                "--collect",
-                "--quiet",
-                "--slice=app.slice",
-                "--description=Application launched by rustty",
-            ])
-            .arg(format!("--unit={unit}"))
-            .arg("--")
-            .arg(program)
-            .args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-        {
+        let mut cmd = Command::new("systemd-run");
+        cmd.args([
+            "--user",
+            "--scope",
+            "--collect",
+            "--quiet",
+            "--slice=app.slice",
+            "--description=Application launched by rustty",
+        ])
+        .arg(format!("--unit={unit}"))
+        .arg("--")
+        .arg(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+        apply_activation_env(&mut cmd, activation_token);
+        match cmd.spawn() {
             Ok(mut child) => return child.wait(),
             Err(err) => {
                 tracing::debug!(%err, "systemd-run unavailable; launching app directly");
@@ -118,13 +139,24 @@ pub(crate) fn launch_app(desktop_id: Option<&str>, program: &OsStr, args: &[&OsS
         }
     }
 
-    let mut child = Command::new(program)
-        .args(args)
+    let mut cmd = Command::new(program);
+    cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()?;
+        .stderr(Stdio::null());
+    apply_activation_env(&mut cmd, activation_token);
+    let mut child = cmd.spawn()?;
     child.wait()
+}
+
+fn apply_activation_env(cmd: &mut Command, token: Option<&str>) {
+    if let Some(token) = token.filter(|t| !t.is_empty()) {
+        cmd.env("XDG_ACTIVATION_TOKEN", token);
+        cmd.env("DESKTOP_STARTUP_ID", token);
+    } else {
+        cmd.env_remove("XDG_ACTIVATION_TOKEN");
+        cmd.env_remove("DESKTOP_STARTUP_ID");
+    }
 }
 
 /// Builds an XDG-compliant systemd scope name (`app-rustty-<escaped-id>-<rand>.scope`)
@@ -206,21 +238,54 @@ mod tests {
             std::process::id(),
             NEXT_SCOPE.load(Ordering::Relaxed)
         ));
-        let script = format!("cat /proc/self/cgroup > '{}'", out_path.display());
+        let script = format!(
+            "cat /proc/self/cgroup > '{0}'; printf '%s|%s' \"$XDG_ACTIVATION_TOKEN\" \"$DESKTOP_STARTUP_ID\" > '{0}.env'",
+            out_path.display()
+        );
         let status = launch_app(
             Some("google-chrome.desktop"),
             OsStr::new("sh"),
             &[OsStr::new("-c"), OsStr::new(&script)],
+            Some("tok-test-123"),
         )
         .expect("launch_app");
         let cgroup = std::fs::read_to_string(&out_path).unwrap_or_default();
+        let env_out = std::fs::read_to_string(format!("{}.env", out_path.display())).unwrap_or_default();
         let _ = std::fs::remove_file(&out_path);
+        let _ = std::fs::remove_file(format!("{}.env", out_path.display()));
 
         assert!(status.success(), "sh exited with {status}");
+        assert_eq!(env_out, "tok-test-123|tok-test-123");
         let expected_prefix = format!("/app.slice/app-rustty-google\\x2dchrome-{}x", std::process::id());
         assert!(
             cgroup.lines().any(|line| line.contains(&expected_prefix) && line.ends_with(".scope")),
             "expected child cgroup to contain {expected_prefix}*.scope, got: {cgroup:?}"
+        );
+    }
+
+    #[test]
+    fn separate_places_tab_scope_in_background_slice() {
+        if !enabled() {
+            return;
+        }
+        let mut child = Command::new("sleep")
+            .arg("5")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn sleep");
+        let pid = child.id() as i32;
+        let res = separate(pid);
+        let cgroup = std::fs::read_to_string(format!("/proc/{pid}/cgroup")).unwrap_or_default();
+        let _ = child.kill();
+        let _ = child.wait();
+        res.expect("separate");
+
+        let expected_slice = format!("/{}/rustty-{}-{pid}-", tab_slice(), std::process::id());
+        assert!(
+            cgroup.lines().any(|line| line.contains(&expected_slice) && line.ends_with(".scope")),
+            "expected child cgroup to contain {expected_slice}*.scope, got: {cgroup:?}"
         );
     }
 }

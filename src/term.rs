@@ -431,6 +431,7 @@ pub struct Term {
     clipboard_pending: Option<String>,
     cwd_pending: Option<std::path::PathBuf>,
     transcript_blocks: Arc<Vec<TranscriptBlock>>,
+    copy_blocks_enabled: bool,
     output_seen: bool,
     osc99_draft: Option<Osc99Draft>,
     /// Bumps whenever visible cells change. Idle polls compare it and skip the screen read.
@@ -495,6 +496,7 @@ impl Term {
             clipboard_pending: None,
             cwd_pending: None,
             transcript_blocks: Arc::new(Vec::new()),
+            copy_blocks_enabled: true,
             output_seen: false,
             osc99_draft: None,
             content_stamp: 0,
@@ -1106,8 +1108,10 @@ impl Term {
         out.composer = composer;
         out.voice_composer = prompt_bands.map(|(_, anchor)| anchor);
         out.voice_composer_band = prompt_bands.map(|(band, _)| band);
-        let copy_composer = composer.or(out.voice_composer_band);
-        out.copy_blocks.extend(self.detect_visible_copy_blocks(copy_composer));
+        if self.copy_blocks_enabled {
+            let copy_composer = composer.or(out.voice_composer_band);
+            out.copy_blocks.extend(self.detect_visible_copy_blocks(copy_composer));
+        }
         if title_changed {
             out.title.push_str(&self.title);
         }
@@ -1504,6 +1508,16 @@ impl Term {
         smart_unwrap(&raw_lines, false)
     }
 
+    /// Enables or disables copyable block detection (only active while an AI CLI agent owns the tab).
+    /// Returns `true` when the state changed.
+    pub fn set_copy_blocks_enabled(&mut self, enabled: bool) -> bool {
+        if self.copy_blocks_enabled == enabled {
+            return false;
+        }
+        self.copy_blocks_enabled = enabled;
+        true
+    }
+
     /// Updates the cached transcript blocks for this tab's active AI agent.
     /// Returns `true` when the list changed.
     pub fn set_transcript_blocks(&mut self, blocks: Arc<Vec<TranscriptBlock>>) -> bool {
@@ -1520,6 +1534,9 @@ impl Term {
 
     /// Detects visually delimited and transcript-matched copyable blocks on the current viewport.
     pub fn visible_copy_blocks(&mut self) -> Vec<CopyBlock> {
+        if !self.copy_blocks_enabled {
+            return Vec::new();
+        }
         self.materialize_screen();
         let copy_composer = self
             .codex_composer()
@@ -1528,7 +1545,7 @@ impl Term {
     }
 
     fn detect_visible_copy_blocks(&self, composer: Option<[u16; 4]>) -> Vec<CopyBlock> {
-        if self.suspend {
+        if self.suspend || !self.copy_blocks_enabled {
             return Vec::new();
         }
         let history = self.scrollback.len();
@@ -4875,5 +4892,33 @@ mod tests {
         let mut plain = Term::new(80, 10);
         plain.advance(b"hello world");
         assert_eq!(plain.snapshot().voice_composer, None);
+    }
+
+    #[test]
+    fn disabling_copy_blocks_suppresses_detection_and_snapshot_blocks() {
+        let mut term = Term::new(80, 12);
+        term.advance(
+            concat!(
+                "warning: method `combines_text_and_card` is never used\r\n",
+                "4498 | impl Document {\r\n",
+                "     | -------------- method in this implementation\r\n",
+                "4737 |     pub fn combines_text_and_card(&self) -> bool {\r\n",
+                "     |            ^^^^^^^^^^^^^^^^^^^^^^\r\n",
+            )
+            .as_bytes(),
+        );
+        assert!(
+            !term.visible_copy_blocks().is_empty(),
+            "expected quoted lines to be detected when copy blocks are enabled"
+        );
+
+        assert!(term.set_copy_blocks_enabled(false));
+        assert!(!term.set_copy_blocks_enabled(false));
+        assert!(term.visible_copy_blocks().is_empty());
+        assert!(term.snapshot().copy_blocks.is_empty());
+
+        assert!(term.set_copy_blocks_enabled(true));
+        assert!(!term.visible_copy_blocks().is_empty());
+        assert!(!term.snapshot().copy_blocks.is_empty());
     }
 }

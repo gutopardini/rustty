@@ -585,7 +585,9 @@ type Point = (u16, u64);
 const AUTOSCROLL_TICK: Duration = Duration::from_millis(35);
 
 /// Frame cadence for the sliding bottom edge bar while a tab is actively working.
-const STATUS_ANIM_TICK: Duration = Duration::from_millis(25);
+/// 50 ms (20 FPS) keeps the 1.35 s cosine sweep smooth on a 2 px bar while cutting
+/// full-surface Wayland/wgpu composites in half.
+const STATUS_ANIM_TICK: Duration = Duration::from_millis(50);
 /// One-way sweep duration for the indeterminate ping-pong status bar.
 const STATUS_SWEEP_SECS: f32 = 1.35;
 /// Debounce window before coalesced session checkpoints are flushed to disk.
@@ -1601,10 +1603,13 @@ impl App {
         }
         if let Some(snap) = &snap {
             if snap.title_changed && snap.title != self.tabs[active].title && !snap.title.is_empty() {
+                let prev_visible = visible_title(&self.tabs[active]);
                 self.tabs[active].title = snap.title.clone();
-                self.bar_dirty = true;
-                if self.tabs[active].label.is_none() && self.tab_edit.is_none() {
-                    self.sync_window_title();
+                if visible_title(&self.tabs[active]) != prev_visible {
+                    self.bar_dirty = true;
+                    if self.tabs[active].label.is_none() && self.tab_edit.is_none() {
+                        self.sync_window_title();
+                    }
                 }
             }
         }
@@ -5314,13 +5319,24 @@ impl ApplicationHandler<Wake> for App {
                 if !focused {
                     self.close_open_with();
                     self.close_tab_menu();
+                    self.status_anim_at = None;
                 }
-                if focused && let Some(tab) = self.tabs.get_mut(self.active) {
-                    let cleared = tab.activity.clear_attention();
-                    #[cfg(target_os = "linux")]
-                    self.notifier.dismiss(tab.id);
-                    if cleared {
-                        self.bar_dirty = true;
+                if focused {
+                    let mut needs_redraw = false;
+                    if let Some(tab) = self.tabs.get_mut(self.active) {
+                        let cleared = tab.activity.clear_attention();
+                        #[cfg(target_os = "linux")]
+                        self.notifier.dismiss(tab.id);
+                        if cleared {
+                            self.bar_dirty = true;
+                            needs_redraw = true;
+                        }
+                    }
+                    if !self.window_occluded && self.tabs.len() > 1 && self.has_ping_pong_tab() {
+                        self.status_anim_dirty = true;
+                        needs_redraw = true;
+                    }
+                    if needs_redraw {
                         self.redraw();
                     }
                 }
@@ -5692,8 +5708,9 @@ impl ApplicationHandler<Wake> for App {
                 if let Some(title) = &signals.title {
                     title_activity = Some(tabs::title_activity(title));
                     if !title.is_empty() && *title != self.tabs[index].title {
+                        let prev_visible = visible_title(&self.tabs[index]);
                         self.tabs[index].title = title.clone();
-                        title_updated = true;
+                        title_updated = visible_title(&self.tabs[index]) != prev_visible;
                     }
                 }
                 if let Some(clip) = &signals.clipboard {
@@ -5819,7 +5836,7 @@ impl ApplicationHandler<Wake> for App {
                 until = until.min(at);
             }
         }
-        if self.tab_edit.is_some() && !self.window_occluded {
+        if self.tab_edit.is_some() && self.window_focused && !self.window_occluded {
             match self.label_blink_at {
                 Some(at) if now >= at => {
                     self.label_blink_on = !self.label_blink_on;
@@ -5908,8 +5925,10 @@ impl ApplicationHandler<Wake> for App {
             }
         }
         // Drive the ping-pong bar ONLY while at least one tab is working, the tab bar is shown,
-        // and the window is visible (not occluded/minimized).
-        if !self.window_occluded && self.tabs.len() > 1 && self.has_ping_pong_tab() {
+        // and the window is focused and visible. Wayland never delivers Occluded(true), so
+        // gating on window_focused prevents 20-40 FPS invisible full-surface redraws while the
+        // user is in GNOME Overview, Alt+Tab, or another app.
+        if self.window_focused && !self.window_occluded && self.tabs.len() > 1 && self.has_ping_pong_tab() {
             match self.status_anim_at {
                 Some(at) if now >= at => {
                     let next = now + STATUS_ANIM_TICK;

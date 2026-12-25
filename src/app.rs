@@ -37,8 +37,8 @@ use crate::copy::{BlockKind, CopyBlock, TranscriptBlock, TranscriptCache};
 use crate::font::{Atlas, Face};
 use crate::gpu::{
     GlassShape, Renderer, GLASS_BAR, GLASS_BLOCK_CARD, GLASS_BUTTON, GLASS_COPY_BUTTON,
-    GLASS_DIVIDER, GLASS_DOT, GLASS_KEYCAP, GLASS_LIMITS_CARD, GLASS_LIMITS_ICON, GLASS_SHEET,
-    GLASS_TAB_HOVER, GLASS_TAB_STATUS, GLASS_TAB_STRIP, GLASS_TOOLTIP, GLASS_VOICE_BAR,
+    GLASS_DIVIDER, GLASS_DOT, GLASS_KEYCAP, GLASS_LIMITS_ICON, GLASS_SHEET,
+    GLASS_TAB_HOVER, GLASS_TAB_STATUS, GLASS_TAB_STRIP, GLASS_VOICE_BAR,
     GLASS_VOICE_BUTTON,
     GLASS_VOICE_PILL, ICON_CHECK, ICON_CLOSE, ICON_COPY, ICON_LIMITS_CRIT, ICON_LIMITS_OK,
     ICON_LIMITS_WARN, ICON_MAXIMIZE, ICON_MINIMIZE, ICON_PLUS, ICON_RESTORE,
@@ -1846,7 +1846,7 @@ impl App {
             } else {
                 None
             };
-            if let Some(dialog) = self.close_dialog.as_mut().filter(|_| self.ui.glass) {
+            if let Some(dialog) = self.close_dialog.as_mut() {
                 dialog.set_background(theme.bg.pack());
             }
             gpu.upload_dialog(&mut self.atlas, &self.face, self.close_dialog.as_ref());
@@ -2111,8 +2111,20 @@ impl App {
             && let Some(panel) = &self.panel
         {
             // The panel replaces the grid cells it covers, so its sheet goes under the grid.
-            let rect = (panel.origin_col, panel.origin_row, panel.cols, panel.rows);
-            shapes.push(sheet(rect, origin, cell, 0.0, scale, theme, tune.sheet, tune.radius));
+            let pad = (4.0 * scale) as f32;
+            let raw_x = origin.0 + f32::from(panel.origin_col) * cell.0 - pad;
+            let raw_y = origin.1 + f32::from(panel.origin_row) * cell.1 - pad;
+            let raw_r = origin.0 + f32::from(panel.origin_col + panel.cols) * cell.0 + pad;
+            let raw_b = origin.1 + f32::from(panel.origin_row + panel.rows) * cell.1 + pad;
+            let min_x = (4.0 * scale) as f32;
+            let min_y = chrome_h + (4.0 * scale) as f32;
+            let max_r = (size.width as f32 - (4.0 * scale) as f32).max(min_x + 1.0);
+            let max_b = (size.height as f32 - tab_bar_h - (4.0 * scale) as f32).max(min_y + 1.0);
+            let x = raw_x.clamp(min_x, max_r);
+            let y = raw_y.clamp(min_y, max_b);
+            let w = (raw_r.clamp(x, max_r) - x).max(1.0);
+            let h = (raw_b.clamp(y, max_b) - y).max(1.0);
+            shapes.push(modal_card([x, y, w, h], tune.radius, scale, theme, true, tune.dialog));
         }
         let overlay = shapes.len();
         if let Some(panel) = &self.panel {
@@ -2301,12 +2313,11 @@ impl App {
                 ));
             }
         }
-        if self.ui.glass
-            && let Some(dialog) = self.close_dialog.as_ref().filter(|_| self.confirm_close || self.tab_edit.is_some())
+        if let Some(dialog) = self.close_dialog.as_ref().filter(|_| self.confirm_close || self.tab_edit.is_some())
         {
             let rect = (dialog.origin_col, dialog.origin_row, dialog.cols, dialog.rows);
             let pad = (f64::from(tune.dialog_pad) * scale) as f32;
-            shapes.push(sheet(rect, origin, cell, pad, scale, theme, tune.dialog, tune.radius));
+            shapes.push(sheet(rect, origin, cell, pad, scale, theme, tune.dialog, tune.radius).lit(self.ui.glass));
             let inset = (f64::from(tune.button_inset) * scale).round() as f32;
             for (cols, rows, choice) in dialog.buttons() {
                 let x = origin.0 + f32::from(dialog.origin_col + cols.start) * cell.0 + inset;
@@ -2324,18 +2335,12 @@ impl App {
         {
             push_limits_shapes(shapes, popover, origin, cell, scale, theme, self.ui.glass, light, &tune);
         } else if let Some(rect) = tooltip_card {
-            let (card_rgb, card_alpha) = if self.ui.glass && !light {
-                (crate::color::Rgb::new(0x14, 0x17, 0x1E), tune.dialog.max(0.92))
-            } else if self.ui.glass {
-                (theme.panel, tune.dialog.max(0.94))
+            let radius = if !banner_buttons.is_empty() {
+                tune.radius
             } else {
-                (theme.panel, 1.0)
+                tune.radius.min(12.0)
             };
-            shapes.push(
-                GlassShape::new(rect[0], rect[1], rect[2], rect[3], GLASS_TOOLTIP)
-                    .with_radius(10.0 * scale as f32)
-                    .with_tint(card_rgb, card_alpha),
-            );
+            shapes.push(modal_card(rect, radius, scale, theme, self.ui.glass, tune.dialog));
             if let Some(hl) = menu_highlight_rect {
                 shapes.push(
                     GlassShape::new(hl[0], hl[1], hl[2], hl[3], GLASS_TAB_HOVER)
@@ -4605,20 +4610,8 @@ fn push_limits_shapes(
     let y = origin.1 + f32::from(popover.origin_row) * cell.1 - pad * 0.5;
     let w = f32::from(popover.cols) * cell.0 + 2.0 * pad;
     let h = f32::from(popover.rows) * cell.1 + pad;
-    let radius = if glass { 20.0 * s } else { 12.0 * s };
-    let (card_rgb, card_alpha) = if glass && !light {
-        (crate::color::Rgb::new(0x10, 0x13, 0x1B), tune.dialog.max(0.86))
-    } else if glass {
-        (theme.panel, tune.dialog.max(0.88))
-    } else {
-        (theme.panel, 1.0)
-    };
-    shapes.push(
-        GlassShape::new(x, y, w, h, GLASS_LIMITS_CARD)
-            .with_radius(radius)
-            .with_tint(card_rgb, card_alpha)
-            .lit(glass),
-    );
+    let _ = light;
+    shapes.push(modal_card([x, y, w, h], tune.radius, scale, theme, glass, tune.dialog));
 
     // Hero 3-layer icon on the left side (or header in compact layout).
     let (ic, ir, iw, ih) = popover.hero_icon;
@@ -5121,6 +5114,21 @@ fn push_glass_title_shapes(
 }
 
 /// A glass sheet behind a block of grid cells `(col, row, cols, rows)`, grown by `pad` pixels.
+/// Single unified modal/popover/menu card surface used by every overlay in Rustty.
+fn modal_card(
+    rect: [f32; 4],
+    radius: f32,
+    scale: f64,
+    theme: Theme,
+    glass: bool,
+    alpha: f32,
+) -> GlassShape {
+    GlassShape::new(rect[0], rect[1], rect[2], rect[3], GLASS_SHEET)
+        .with_radius((f64::from(radius) * scale) as f32)
+        .with_tint(theme.panel, if glass { alpha } else { 1.0 })
+        .lit(glass)
+}
+
 fn sheet(
     rect: (u16, u16, u16, u16),
     origin: (f32, f32),
@@ -5135,9 +5143,7 @@ fn sheet(
     let y = origin.1 + f32::from(rect.1) * cell.1 - pad;
     let w = f32::from(rect.2) * cell.0 + 2.0 * pad;
     let h = f32::from(rect.3) * cell.1 + 2.0 * pad;
-    GlassShape::new(x, y, w, h, GLASS_SHEET)
-        .with_radius((f64::from(radius) * scale) as f32)
-        .with_tint(theme.panel, alpha)
+    modal_card([x, y, w, h], radius, scale, theme, true, alpha)
 }
 
 /// Transparent key outlines over the shortcut map. The fill stays clear, so glass mode
@@ -6324,6 +6330,36 @@ mod tests {
         assert_eq!(shape.rect[2], f32::from(dialog.cols) * 10.0 + 16.0);
         assert_eq!(shape.radius, 14.0);
         assert!((shape.tint[3] - 0.94).abs() < 1e-6);
+    }
+
+    #[test]
+    fn all_modals_share_unified_sheet_style_and_theme_tint() {
+        let theme = crate::color::theme(crate::color::theme_index("sea"));
+        let tune = crate::settings::GlassTune::default();
+
+        // 1. Close/rename dialog sheet
+        let dialog_shape = super::sheet((10, 4, 40, 8), (0.0, 0.0), (10.0, 20.0), 8.0, 1.0, theme, tune.dialog, tune.radius);
+        // 2. Settings / menu / restore banner card
+        let menu_shape = super::modal_card([20.0, 30.0, 320.0, 180.0], tune.radius, 1.0, theme, true, tune.dialog);
+        // 3. AI Limits popover card
+        let snap = crate::limits::Snapshot::default();
+        let pop = crate::limits::render_popover(100, 36, theme, &snap, None, None, false, None).expect("popover");
+        let mut limits_shapes = Vec::new();
+        super::push_limits_shapes(&mut limits_shapes, &pop, (0.0, 0.0), (10.0, 20.0), 1.0, theme, true, false, &tune);
+        let limits_card = limits_shapes[0];
+
+        for shape in [dialog_shape, menu_shape, limits_card] {
+            assert_eq!(shape.kind, GLASS_SHEET);
+            assert_eq!(shape.radius, tune.radius);
+            assert_eq!(shape.tint, dialog_shape.tint);
+            assert!(shape.lit > 0.5);
+        }
+
+        // Opaque mode stays opaque (alpha 1.0) with glass sheen off (lit == 0.0).
+        let opaque_card = super::modal_card([20.0, 30.0, 320.0, 180.0], tune.radius, 1.0, theme, false, tune.dialog);
+        assert_eq!(opaque_card.kind, GLASS_SHEET);
+        assert!((opaque_card.tint[3] - 1.0).abs() < 1e-6);
+        assert_eq!(opaque_card.lit, 0.0);
     }
 
     #[test]

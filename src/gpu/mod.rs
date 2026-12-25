@@ -596,7 +596,7 @@ impl Renderer {
             dialog.cols,
             dialog.rows,
             &dialog.cells,
-            self.glass.is_some(),
+            true,
         );
     }
 

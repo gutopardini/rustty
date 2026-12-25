@@ -815,15 +815,29 @@ fn fs(in: VsOut) -> @location(0) vec4<f32> {
     }
 
     if (shape.kind == SHEET) {
-        // A dialog: a wide soft shadow and a tinted body, a little clearer toward the bottom.
+        // Unified modal/popover surface: elevated drop shadow, themed body, subtle frost
+        // sheen in glass mode, and a crisp hairline rim in both glass and opaque modes.
+        let glass_on = shape.lit > 0.5;
         let spread = max(look.sheet_spread * s, 0.001);
         let d_drop = sd_round(p - vec2<f32>(0.0, look.sheet_y * s), center, half, r);
-        let drop = (1.0 - smoothstep(-0.3 * spread, spread, d_drop)) * look.sheet_shadow;
+        let drop_strength = select(look.sheet_shadow * 0.85, look.sheet_shadow, glass_on);
+        let drop = (1.0 - smoothstep(-0.3 * spread, spread, d_drop)) * drop_strength;
         var sheet = vec4<f32>(0.0, 0.0, 0.0, drop * (1.0 - cover));
-        let body = vec4<f32>(shape.tint.rgb * shape.tint.a, shape.tint.a) * cover;
+        let body_a = select(1.0, shape.tint.a, glass_on);
+        let body = vec4<f32>(shape.tint.rgb * body_a, body_a) * cover;
         sheet = over(body, sheet);
-        let frost = mix(look.frost_top, look.frost_bottom, t) * cover;
-        return over(vec4<f32>(frost), sheet);
+        if (glass_on) {
+            let frost = mix(look.frost_top, look.frost_bottom, t) * cover;
+            sheet = over(vec4<f32>(frost), sheet);
+        }
+        let border_tint = select(vec3<f32>(1.0), vec3<f32>(0.0), light);
+        let rim_a = select(
+            select(0.16, 0.18, light),
+            mix(select(0.24, 0.20, light), select(0.13, 0.14, light), smoothstep(0.0, 0.45, t)),
+            glass_on,
+        );
+        let rim = (1.0 - smoothstep(0.0, 1.15 * s, abs(d))) * rim_a;
+        return over(vec4<f32>(border_tint * rim, rim), sheet);
     }
 
     // Drop shadow under the capsule and the buttons.

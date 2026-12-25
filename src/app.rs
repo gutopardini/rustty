@@ -2631,6 +2631,18 @@ impl App {
                 self.redraw();
                 self.open_target(&state.target);
             }
+            MenuAction::OpenContainingFolder => {
+                let Some(state) = self.open_with.take() else {
+                    return;
+                };
+                self.open_with_menu = None;
+                self.open_with_layout = None;
+                self.open_with_dirty = true;
+                self.redraw();
+                if let Some(folder) = state.containing_folder() {
+                    self.open_containing_folder(&state.target, folder);
+                }
+            }
             MenuAction::CopyTarget => {
                 let Some(state) = self.open_with.take() else {
                     return;
@@ -4486,6 +4498,25 @@ impl App {
             .spawn()
         {
             tracing::warn!(%err, "failed to open link");
+        }
+    }
+
+    fn open_containing_folder(&mut self, target: &str, folder: PathBuf) {
+        if target.contains(['\n', '\r', '\0']) {
+            return;
+        }
+        let target = target.to_string();
+        #[cfg(target_os = "linux")]
+        let activation_token = self.request_activation_token(None);
+        #[cfg(not(target_os = "linux"))]
+        let activation_token: Option<String> = None;
+        if let Err(err) = std::thread::Builder::new()
+            .name("rustty-launch".into())
+            .spawn(move || {
+                openwith::open_containing_folder(&target, &folder, activation_token.as_deref());
+            })
+        {
+            tracing::warn!(%err, "failed to spawn launcher thread");
         }
     }
 }

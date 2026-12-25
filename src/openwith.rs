@@ -54,6 +54,8 @@ pub enum MenuAction {
     OpenDefault,
     /// Toggle whether picking an app also updates the per-MIME default.
     ToggleDefault,
+    /// Open the folder containing the target file (revealing the file when supported).
+    OpenContainingFolder,
     /// Copy the resolved path or URL to the clipboard.
     CopyTarget,
 }
@@ -87,31 +89,65 @@ impl OpenWithState {
         }
     }
 
+    /// Returns the parent directory when `target` is a local file (not a URL or directory).
+    pub fn containing_folder(&self) -> Option<PathBuf> {
+        if self.is_url || self.mime == "inode/directory" {
+            return None;
+        }
+        let path = Path::new(&self.target);
+        if path.is_dir() {
+            return None;
+        }
+        path.parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+    }
+
     pub fn action_count(&self) -> usize {
         let app_rows = self.apps.len().max(1);
         let default_toggle = usize::from(!self.apps.is_empty());
-        app_rows + default_toggle + 1 // + CopyTarget
+        let open_folder = usize::from(self.containing_folder().is_some());
+        app_rows + default_toggle + open_folder + 1 // + CopyTarget
     }
 
     pub fn action_at(&self, index: usize) -> Option<MenuAction> {
+        let has_folder = self.containing_folder().is_some();
         let app_rows = self.apps.len();
         if app_rows > 0 {
             if index < app_rows {
                 return Some(MenuAction::OpenApp(index));
             }
-            if index == app_rows {
+            let mut cursor = app_rows;
+            if index == cursor {
                 return Some(MenuAction::ToggleDefault);
             }
-            if index == app_rows + 1 {
+            cursor += 1;
+            if has_folder {
+                if index == cursor {
+                    return Some(MenuAction::OpenContainingFolder);
+                }
+                cursor += 1;
+            }
+            if index == cursor {
                 return Some(MenuAction::CopyTarget);
             }
             None
         } else {
-            match index {
-                0 => Some(MenuAction::OpenDefault),
-                1 => Some(MenuAction::CopyTarget),
-                _ => None,
+            let mut cursor = 0;
+            if index == cursor {
+                return Some(MenuAction::OpenDefault);
             }
+            cursor += 1;
+            if has_folder {
+                if index == cursor {
+                    return Some(MenuAction::OpenContainingFolder);
+                }
+                cursor += 1;
+            }
+            if index == cursor {
+                return Some(MenuAction::CopyTarget);
+            }
+            None
         }
     }
 
@@ -147,11 +183,14 @@ impl ContextMenu {
         } else {
             format!("[ ] Always use for {}", state.mime)
         };
+        let has_folder = state.containing_folder().is_some();
+        let folder_line = "Open containing folder";
         let copy_line = if state.is_url { "Copy link" } else { "Copy path" };
 
         let mut longest = text_width(&header_line)
             .max(text_width(&mime_line))
             .max(text_width(&default_line))
+            .max(if has_folder { text_width(folder_line) } else { 0 })
             .max(text_width(copy_line))
             + 4;
         for app in &state.apps {
@@ -193,21 +232,33 @@ impl ContextMenu {
 
         rows_spec.push(RowKind::Divider);
 
+        let mut next_idx = state.apps.len().max(1);
         if !state.apps.is_empty() {
-            let idx = state.apps.len();
             let row = rows_spec.len() as u16;
             row_actions.push((row, MenuAction::ToggleDefault));
             rows_spec.push(RowKind::Toggle {
-                index: idx,
+                index: next_idx,
                 checked: state.set_default,
                 label: format!("Always use for {}", state.mime),
             });
+            next_idx += 1;
         }
-        let copy_idx = if state.apps.is_empty() { 1 } else { state.apps.len() + 1 };
+        if has_folder {
+            let row = rows_spec.len() as u16;
+            row_actions.push((row, MenuAction::OpenContainingFolder));
+            rows_spec.push(RowKind::Action {
+                index: next_idx,
+                prefix: "  ",
+                label: folder_line.to_string(),
+                tag: None,
+                accent_prefix: false,
+            });
+            next_idx += 1;
+        }
         let copy_row = rows_spec.len() as u16;
         row_actions.push((copy_row, MenuAction::CopyTarget));
         rows_spec.push(RowKind::Action {
-            index: copy_idx,
+            index: next_idx,
             prefix: "  ",
             label: copy_line.to_string(),
             tag: None,
@@ -597,6 +648,91 @@ pub fn launch_app(app: &AppEntry, target: &str, _activation_token: Option<&str>)
         .spawn()
     {
         tracing::warn!(%err, app = %app.desktop_id, "failed to launch app");
+    }
+}
+
+/// Reveals `target` inside its containing folder using `org.freedesktop.FileManager1.ShowItems`
+/// when available, falling back to opening `folder` with the desktop's default directory handler.
+#[cfg(target_os = "linux")]
+pub fn open_containing_folder(target: &str, folder: &Path, activation_token: Option<&str>) {
+    if target.contains(['\n', '\r', '\0']) {
+        return;
+    }
+    if show_in_file_manager(target, activation_token) {
+        return;
+    }
+    let folder_str = folder.to_string_lossy();
+    if folder_str.contains(['\n', '\r', '\0']) {
+        return;
+    }
+    let desktop_id = default_desktop_id(&folder_str);
+    if let Some(id) = desktop_id.as_deref()
+        && is_dbus_activatable(id)
+        && launch_dbus_activatable(id, &folder_str, activation_token)
+    {
+        return;
+    }
+    match crate::scope::launch_app(
+        desktop_id.as_deref(),
+        OsStr::new("xdg-open"),
+        &[folder.as_os_str()],
+        activation_token,
+    ) {
+        Ok(status) if status.success() => {}
+        Ok(status) => tracing::warn!(%status, "containing folder did not open"),
+        Err(err) => tracing::warn!(%err, "containing folder did not open"),
+    }
+}
+
+/// Asks the desktop file manager (`org.freedesktop.FileManager1`) to open the folder
+/// containing `target` and select the file.
+#[cfg(target_os = "linux")]
+pub fn show_in_file_manager(target: &str, activation_token: Option<&str>) -> bool {
+    let uri = target_to_uri(target);
+    let Ok(conn) = zbus::blocking::Connection::session() else {
+        return false;
+    };
+    let startup_id = activation_token.unwrap_or("");
+    match conn.call_method(
+        Some("org.freedesktop.FileManager1"),
+        "/org/freedesktop/FileManager1",
+        Some("org.freedesktop.FileManager1"),
+        "ShowItems",
+        &(&[uri.as_str()][..], startup_id),
+    ) {
+        Ok(_) => true,
+        Err(err) => {
+            tracing::debug!(%err, "FileManager1.ShowItems failed; falling back to folder open");
+            false
+        }
+    }
+}
+
+/// Reveals `target` in Finder (`open -R`), falling back to opening `folder`.
+#[cfg(target_os = "macos")]
+pub fn open_containing_folder(target: &str, folder: &Path, _activation_token: Option<&str>) {
+    if target.contains(['\n', '\r', '\0']) {
+        return;
+    }
+    if Command::new("/usr/bin/open")
+        .arg("-R")
+        .arg(target)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+    {
+        return;
+    }
+    if let Err(err) = Command::new("/usr/bin/open")
+        .arg(folder)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        tracing::warn!(%err, "failed to open containing folder");
     }
 }
 
@@ -1008,12 +1144,79 @@ MimeType=text/plain;text/markdown;
             selected: Some(1),
         };
         let menu = ContextMenu::render(&state, crate::color::theme(0), 60);
-        assert_eq!(menu.row_actions.len(), 4); // 2 apps + toggle + copy
+        assert_eq!(state.containing_folder(), Some(PathBuf::from("/home/user")));
+        assert_eq!(state.action_count(), 5);
+        assert_eq!(menu.row_actions.len(), 5); // 2 apps + toggle + containing folder + copy
         assert_eq!(menu.row_actions[0].1, MenuAction::OpenApp(0));
         assert_eq!(menu.row_actions[1].1, MenuAction::OpenApp(1));
         assert_eq!(menu.row_actions[2].1, MenuAction::ToggleDefault);
-        assert_eq!(menu.row_actions[3].1, MenuAction::CopyTarget);
+        assert_eq!(menu.row_actions[3].1, MenuAction::OpenContainingFolder);
+        assert_eq!(menu.row_actions[4].1, MenuAction::CopyTarget);
+        for (idx, (_, action)) in menu.row_actions.iter().enumerate() {
+            assert_eq!(state.action_at(idx), Some(*action));
+        }
         assert_eq!(menu.highlight_row, Some(menu.row_actions[1].0));
+    }
+
+    #[test]
+    fn offers_open_containing_folder_for_files_without_apps_but_not_urls_or_dirs() {
+        let file_no_apps = OpenWithState {
+            target: "/home/user/mystery.bin".into(),
+            is_url: false,
+            mime: "application/octet-stream".into(),
+            apps: Vec::new(),
+            set_default: false,
+            anchor_px: (0.0, 0.0),
+            selected: Some(1),
+        };
+        let menu = ContextMenu::render(&file_no_apps, crate::color::theme(0), 60);
+        assert_eq!(file_no_apps.action_count(), 3);
+        assert_eq!(
+            menu.row_actions.iter().map(|(_, a)| *a).collect::<Vec<_>>(),
+            vec![
+                MenuAction::OpenDefault,
+                MenuAction::OpenContainingFolder,
+                MenuAction::CopyTarget,
+            ]
+        );
+        for (idx, (_, action)) in menu.row_actions.iter().enumerate() {
+            assert_eq!(file_no_apps.action_at(idx), Some(*action));
+        }
+        assert_eq!(menu.highlight_row, Some(menu.row_actions[1].0));
+
+        let url_state = OpenWithState {
+            target: "https://example.com/docs/page.html".into(),
+            is_url: true,
+            mime: "x-scheme-handler/https".into(),
+            apps: Vec::new(),
+            set_default: false,
+            anchor_px: (0.0, 0.0),
+            selected: Some(0),
+        };
+        assert_eq!(url_state.containing_folder(), None);
+        assert_eq!(url_state.action_count(), 2);
+        let url_menu = ContextMenu::render(&url_state, crate::color::theme(0), 60);
+        assert_eq!(
+            url_menu.row_actions.iter().map(|(_, a)| *a).collect::<Vec<_>>(),
+            vec![MenuAction::OpenDefault, MenuAction::CopyTarget]
+        );
+
+        let dir_state = OpenWithState {
+            target: "/home/user/projects".into(),
+            is_url: false,
+            mime: "inode/directory".into(),
+            apps: Vec::new(),
+            set_default: false,
+            anchor_px: (0.0, 0.0),
+            selected: Some(0),
+        };
+        assert_eq!(dir_state.containing_folder(), None);
+        assert_eq!(dir_state.action_count(), 2);
+        let dir_menu = ContextMenu::render(&dir_state, crate::color::theme(0), 60);
+        assert_eq!(
+            dir_menu.row_actions.iter().map(|(_, a)| *a).collect::<Vec<_>>(),
+            vec![MenuAction::OpenDefault, MenuAction::CopyTarget]
+        );
     }
 
     #[cfg(target_os = "linux")]

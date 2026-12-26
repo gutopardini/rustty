@@ -813,6 +813,26 @@ fn installed_mask(home: &Path, dirs: &[PathBuf]) -> u8 {
     mask
 }
 
+/// Returns the built-in AI CLIs currently installed on this machine in display order.
+pub fn installed_agents() -> Vec<Agent> {
+    let Some(home) = home_dir() else {
+        return Vec::new();
+    };
+    let dirs = cli_search_dirs(&home);
+    let ordered = [
+        Agent::Claude,
+        Agent::Codex,
+        Agent::Antigravity,
+        Agent::Cursor,
+        Agent::Grok,
+        Agent::Kiro,
+    ];
+    ordered
+        .into_iter()
+        .filter(|&agent| cli_installed_in(&home, &dirs, agent))
+        .collect()
+}
+
 /// Drops entries tied to a known AI CLI that is no longer installed, while keeping
 /// custom user entries without an associated built-in agent.
 fn retain_installed_entries(entries: &mut Vec<Entry>, installed: u8) {

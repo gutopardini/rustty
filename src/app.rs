@@ -41,7 +41,7 @@ use crate::gpu::{
     GLASS_TAB_HOVER, GLASS_TAB_STATUS, GLASS_TAB_STRIP, GLASS_VOICE_BAR,
     GLASS_VOICE_BUTTON,
     GLASS_VOICE_PILL, ICON_CHECK, ICON_CLOSE, ICON_COPY, ICON_LIMITS_CRIT, ICON_LIMITS_OK,
-    ICON_LIMITS_WARN, ICON_MAXIMIZE, ICON_MINIMIZE, ICON_PLUS, ICON_RESTORE,
+    ICON_LIMITS_WARN, ICON_MAXIMIZE, ICON_MINIMIZE, ICON_PHONE, ICON_PLUS, ICON_RESTORE,
 };
 use crate::input::{self, Input};
 use crate::limits::{self, Health as LimitsHealth, Popover, PopoverHit};
@@ -50,6 +50,10 @@ use crate::notify::Notifier;
 use crate::npu::{Indexer, Scheduler};
 use crate::openwith::{self, ContextMenu, MenuAction, OpenWithState};
 use crate::pty::Pty;
+use crate::remote::{
+    self, RemoteAvailableAgent, RemoteCommand, RemoteHub, RemoteLimitInfo, RemoteServer,
+    RemoteStateSnapshot, RemoteTabInfo,
+};
 use crate::session::{
     self, BannerAction, BootRecovery, ClosedStack, ClosedTab, RenderedBanner, RenderedTabMenu,
     RestoreBanner, RestoreMode, SessionSnapshot, SessionStore, TabEntry, TabMenuAction,
@@ -74,6 +78,7 @@ enum Wake {
     OpenWith(OpenWithState),
     #[cfg(target_os = "linux")]
     DroppedFiles(Vec<PathBuf>),
+    Remote(RemoteCommand),
     Poll(PollResult),
 }
 
@@ -259,6 +264,7 @@ impl Session {
         cols: u16,
         rows: u16,
         indexer: Indexer,
+        remote: Arc<RemoteHub>,
         proxy: EventLoopProxy<Wake>,
         cwd: Option<&std::path::Path>,
     ) -> std::io::Result<Self> {
@@ -266,6 +272,7 @@ impl Session {
         let mut term = Term::new(cols, rows);
         term.set_copy_blocks_enabled(false);
         let term = Arc::new(Mutex::new(term));
+        remote.register_tab(id, Arc::clone(&pty), Arc::clone(&term));
         let reader_fd = pty.reader_fd()?;
         let term_reader = Arc::clone(&term);
         let pty_writer = Arc::clone(&pty);
@@ -277,7 +284,7 @@ impl Session {
         let published = Arc::clone(&frames);
         let reader = std::thread::Builder::new()
             .name("rustty-pty".into())
-            .spawn(move || pty_loop(id, reader_fd, term_reader, pty_writer, indexer, proxy, pending, shown, published))
+            .spawn(move || pty_loop(id, reader_fd, term_reader, pty_writer, indexer, remote, proxy, pending, shown, published))
             .map_err(std::io::Error::other)?;
         Ok(Self {
             pty,
@@ -393,6 +400,7 @@ fn pty_loop(
     term: Arc<Mutex<Term>>,
     pty: Arc<Pty>,
     indexer: Indexer,
+    remote: Arc<RemoteHub>,
     proxy: EventLoopProxy<Wake>,
     frame_pending: Arc<AtomicBool>,
     visible: Arc<AtomicBool>,
@@ -479,6 +487,7 @@ fn pty_loop(
             let draw = visible.load(Ordering::Relaxed) && publish_frame(&mut term, &frames);
             (records, replies, signals, draw)
         };
+        remote.notify_tab_output(id);
         indexer.index_records(records);
         if !replies.is_empty() {
             let _ = pty.write_all(&replies);
@@ -621,6 +630,8 @@ struct App {
     /// Background D-Bus notification sender and click listener.
     #[cfg(target_os = "linux")]
     notifier: Notifier,
+    /// Embedded Mobile PWA server (Tailscale HTTPS + WebSocket + Web Push).
+    remote: RemoteServer,
     /// True while this window has desktop focus.
     window_focused: bool,
     /// True while the compositor reports the window as completely occluded/hidden.
@@ -674,10 +685,13 @@ struct App {
     last_title_click: Option<Instant>,
     settings_hot: bool,
     limits_hot: bool,
+    mobile_hot: bool,
     limits_open: bool,
     limits_dirty: bool,
     limits_loading: bool,
     limits_selected: Option<usize>,
+    /// Cached installed AI CLI agents exposed to the Mobile PWA launcher.
+    available_agents: Vec<Agent>,
     limits_snap: limits::Snapshot,
     limits_popover: Option<Popover>,
     limits_fingerprint: limits::Fingerprint,
@@ -728,6 +742,11 @@ struct App {
     /// The shortcut map, and how far that list is scrolled.
     keys_page: bool,
     keys_scroll: u16,
+    /// The Mobile PWA pairing/QR wizard inside the popover layer.
+    mobile_page: bool,
+    mobile_from_topbar: bool,
+    mobile_qr_mode: remote::MobileQrMode,
+    mobile_copied_until: Option<Instant>,
     desktop: TitlebarPrefs,
     cursor: Option<(f64, f64)>,
     wheel_frac: f32,
@@ -945,6 +964,7 @@ impl App {
             cols,
             rows,
             self.npu.indexer(),
+            self.remote.hub(),
             self.proxy.clone(),
             resolved.as_deref(),
         )?;
@@ -979,6 +999,7 @@ impl App {
         }
         self.focus_tab(insert_at);
         self.mark_session_dirty();
+        self.sync_remote_state();
         Ok(())
     }
 
@@ -1294,6 +1315,7 @@ impl App {
         }
         #[cfg(target_os = "linux")]
         self.notifier.dismiss(self.tabs[index].id);
+        self.remote.hub().unregister_tab(self.tabs[index].id);
         if self.tab_edit.as_ref().is_some_and(|edit| edit.index == index) {
             self.tab_edit = None;
             self.label_blink_at = None;
@@ -1325,12 +1347,9 @@ impl App {
         let active = self.active;
         self.focus_tab(active);
         self.mark_session_dirty();
+        self.sync_remote_state();
     }
 
-    #[cfg(target_os = "macos")]
-    fn emit_tab_alert(&self, _index: usize, _alert: &activity::Alert) {}
-
-    #[cfg(target_os = "linux")]
     fn emit_tab_alert(&self, index: usize, alert: &activity::Alert) {
         let Some(tab) = self.tabs.get(index) else {
             return;
@@ -1341,7 +1360,78 @@ impl App {
             tab.agent,
             alert,
         );
-        self.notifier.notify(tab.id, summary, body);
+        #[cfg(target_os = "linux")]
+        self.notifier.notify(tab.id, summary.clone(), body.clone());
+        self.remote.hub().notify_alert(tab.id, summary, body);
+    }
+
+    fn sync_remote_state(&self) {
+        if !self.remote.is_running() {
+            return;
+        }
+        let tabs: Vec<RemoteTabInfo> = self
+            .tabs
+            .iter()
+            .enumerate()
+            .map(|(index, tab)| {
+                let (status, progress) = match tab.activity.status() {
+                    TabStatus::Idle => ("idle", None),
+                    TabStatus::Working { progress } => ("working", progress),
+                    TabStatus::Attention => ("attention", None),
+                };
+                let agent_color = tab.agent.map(|a| {
+                    let c = a.color();
+                    format!("#{:02x}{:02x}{:02x}", c.r, c.g, c.b)
+                });
+                RemoteTabInfo {
+                    id: tab.id,
+                    index,
+                    title: visible_title(tab),
+                    agent: tab.agent.map(|a| a.name().to_string()),
+                    agent_color,
+                    cwd: tab.cwd.as_ref().map(|p| p.display().to_string()),
+                    status: status.to_string(),
+                    progress,
+                    active: index == self.active,
+                }
+            })
+            .collect();
+        let limits: Vec<RemoteLimitInfo> = self
+            .limits_snap
+            .entries
+            .iter()
+            .map(|e| RemoteLimitInfo {
+                id: e.id.clone(),
+                label: e.label.clone(),
+                percent: e.percent,
+                color: format!("#{:02x}{:02x}{:02x}", e.color.r, e.color.g, e.color.b),
+                hint: e.hint.clone(),
+                sub_percent: e.sub.as_ref().map(|s| s.percent),
+                sub_label: e.sub.as_ref().map(|s| s.label.clone()),
+                agent: e.agent.map(|a| a.name().to_string()),
+            })
+            .collect();
+        let available_agents: Vec<RemoteAvailableAgent> = self
+            .available_agents
+            .iter()
+            .map(|&a| {
+                let c = a.color();
+                RemoteAvailableAgent {
+                    id: remote::agent_id(a).to_string(),
+                    label: a.name().to_string(),
+                    color: format!("#{:02x}{:02x}{:02x}", c.r, c.g, c.b),
+                }
+            })
+            .collect();
+        let host = self.remote.hub().state_snapshot().host;
+        self.remote.hub().update_state(RemoteStateSnapshot {
+            host,
+            tabs,
+            limits,
+            available_agents,
+            vapid_public_key: String::new(),
+            push_subscribers: 0,
+        });
     }
 
     fn has_ping_pong_tab(&self) -> bool {
@@ -1531,6 +1621,7 @@ impl App {
             if changed {
                 self.bar_dirty = true;
                 self.status_anim_dirty = true;
+                self.sync_remote_state();
             }
             if active_blocks_updated {
                 self.blocks_dirty = true;
@@ -1748,6 +1839,7 @@ impl App {
                     &self.desktop.buttons,
                     true,
                     self.ui.limits,
+                    true,
                     self.ui.glass,
                 );
             }
@@ -1757,7 +1849,7 @@ impl App {
                 let inset = ((crate::macos::window_drag::CONTROLS_INSET * window.scale_factor()).ceil() as u32)
                     .div_ceil(cell_w) as u16;
                 self.title_bar = titlebar::render_macos(
-                    &caption, tab.agent, cols, theme, self.ui.limits, self.ui.glass, inset,
+                    &caption, tab.agent, cols, theme, self.ui.limits, true, self.ui.glass, inset,
                 );
                 if let Some(drag) = &self.title_drag {
                     drag.update(macos_title_drag_region(
@@ -1781,6 +1873,33 @@ impl App {
                 scroll: self.glass_scroll,
             });
             let keys = self.keys_page.then_some(self.keys_scroll);
+            let mobile_status = self.mobile_page.then(|| self.remote.status());
+            let mobile_qr = if mobile_status
+                .as_ref()
+                .is_some_and(|s| matches!(s.step, remote::WizardStep::Ready))
+            {
+                self.remote
+                    .qr_for_mode(self.mobile_qr_mode)
+                    .map(|(w, h, c)| (w, h, c))
+            } else {
+                None
+            };
+            let mobile_copied = self
+                .mobile_copied_until
+                .is_some_and(|until| Instant::now() < until);
+            let mobile = mobile_status.as_ref().map(|status| settings::MobilePage {
+                step: &status.step,
+                show_back: !self.mobile_from_topbar,
+                polling_enable: status.polling_enable,
+                qr_mode: self.mobile_qr_mode,
+                mobile_peers_total: status.mobile_peers_total,
+                mobile_peers_online: status.mobile_peers_online,
+                mode_label: &status.mode_label,
+                base_url: &status.base_url,
+                push_subscribers: status.push_subscribers,
+                copied: mobile_copied,
+                qr: mobile_qr,
+            });
             self.panel = settings::render_panel(
                 self.grid_cols,
                 self.grid_rows,
@@ -1791,12 +1910,18 @@ impl App {
                 self.ui.glass,
                 self.ui.limits,
                 self.ui.restore,
+                self.ui.remote,
                 page,
                 keys,
+                mobile,
             );
             if let Some(panel) = self.panel.as_mut().filter(|_| self.ui.glass) {
+                let panel_bg = theme.panel.pack();
+                let term_bg = theme.bg.pack();
                 for cell in &mut panel.cells {
-                    cell.bg = theme.bg.pack();
+                    if cell.bg == panel_bg {
+                        cell.bg = term_bg;
+                    }
                 }
             }
             if let Some(panel) = &self.panel {
@@ -2090,6 +2215,16 @@ impl App {
         shapes.push(GlassShape::new(0.0, chrome_h - scale as f32, size.width as f32, scale as f32, GLASS_DIVIDER));
         // Metal's opaque title strip covers shapes in the pass below the glyphs.
         let glass_title_on_top = cfg!(target_os = "macos") && !gpu.supports_glass();
+        let mobile_tint = if self.remote.is_running() {
+            let st = self.remote.status();
+            if st.mode_label == "Tailscale HTTPS" {
+                Some(crate::color::Rgb::new(0x34, 0xD3, 0x99))
+            } else {
+                Some(crate::color::Rgb::new(0xF0, 0xA7, 0x7D))
+            }
+        } else {
+            None
+        };
         let push_glass_title = |shapes: &mut Vec<GlassShape>| {
             push_glass_title_shapes(
                 shapes,
@@ -2097,8 +2232,10 @@ impl App {
                 scrollbar.top,
                 self.face.cell_w().max(1),
                 scale,
-                self.settings_hot || self.ui.open,
+                self.settings_hot || (self.ui.open && !self.mobile_from_topbar),
                 self.limits_hot || self.limits_open,
+                self.mobile_hot || (self.ui.open && self.mobile_page),
+                mobile_tint,
                 limits_health,
                 window.is_maximized(),
                 &tune,
@@ -2288,8 +2425,20 @@ impl App {
         if self.ui.glass && glass_title_on_top {
             push_glass_title(shapes);
         } else if !self.ui.glass {
-            // In opaque mode, draw both the AI limits layers and settings gear as matched,
+            // In opaque mode, draw the mobile, AI limits, and settings icons as matched,
             // centered vector icons on top of the title bar with the same optical size.
+            if !self.title_bar.mobile.is_empty() {
+                let tint = mobile_tint.unwrap_or(theme.fg);
+                shapes.push(opaque_title_icon(
+                    &self.title_bar.mobile,
+                    scrollbar.top,
+                    self.face.cell_w().max(1),
+                    scale,
+                    self.mobile_hot || (self.ui.open && self.mobile_page),
+                    ICON_PHONE,
+                    Some((tint, 0.88)),
+                ));
+            }
             if !self.title_bar.limits.is_empty() {
                 shapes.push(opaque_title_icon(
                     &self.title_bar.limits,
@@ -2371,12 +2520,45 @@ impl App {
     fn toggle_settings(&mut self) {
         self.close_open_with();
         self.close_tab_menu();
+        if self.ui.open && self.mobile_from_topbar {
+            // Switch smoothly from the top-bar Mobile popover into Appearance.
+            self.mobile_page = false;
+            self.mobile_from_topbar = false;
+            self.glass_page = false;
+            self.keys_page = false;
+            self.panel_dirty = true;
+            self.bar_dirty = true;
+            self.redraw();
+            return;
+        }
         self.ui.open = !self.ui.open;
         if !self.ui.open {
             self.close_settings();
             return;
         }
         self.close_limits();
+        self.panel_dirty = true;
+        self.bar_dirty = true;
+        self.redraw();
+    }
+
+    fn toggle_mobile(&mut self) {
+        self.close_open_with();
+        self.close_tab_menu();
+        if self.ui.open && self.mobile_page && self.mobile_from_topbar {
+            self.close_settings();
+            return;
+        }
+        self.close_limits();
+        self.ui.open = true;
+        self.glass_page = false;
+        self.keys_page = false;
+        self.mobile_page = true;
+        self.mobile_from_topbar = true;
+        self.mobile_qr_mode = remote::MobileQrMode::Pair;
+        self.available_agents = limits::installed_agents();
+        self.sync_remote_state();
+        self.remote.refresh_peers();
         self.panel_dirty = true;
         self.bar_dirty = true;
         self.redraw();
@@ -2749,6 +2931,69 @@ impl App {
         self.redraw();
     }
 
+    fn toggle_remote(&mut self) {
+        self.ui.remote = !self.ui.remote;
+        if self.ui.remote {
+            if let Err(err) = self.remote.start(self.ui.remote_port) {
+                tracing::warn!(%err, "failed to start Mobile PWA server");
+                self.ui.remote = false;
+            } else {
+                self.sync_remote_state();
+                // Jump straight into the guided setup wizard when enabled.
+                self.mobile_page = true;
+            }
+        } else {
+            self.mobile_page = false;
+            self.remote.stop();
+        }
+        self.panel_dirty = true;
+        self.ui.save();
+        self.redraw();
+    }
+
+    fn on_remote_command(&mut self, cmd: RemoteCommand) {
+        match cmd {
+            RemoteCommand::OpenTab { agent, cwd } => {
+                let index = self.tabs.len();
+                let launch_cmd = agent.map(|a| remote::agent_launch_command(a).to_string());
+                if let Err(err) = self.open_tab_at(index, cwd, None, None, agent, None, launch_cmd) {
+                    tracing::warn!(%err, "remote open tab failed");
+                }
+            }
+            RemoteCommand::CloseTab { tab_id } => {
+                if self.tabs.len() > 1
+                    && let Some(index) = self.tabs.iter().position(|t| t.id == tab_id)
+                {
+                    self.close_tab(index);
+                }
+            }
+            RemoteCommand::FocusTab { tab_id } => {
+                if let Some(index) = self.tabs.iter().position(|t| t.id == tab_id) {
+                    self.focus_tab(index);
+                }
+            }
+            RemoteCommand::TabInput { tab_id } => {
+                if let Some(index) = self.tabs.iter().position(|t| t.id == tab_id) {
+                    let cleared = self.tabs[index].activity.on_input(Instant::now());
+                    if cleared {
+                        #[cfg(target_os = "linux")]
+                        self.notifier.dismiss(tab_id);
+                        self.bar_dirty = true;
+                        self.status_anim_dirty = true;
+                        self.sync_remote_state();
+                        self.redraw();
+                    }
+                }
+            }
+            RemoteCommand::StatusChanged => {
+                if self.mobile_page {
+                    self.panel_dirty = true;
+                    self.redraw();
+                }
+            }
+        }
+    }
+
     fn cycle_restore_mode(&mut self) {
         self.ui.restore = self.ui.restore.next();
         if self.ui.restore == RestoreMode::Off {
@@ -2790,6 +3035,9 @@ impl App {
         self.ui.open = false;
         self.glass_page = false;
         self.keys_page = false;
+        self.mobile_page = false;
+        self.mobile_from_topbar = false;
+        self.mobile_qr_mode = remote::MobileQrMode::Pair;
         self.panel = None;
         self.panel_dirty = false;
         if self.restore_banner.is_some() {
@@ -2930,6 +3178,105 @@ impl App {
             PanelHit::Glass => self.toggle_glass(),
             PanelHit::Limits => self.toggle_limits_addon(),
             PanelHit::Restore => self.cycle_restore_mode(),
+            PanelHit::Remote => self.toggle_remote(),
+            PanelHit::RemotePage => {
+                if !self.remote.is_running() {
+                    if let Err(err) = self.remote.start(self.ui.remote_port) {
+                        tracing::warn!(%err, "failed to start Mobile PWA server");
+                    } else {
+                        self.sync_remote_state();
+                    }
+                }
+                self.mobile_page = true;
+                self.mobile_qr_mode = remote::MobileQrMode::Pair;
+                self.remote.refresh_peers();
+                self.panel_dirty = true;
+                self.redraw();
+            }
+            PanelHit::RemoteBack => {
+                self.mobile_page = false;
+                self.panel_dirty = true;
+                self.redraw();
+            }
+            PanelHit::RemoteCopyUrl => {
+                let url = self.remote.status().pairing_url;
+                self.clipboard.set(&url, false);
+                self.mobile_copied_until = Some(Instant::now() + Duration::from_secs(2));
+                self.panel_dirty = true;
+                self.redraw();
+            }
+            PanelHit::RemoteRotate => {
+                self.remote.rotate_token();
+                self.mobile_qr_mode = remote::MobileQrMode::Pair;
+                self.panel_dirty = true;
+                self.redraw();
+            }
+            PanelHit::RemoteQrMode(mode) => {
+                self.mobile_qr_mode = mode;
+                self.panel_dirty = true;
+                self.redraw();
+            }
+            PanelHit::RemoteTestPush => {
+                self.remote.hub().send_test_push();
+            }
+            PanelHit::RemoteRetryServe => {
+                self.remote.retry_tailscale();
+                self.panel_dirty = true;
+                self.redraw();
+            }
+            PanelHit::RemoteEnableServe => {
+                if let Some(url) = self.remote.status().enable_url {
+                    self.open_target(&url);
+                    self.remote.start_enable_poll();
+                    self.panel_dirty = true;
+                    self.redraw();
+                }
+            }
+            PanelHit::RemoteOpenInstall => {
+                self.open_target(remote::tailscale::INSTALL_URL);
+            }
+            PanelHit::RemoteCopyOperator => {
+                self.clipboard.set(remote::tailscale::OPERATOR_CMD, false);
+                self.mobile_copied_until = Some(Instant::now() + Duration::from_secs(2));
+                self.panel_dirty = true;
+                self.redraw();
+            }
+            PanelHit::RemoteAuthorizeOperator => {
+                self.remote.authorize_operator();
+                self.panel_dirty = true;
+                self.redraw();
+            }
+            PanelHit::RemoteSkipHttps => {
+                self.remote.skip_https();
+                self.panel_dirty = true;
+                self.bar_dirty = true;
+                self.redraw();
+            }
+            PanelHit::RemoteStart => {
+                if !self.ui.remote {
+                    self.ui.remote = true;
+                    self.ui.save();
+                }
+                if let Err(err) = self.remote.start(self.ui.remote_port) {
+                    tracing::warn!(%err, "failed to start Mobile PWA server");
+                    self.ui.remote = false;
+                    self.ui.save();
+                } else {
+                    self.available_agents = limits::installed_agents();
+                    self.sync_remote_state();
+                }
+                self.panel_dirty = true;
+                self.bar_dirty = true;
+                self.redraw();
+            }
+            PanelHit::RemoteStop => {
+                self.ui.remote = false;
+                self.remote.stop();
+                self.ui.save();
+                self.panel_dirty = true;
+                self.bar_dirty = true;
+                self.redraw();
+            }
             PanelHit::Style(index) => self.apply_style(index),
             PanelHit::GlassLook => {
                 self.glass_page = true;
@@ -3119,7 +3466,9 @@ impl App {
             }
         }
         if self.ui.open && matches!(event.logical_key, Key::Named(winit::keyboard::NamedKey::Escape)) {
-            if self.keys_page {
+            if self.mobile_page && !self.mobile_from_topbar {
+                self.mobile_page = false;
+            } else if self.keys_page {
                 self.keys_page = false;
             } else if self.glass_page {
                 self.glass_page = false;
@@ -3149,6 +3498,14 @@ impl App {
             && matches!(event.physical_key, PhysicalKey::Code(KeyCode::KeyL))
         {
             self.toggle_limits();
+            return;
+        }
+        if self.mods.control_key()
+            && self.mods.shift_key()
+            && !self.mods.alt_key()
+            && matches!(event.physical_key, PhysicalKey::Code(KeyCode::KeyM))
+        {
+            self.toggle_mobile();
             return;
         }
         let plain = event.key_without_modifiers();
@@ -4295,6 +4652,7 @@ impl App {
             }
             TitleHit::Settings => self.toggle_settings(),
             TitleHit::Limits => self.toggle_limits(),
+            TitleHit::Mobile => self.toggle_mobile(),
             TitleHit::Minimize => window.set_minimized(true),
             TitleHit::Maximize => {
                 window.set_maximized(!window.is_maximized());
@@ -5071,6 +5429,8 @@ fn push_glass_title_shapes(
     scale: f64,
     settings_lit: bool,
     limits_lit: bool,
+    mobile_lit: bool,
+    mobile_tint: Option<crate::color::Rgb>,
     limits_health: LimitsHealth,
     maximized: bool,
     tune: &crate::settings::GlassTune,
@@ -5080,9 +5440,10 @@ fn push_glass_title_shapes(
     let chrome = chrome_h as f32;
     let inset = (tune.inset * scale).round();
     let cap_h = (chrome - 2.0 * inset).max(1.0);
-    // The addon icon, the gear and the window buttons share one size and one rule for their center.
+    // The mobile icon, addon icon, gear and window buttons share one size and one rule for their center.
     let maximize = if maximized { ICON_RESTORE } else { ICON_MAXIMIZE };
     let buttons = [
+        (&title.mobile, Some(ICON_PHONE)),
         (&title.limits, Some(limits_icon(limits_health))),
         (&title.settings, None),
         (&title.minimize, Some(ICON_MINIMIZE)),
@@ -5100,6 +5461,14 @@ fn push_glass_title_shapes(
         let button = GlassShape::new(center - side * 0.5, (chrome - side) * 0.5, side, side, GLASS_BUTTON);
         shapes.push(match (index, icon) {
             (0, Some(icon)) => {
+                let b = button.lit(mobile_lit).with_icon(icon);
+                if let Some(tint) = mobile_tint {
+                    b.with_tint(tint, 0.16)
+                } else {
+                    b
+                }
+            }
+            (1, Some(icon)) => {
                 let b = button.lit(limits_lit).with_icon(icon);
                 match limits_health {
                     LimitsHealth::Crit => b.with_tint(crate::color::Rgb::new(0xF8, 0x5A, 0x62), 0.16),
@@ -5455,9 +5824,11 @@ impl ApplicationHandler<Wake> for App {
                 let on_title = !self.selecting && self.is_title_y(position.y);
                 let hot = on_title && self.title_bar.settings.contains(&title_col);
                 let lim_hot = on_title && self.title_bar.limits.contains(&title_col);
-                if hot != self.settings_hot || lim_hot != self.limits_hot {
+                let mob_hot = on_title && self.title_bar.mobile.contains(&title_col);
+                if hot != self.settings_hot || lim_hot != self.limits_hot || mob_hot != self.mobile_hot {
                     self.settings_hot = hot;
                     self.limits_hot = lim_hot;
+                    self.mobile_hot = mob_hot;
                     self.bar_dirty = true;
                     self.redraw();
                 }
@@ -5550,7 +5921,7 @@ impl ApplicationHandler<Wake> for App {
                         .cell_at(position.x, position.y)
                         .and_then(|(col, row)| self.limits_popover.as_ref().and_then(|p| p.hit(col, row)))
                         .is_some();
-                let on_top_btn = self.limits_hot || self.settings_hot;
+                let on_top_btn = self.limits_hot || self.settings_hot || self.mobile_hot;
                 let bar_cursor = on_label
                     || on_voice_btn
                     || voice_hover_changed
@@ -5587,6 +5958,7 @@ impl ApplicationHandler<Wake> for App {
                 self.tooltip_at = None;
                 let cleared_settings = std::mem::replace(&mut self.settings_hot, false);
                 let cleared_limits = std::mem::replace(&mut self.limits_hot, false);
+                let cleared_mobile = std::mem::replace(&mut self.mobile_hot, false);
                 let cleared_copy =
                     self.copy_hover_card.take().is_some() || self.copy_hover_btn.take().is_some();
                 let cleared_voice = std::mem::replace(&mut self.voice_btn_hot, false)
@@ -5595,8 +5967,8 @@ impl ApplicationHandler<Wake> for App {
                     .restore_banner
                     .as_mut()
                     .is_some_and(|banner| banner.hover.take().is_some());
-                if cleared_bar || cleared_tip || cleared_settings || cleared_limits || cleared_copy || cleared_voice || cleared_banner {
-                    if cleared_bar || cleared_tip || cleared_settings || cleared_limits {
+                if cleared_bar || cleared_tip || cleared_settings || cleared_limits || cleared_mobile || cleared_copy || cleared_voice || cleared_banner {
+                    if cleared_bar || cleared_tip || cleared_settings || cleared_limits || cleared_mobile {
                         self.bar_dirty = true;
                     }
                     if cleared_copy {
@@ -5703,6 +6075,8 @@ impl ApplicationHandler<Wake> for App {
                     self.bar_dirty = true;
                     self.redraw();
                 }
+                self.available_agents = limits::installed_agents();
+                self.sync_remote_state();
             }
             Wake::TabSignal(id, signals) => {
                 let Some(index) = self.tabs.iter().position(|tab| tab.id == id) else {
@@ -5741,6 +6115,7 @@ impl ApplicationHandler<Wake> for App {
                 if title_updated || status_changed {
                     self.bar_dirty = true;
                     self.status_anim_dirty = true;
+                    self.sync_remote_state();
                     self.redraw();
                 }
             }
@@ -5785,6 +6160,9 @@ impl ApplicationHandler<Wake> for App {
                 } else {
                     self.redraw();
                 }
+            }
+            Wake::Remote(cmd) => {
+                self.on_remote_command(cmd);
             }
             Wake::Poll(result) => {
                 self.apply_poll(result);
@@ -5997,6 +6375,18 @@ pub fn run() -> anyhow::Result<()> {
             let _ = notify_proxy.send_event(Wake::ActivateTab { tab_id, token });
         })
     };
+    let mut remote = {
+        let remote_proxy = proxy.clone();
+        RemoteServer::new(move |cmd| {
+            let _ = remote_proxy.send_event(Wake::Remote(cmd));
+        })
+    };
+    let remote_cli = std::env::args().any(|arg| arg == "--remote");
+    if ui.remote || remote_cli {
+        if let Err(err) = remote.start(ui.remote_port) {
+            tracing::warn!(%err, "Mobile PWA server did not start");
+        }
+    }
     let poll_tx = start_poll_worker(proxy.clone());
     let npu = Scheduler::start();
     let mut app = App {
@@ -6021,6 +6411,7 @@ pub fn run() -> anyhow::Result<()> {
         dnd: None,
         #[cfg(target_os = "linux")]
         notifier,
+        remote,
         window_focused: true,
         window_occluded: false,
         poll_tx,
@@ -6066,16 +6457,19 @@ pub fn run() -> anyhow::Result<()> {
             close: 0..0,
             settings: 0..0,
             limits: 0..0,
+            mobile: 0..0,
         },
         #[cfg(target_os = "macos")]
         macos_caption: String::new(),
         last_title_click: None,
         settings_hot: false,
         limits_hot: false,
+        mobile_hot: false,
         limits_open: false,
         limits_dirty: false,
         limits_loading: false,
         limits_selected: None,
+        available_agents: limits::installed_agents(),
         limits_snap: limits::Snapshot::default(),
         limits_popover: None,
         limits_fingerprint: limits::Fingerprint::default(),
@@ -6117,6 +6511,10 @@ pub fn run() -> anyhow::Result<()> {
         glass_scroll: 0,
         keys_page: false,
         keys_scroll: 0,
+        mobile_page: false,
+        mobile_from_topbar: false,
+        mobile_qr_mode: remote::MobileQrMode::Pair,
+        mobile_copied_until: None,
         desktop: TitlebarPrefs::load(),
         cursor: None,
         wheel_frac: 0.0,
@@ -6212,7 +6610,7 @@ mod tests {
         let theme = crate::color::theme(0);
         let titles = vec!["alpha".to_string(), "beta".to_string(), "gamma".to_string()];
         let bar = crate::tabs::render_bar(&titles, &[], 1, 100, theme, true);
-        let title = crate::titlebar::render("shell", None, 100, theme, false, &ButtonLayout::parse("appmenu:close"), true, false, true);
+        let title = crate::titlebar::render("shell", None, 100, theme, false, &ButtonLayout::parse("appmenu:close"), true, false, false, true);
         let size = PhysicalSize::new(1000, 600);
         let mut shapes = Vec::new();
         push_tab_bar_shapes(&mut shapes, &bar, &[], &[], 0.0, None, size, 40, 10, 1.0, theme, true, false);
@@ -6224,6 +6622,8 @@ mod tests {
             1.0,
             true,
             false,
+            false,
+            None,
             crate::limits::Health::Ok,
             false,
             &crate::settings::GlassTune::default(),

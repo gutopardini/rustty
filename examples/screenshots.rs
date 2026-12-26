@@ -336,6 +336,7 @@ fn render_shot(
         true,
         true,
         true,
+        true,
     );
     gpu.upload_title(atlas, face, &title.cells, theme.bar);
 
@@ -371,6 +372,9 @@ fn render_shot(
                 color::theme_index("ink"),
                 true,
                 true,
+                rustty::session::RestoreMode::Crash,
+                false,
+                None,
                 None,
                 None,
             )

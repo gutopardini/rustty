@@ -1,0 +1,102 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512" role="img" aria-labelledby="title">
+  <title id="title">Rustty Liquid Glass maskable icon</title>
+  <defs>
+    <!-- Deep obsidian frosted glass body -->
+    <radialGradient id="glassBody" cx="38%" cy="22%" r="78%" fx="34%" fy="18%">
+      <stop offset="0%" stop-color="#28303e"/>
+      <stop offset="42%" stop-color="#151922"/>
+      <stop offset="100%" stop-color="#0b0d12"/>
+    </radialGradient>
+
+    <!-- Upper frosted glass dome reflection (silky fade, no hard edge) -->
+    <radialGradient id="topFrost" cx="50%" cy="6%" r="58%" fx="44%" fy="2%">
+      <stop offset="0%" stop-color="#e8f7ff" stop-opacity="0.24"/>
+      <stop offset="48%" stop-color="#b4c6e2" stop-opacity="0.07"/>
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Warm copper ambient glow inside the glass -->
+    <radialGradient id="copperAmbient" cx="206" cy="262" r="165" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ff8a4c" stop-opacity="0.34"/>
+      <stop offset="55%" stop-color="#e56b38" stop-opacity="0.10"/>
+      <stop offset="100%" stop-color="#e56b38" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Right-side cool cyan ambient bounce -->
+    <radialGradient id="cyanAmbient" cx="352" cy="256" r="150" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#4fdcff" stop-opacity="0.24"/>
+      <stop offset="55%" stop-color="#38bdf8" stop-opacity="0.07"/>
+      <stop offset="100%" stop-color="#38bdf8" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Corner ambient edge tints pulled inward for Android adaptive masks -->
+    <radialGradient id="tlCyan" cx="105" cy="105" r="220" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#67e8f9" stop-opacity="0.34"/>
+      <stop offset="100%" stop-color="#67e8f9" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="trViolet" cx="407" cy="115" r="210" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#b282ff" stop-opacity="0.26"/>
+      <stop offset="100%" stop-color="#b282ff" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="brCopper" cx="405" cy="405" r="225" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#f7a274" stop-opacity="0.32"/>
+      <stop offset="100%" stop-color="#f7a274" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Molten copper prompt chevron -->
+    <linearGradient id="copperPrompt" x1="142" y1="158" x2="278" y2="354" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ffe2c6"/>
+      <stop offset="38%" stop-color="#ffa975"/>
+      <stop offset="74%" stop-color="#ea7e4d"/>
+      <stop offset="100%" stop-color="#c95b32"/>
+    </linearGradient>
+    <linearGradient id="copperEdge" x1="142" y1="158" x2="278" y2="354" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#fff1e2" stop-opacity="0.95"/>
+      <stop offset="50%" stop-color="#ffc096" stop-opacity="0.72"/>
+      <stop offset="100%" stop-color="#ff9966" stop-opacity="0.55"/>
+    </linearGradient>
+
+    <!-- Frosted translucent block cursor catching warm copper (left) and cool cyan (right) -->
+    <linearGradient id="cursorFill" x1="306" y1="162" x2="374" y2="350" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#dce7f5" stop-opacity="0.32"/>
+      <stop offset="48%" stop-color="#8b9ab2" stop-opacity="0.24"/>
+      <stop offset="100%" stop-color="#7ce5ff" stop-opacity="0.40"/>
+    </linearGradient>
+    <linearGradient id="cursorRim" x1="306" y1="162" x2="374" y2="350" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ffd9bd" stop-opacity="0.80"/>
+      <stop offset="45%" stop-color="#c8d8ee" stop-opacity="0.58"/>
+      <stop offset="100%" stop-color="#80ecff" stop-opacity="0.96"/>
+    </linearGradient>
+
+    <!-- Internal soft glows -->
+    <filter id="promptGlow" x="-30%" y="-30%" width="160%" height="160%">
+      <feGaussianBlur stdDeviation="11"/>
+    </filter>
+    <filter id="cursorGlow" x="-35%" y="-25%" width="170%" height="150%">
+      <feGaussianBlur stdDeviation="10"/>
+    </filter>
+  </defs>
+
+  <!-- Full-bleed opaque obsidian Liquid Glass background for adaptive masks -->
+  <rect x="0" y="0" width="512" height="512" fill="#0b0d12"/>
+  <rect x="0" y="0" width="512" height="512" fill="url(#glassBody)"/>
+  <rect x="0" y="0" width="512" height="512" fill="url(#tlCyan)"/>
+  <rect x="0" y="0" width="512" height="512" fill="url(#trViolet)"/>
+  <rect x="0" y="0" width="512" height="512" fill="url(#brCopper)"/>
+  <rect x="0" y="0" width="512" height="512" fill="url(#topFrost)"/>
+  <rect x="0" y="0" width="512" height="512" fill="url(#copperAmbient)"/>
+  <rect x="0" y="0" width="512" height="512" fill="url(#cyanAmbient)"/>
+
+  <!-- Centered prompt & cursor sized comfortably inside Android adaptive safe zone -->
+  <g transform="translate(256 256) scale(0.92) translate(-258 -256)">
+    <!-- Warm glow under the molten copper prompt -->
+    <path d="M144 162 L268 241 C279 248 279 264 268 271 L144 350 L144 310 L230 256 L144 202 Z" fill="#ff8447" opacity="0.62" filter="url(#promptGlow)"/>
+
+    <!-- Subtle cyan glow under the frosted glass block cursor -->
+    <rect x="306" y="162" width="66" height="188" rx="14" fill="#5ee7ff" opacity="0.32" filter="url(#cursorGlow)"/>
+
+    <!-- Main prompt & cursor elements -->
+    <path id="prompt" d="M144 162 L268 241 C279 248 279 264 268 271 L144 350 L144 310 L230 256 L144 202 Z" fill="url(#copperPrompt)" stroke="url(#copperEdge)" stroke-width="2.5" stroke-linejoin="round"/>
+    <rect id="cursor" x="306" y="162" width="66" height="188" rx="14" fill="url(#cursorFill)" stroke="url(#cursorRim)" stroke-width="4"/>
+  </g>
+</svg>

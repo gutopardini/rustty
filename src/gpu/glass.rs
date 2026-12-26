@@ -55,6 +55,7 @@ pub const ICON_LIMITS_CRIT: f32 = 8.0;
 pub const ICON_PLUS: f32 = 9.0;
 pub const ICON_COPY: f32 = 10.0;
 pub const ICON_CHECK: f32 = 11.0;
+pub const ICON_PHONE: f32 = 12.0;
 
 const MAX_SHAPES: usize = 384;
 

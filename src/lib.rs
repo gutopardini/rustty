@@ -36,6 +36,7 @@ mod notify;
 pub mod npu;
 pub mod openwith;
 pub mod pty;
+pub mod remote;
 #[cfg(target_os = "linux")]
 mod scope;
 pub mod session;

@@ -1667,6 +1667,158 @@ impl Term {
         self.selected_text((0, start), (last_col, bottom))
     }
 
+    /// Monotonic-ish stamp covering cell content, cursor position/visibility, and alt-screen state.
+    pub fn remote_stamp(&self) -> u64 {
+        let mut h = self.content_stamp();
+        h = h.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ u64::from(self.cursor.col);
+        h = h.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ u64::from(self.cursor.row);
+        h = h.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ u64::from(self.cursor_visible);
+        h = h.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ u64::from(self.alt_on);
+        h
+    }
+
+    /// Renders the real parsed `Term` grid as compact, XSS-safe HTML for the Mobile PWA.
+    /// Never leaks raw APC/Kitty graphics, DCS, or OSC escape payloads.
+    pub fn render_remote_html(&self, max_scrollback: usize) -> String {
+        let default_fg = self.default_fg.pack();
+        let default_bg = self.default_bg.pack();
+        let mut out = String::with_capacity(usize::from(self.rows) * 64);
+
+        let sb_start = if self.alt_on {
+            self.scrollback.len()
+        } else {
+            self.scrollback.len().saturating_sub(max_scrollback)
+        };
+        let total_sb = self.scrollback.len() - sb_start;
+        let total_rows = total_sb + usize::from(self.rows);
+        let cur_row = self.cursor_visible.then_some(total_sb + usize::from(self.cursor.row));
+        let cur_col = usize::from(self.cursor.col);
+
+        let mut line_idx = 0usize;
+        let write_row = |out: &mut String, cells: &[Cell], row_idx: usize, last_row: bool| {
+            let is_cur_row = cur_row == Some(row_idx);
+            let mut end = cells.len();
+            while end > 0 {
+                let c = cells[end - 1];
+                let empty = c.is_empty() && c.bg == default_bg && (c.flags & (REVERSE | UNDERLINE)) == 0;
+                if empty && !(is_cur_row && end - 1 == cur_col) {
+                    end -= 1;
+                } else {
+                    break;
+                }
+            }
+
+            #[derive(Clone, Copy, PartialEq, Eq)]
+            struct RunStyle {
+                fg: u32,
+                bg: u32,
+                bold: bool,
+                dim: bool,
+                italic: bool,
+                underline: bool,
+                cursor: bool,
+            }
+
+            let mut active: Option<RunStyle> = None;
+            let flush_close = |out: &mut String, active: &mut Option<RunStyle>| {
+                if active.take().is_some() {
+                    out.push_str("</span>");
+                }
+            };
+
+            for (col, cell) in cells.iter().take(end).enumerate() {
+                if (cell.flags & SPACER) != 0 {
+                    continue;
+                }
+                let is_cur = is_cur_row && col == cur_col;
+                let (mut fg, mut bg) = if (cell.flags & REVERSE) != 0 {
+                    (cell.bg, cell.fg)
+                } else {
+                    (cell.fg, cell.bg)
+                };
+                if is_cur {
+                    fg = default_fg;
+                    bg = default_bg;
+                }
+                let style = RunStyle {
+                    fg,
+                    bg,
+                    bold: (cell.flags & BOLD) != 0,
+                    dim: (cell.flags & DIM) != 0,
+                    italic: (cell.flags & ITALIC) != 0,
+                    underline: (cell.flags & UNDERLINE) != 0,
+                    cursor: is_cur,
+                };
+                let has_style = style.cursor
+                    || style.fg != default_fg
+                    || style.bg != default_bg
+                    || style.bold
+                    || style.dim
+                    || style.italic
+                    || style.underline;
+                let desired = has_style.then_some(style);
+                if active != desired {
+                    flush_close(out, &mut active);
+                    if let Some(st) = desired {
+                        if st.cursor {
+                            out.push_str(r#"<span class="cur">"#);
+                        } else {
+                            out.push_str(r#"<span style=""#);
+                            if st.fg != default_fg {
+                                push_hex_prop(out, "color:", st.fg);
+                            }
+                            if st.bg != default_bg {
+                                push_hex_prop(out, "background:", st.bg);
+                            }
+                            if st.bold {
+                                out.push_str("font-weight:700;");
+                            }
+                            if st.dim {
+                                out.push_str("opacity:0.7;");
+                            }
+                            if st.italic {
+                                out.push_str("font-style:italic;");
+                            }
+                            if st.underline {
+                                out.push_str("text-decoration:underline;");
+                            }
+                            out.push_str(r#"">"#);
+                        }
+                        active = Some(st);
+                    }
+                }
+                let ch = if cell.cp == 0 {
+                    ' '
+                } else {
+                    char::from_u32(cell.cp).unwrap_or(' ')
+                };
+                match ch {
+                    '&' => out.push_str("&amp;"),
+                    '<' => out.push_str("&lt;"),
+                    '>' => out.push_str("&gt;"),
+                    '"' => out.push_str("&quot;"),
+                    _ => out.push(ch),
+                }
+            }
+            flush_close(out, &mut active);
+            if !last_row {
+                out.push('\n');
+            }
+        };
+
+        if !self.alt_on {
+            for sb_line in self.scrollback.iter().skip(sb_start) {
+                write_row(&mut out, &sb_line.cells, line_idx, line_idx + 1 == total_rows);
+                line_idx += 1;
+            }
+        }
+        for screen_line in &self.screen().lines {
+            write_row(&mut out, &screen_line.cells, line_idx, line_idx + 1 == total_rows);
+            line_idx += 1;
+        }
+        out
+    }
+
     /// The word under this cell, or the cell itself when it is not part of a word.
     pub fn word_span(&self, col: u16, row: u16) -> ((u16, u16), (u16, u16)) {
         let glyphs = self.glyphs(row);
@@ -4921,4 +5073,36 @@ mod tests {
         assert!(!term.visible_copy_blocks().is_empty());
         assert!(!term.snapshot().copy_blocks.is_empty());
     }
+
+    #[test]
+    fn render_remote_html_strips_apc_dcs_osc_and_preserves_colors_and_cursor() {
+        let mut term = Term::new(40, 6);
+        let before = term.remote_stamp();
+        // Kitty graphics APC, DCS payload, OSC title, and colored text with XSS chars.
+        term.advance(
+            b"\x1b]0;Claude Code\x07\x1b_Gf=100,a=T;iVBORw0KGgoAAAANSUhEUg==\x1b\\\x1bP+q544e\x1b\\\x1b[38;2;240;167;125mhello <world>\x1b[0m",
+        );
+        let html = term.render_remote_html(20);
+        assert_ne!(term.remote_stamp(), before);
+        assert!(!html.contains("iVBOR"), "Kitty graphics payload must not leak: {html}");
+        assert!(!html.contains("+q544e"), "DCS payload must not leak: {html}");
+        assert!(!html.contains("Claude Code"), "OSC title must not leak: {html}");
+        assert!(html.contains("#f0a77d"), "truecolor fg should render: {html}");
+        assert!(html.contains("hello &lt;world&gt;"), "text should be HTML-escaped: {html}");
+        assert!(html.contains(r#"class="cur""#), "cursor should be marked: {html}");
+
+        // Alt screen must not mix primary scrollback lines into remote HTML.
+        term.advance(b"\x1b[?1049hALT_ONLY");
+        let alt_html = term.render_remote_html(20);
+        assert!(alt_html.contains("ALT_ONLY"));
+        assert!(!alt_html.contains("hello"));
+    }
+}
+
+fn push_hex_prop(out: &mut String, prop: &str, packed: u32) {
+    use std::fmt::Write;
+    let r = packed & 0xFF;
+    let g = (packed >> 8) & 0xFF;
+    let b = (packed >> 16) & 0xFF;
+    let _ = write!(out, "{prop}#{r:02x}{g:02x}{b:02x};");
 }

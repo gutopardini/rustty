@@ -222,6 +222,19 @@ fn layers_icon(p: vec2<f32>, center: vec2<f32>, side: f32, icon: u32, light: boo
     return out;
 }
 
+// Crisp rounded smartphone outline with a bottom home-indicator bar (icon = 12).
+fn phone_cover_at(p: vec2<f32>, center: vec2<f32>, side: f32) -> f32 {
+    let half_w = 0.215 * side;
+    let half_h = 0.36 * side;
+    let rr = 0.08 * side;
+    let stroke = max(0.068 * side, 1.0);
+    let d_body = abs(sd_round(p, center, vec2<f32>(half_w, half_h), rr)) - stroke * 0.5;
+    let bar_y = center.y + half_h - 0.12 * side;
+    let bar_half = 0.085 * side;
+    let d_bar = segment_distance(p, vec2<f32>(center.x - bar_half, bar_y), vec2<f32>(center.x + bar_half, bar_y)) - stroke * 0.42;
+    return clamp(0.5 - min(d_body, d_bar), 0.0, 1.0);
+}
+
 // The window controls as strokes, all with one weight, sized on the button.
 fn control_distance(icon: u32, p: vec2<f32>, c: vec2<f32>, side: f32) -> f32 {
     let w = 0.085 * side;
@@ -708,6 +721,13 @@ fn fs(in: VsOut) -> @location(0) vec4<f32> {
             let a = gear_flat_cover * clamp(base_a + shape.lit * 0.12, 0.0, 1.0);
             return over(vec4<f32>(ink_col * a, a), out);
         }
+        if (icon == 12u) {
+            let ink_col = select(vec3<f32>(look.ink), shape.tint.rgb, shape.tint.a > 0.0);
+            let base_a = select(look.ink_alpha, shape.tint.a, shape.tint.a > 0.0);
+            let side = 2.0 * min(half.x, half.y);
+            let a = phone_cover_at(p, center, side * 0.92) * clamp(base_a + shape.lit * 0.12, 0.0, 1.0);
+            return over(vec4<f32>(ink_col * a, a), out);
+        }
         let side = 2.0 * min(half.x, half.y);
         let mark = layers_icon(p, center, side * 0.92, icon, light);
         return over(mark, out);
@@ -863,7 +883,13 @@ fn fs(in: VsOut) -> @location(0) vec4<f32> {
     }
 
     let icon = u32(shape.icon + 0.5);
-    if (icon >= 6u) {
+    if (icon == 12u) {
+        let side = 2.0 * min(half.x, half.y);
+        let mark = phone_cover_at(p, center, side * 0.78);
+        let ink = look.ink + shape.lit * look.ink_lit;
+        let a = mark * look.ink_alpha;
+        color = over(vec4<f32>(vec3<f32>(ink) * a, a), color);
+    } else if (icon >= 6u) {
         let side = 2.0 * min(half.x, half.y);
         let mark = layers_icon(p, center, side * 0.80, icon, light);
         color = over(mark, color);

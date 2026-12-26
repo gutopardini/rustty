@@ -884,6 +884,25 @@ const KEYS: &[(&str, &str)] = &[
     ("Esc", "back or close"),
 ];
 
+/// Visual emphasis tier for a rounded GPU pill button inside a `Panel`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PanelButtonKind {
+    Primary,
+    Secondary,
+    Subtle,
+    Danger,
+}
+
+/// Interactive rounded pill button rendered by the GPU overlay shader on top of a `Panel`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PanelButton {
+    pub col: u16,
+    pub end: u16,
+    pub row: u16,
+    pub kind: PanelButtonKind,
+    pub action: PanelHit,
+}
+
 /// Live pairing state shown in the `Mobile PWA` guided setup wizard.
 #[derive(Clone, Copy)]
 pub struct MobilePage<'a> {
@@ -898,6 +917,8 @@ pub struct MobilePage<'a> {
     pub push_subscribers: usize,
     pub copied: bool,
     pub qr: Option<(u16, u16, &'a [char])>,
+    /// Fixed max `(cols, rows)` slot across Pair/Android/iOS QRs so switching modes never resizes the popover.
+    pub qr_slot: (u16, u16),
 }
 
 /// The glass controls, showing the values for the style on screen.
@@ -924,6 +945,12 @@ pub struct Panel {
     pub cells: Vec<Cell>,
     /// Shortcut keycaps in panel-local cells: `(start_col, end_col, row)`.
     pub keycaps: Vec<(u16, u16, u16)>,
+    /// Rounded GPU pill buttons in panel-local cells.
+    pub buttons: Vec<PanelButton>,
+    /// Panel-local rows where a horizontal GPU hairline divider should be drawn.
+    pub dividers: Vec<u16>,
+    /// Optional GPU status dot `(col, row, rgb)` in panel-local coordinates.
+    pub status_dot: Option<(u16, u16, color::Rgb)>,
     /// Optional QR code cell region `(col, row, cols, rows)` in panel-local coordinates.
     pub qr_rect: Option<(u16, u16, u16, u16)>,
     zones: Vec<Zone>,
@@ -1074,7 +1101,19 @@ pub fn render_panel(
         zones.push(Zone { col: 0, end: cols, row, action: PanelHit::Style(index) });
     }
 
-    Some(Panel { origin_col, origin_row, cols, rows, cells, keycaps: Vec::new(), qr_rect: None, zones })
+    Some(Panel {
+        origin_col,
+        origin_row,
+        cols,
+        rows,
+        cells,
+        keycaps: Vec::new(),
+        buttons: Vec::new(),
+        dividers: Vec::new(),
+        status_dot: None,
+        qr_rect: None,
+        zones,
+    })
 }
 
 /// How far the glass list can scroll for a grid of `grid_rows`.
@@ -1162,301 +1201,439 @@ fn render_glass(grid_cols: u16, grid_rows: u16, theme: Theme, page: GlassPage) -
         }
     }
 
-    Some(Panel { origin_col, origin_row, cols, rows, cells, keycaps: Vec::new(), qr_rect: None, zones })
+    Some(Panel {
+        origin_col,
+        origin_row,
+        cols,
+        rows,
+        cells,
+        keycaps: Vec::new(),
+        buttons: Vec::new(),
+        dividers: Vec::new(),
+        status_dot: None,
+        qr_rect: None,
+        zones,
+    })
 }
 
 fn render_mobile(grid_cols: u16, grid_rows: u16, theme: Theme, page: MobilePage<'_>) -> Option<Panel> {
-    use crate::remote::WizardStep;
+    use crate::remote::{MobileQrMode, WizardStep};
 
     let max_cols = grid_cols.saturating_sub(1);
     let max_rows = grid_rows.saturating_sub(1);
-    if max_cols < 24 || max_rows < 6 {
+    if max_cols < 28 || max_rows < 6 {
         return None;
     }
     let bg = theme.panel.pack();
     let fg = theme.fg.pack();
     let muted = theme.muted.pack();
     let accent = theme.accent.pack();
+    let ok_rgb = color::Rgb::new(0x34, 0xD3, 0x99);
+    let warn_rgb = color::Rgb::new(0xF0, 0xA7, 0x7D);
+    let ok = ok_rgb.pack();
 
-    let paint_header = |cells: &mut [Cell], zones: &mut Vec<Zone>, cols: u16, title: &str, badge: Option<&str>| {
+    let push_btn = |cells: &mut [Cell],
+                    zones: &mut Vec<Zone>,
+                    buttons: &mut Vec<PanelButton>,
+                    stride: u16,
+                    max_col: u16,
+                    row: u16,
+                    col: u16,
+                    label: &str,
+                    text_fg: u32,
+                    kind: PanelButtonKind,
+                    action: PanelHit|
+     -> u16 {
+        let len = label.chars().count() as u16;
+        if col + len > max_col {
+            return col;
+        }
+        paint(cells, usize::from(stride), row, col, label, text_fg, bg, 0);
+        let end = col + len;
+        zones.push(Zone { col, end, row, action });
+        buttons.push(PanelButton { col, end, row, kind, action });
+        end
+    };
+
+    let paint_header = |cells: &mut [Cell],
+                        zones: &mut Vec<Zone>,
+                        buttons: &mut Vec<PanelButton>,
+                        cols: u16,
+                        title: &str,
+                        badge: Option<&str>| {
         let width = usize::from(cols);
         let title_col = if page.show_back {
-            paint(cells, width, 0, 1, "[<]", accent, bg, 0);
-            zones.push(Zone { col: 0, end: 5, row: 0, action: PanelHit::RemoteBack });
-            5
+            let end = push_btn(
+                cells,
+                zones,
+                buttons,
+                cols,
+                cols.saturating_sub(1),
+                0,
+                1,
+                " < ",
+                accent,
+                PanelButtonKind::Subtle,
+                PanelHit::RemoteBack,
+            );
+            end + 1
         } else {
-            1
+            2
         };
         paint(cells, width, 0, title_col, title, fg, bg, 0);
-        let close_col = cols - 2;
+        let close_col = cols.saturating_sub(3);
         if let Some(b) = badge {
-            let bx = close_col.saturating_sub(b.chars().count() as u16 + 1);
+            let bx = close_col.saturating_sub(b.chars().count() as u16 + 2);
             paint(cells, width, 0, bx, b, muted, bg, 0);
         }
         put(cells, width, close_col, 0, '×', muted, bg, 0);
-        zones.push(Zone { col: close_col, end: cols, row: 0, action: PanelHit::Close });
+        zones.push(Zone { col: close_col.saturating_sub(1), end: cols, row: 0, action: PanelHit::Close });
     };
 
     // Non-QR wizard steps (Off, Checking, 1/3 Tailscale, 2/3 HTTPS / Serve).
     if !matches!(page.step, WizardStep::Ready) {
-        let cols = 40u16.min(max_cols);
+        let cols = 44u16.min(max_cols);
         let width = usize::from(cols);
-        let room = width.saturating_sub(2);
+        let room = width.saturating_sub(4);
         let rows = match page.step {
-            WizardStep::Off => 7u16,
-            WizardStep::Checking => 4u16,
-            WizardStep::InstallTailscale => 7u16,
-            WizardStep::ConnectTailscale => 7u16,
-            WizardStep::NeedsOperator { .. } => 8u16,
-            WizardStep::EnableServe { .. } => 9u16,
-            WizardStep::ServeError { .. } => 7u16,
+            WizardStep::Off => 8u16,
+            WizardStep::Checking => 5u16,
+            WizardStep::InstallTailscale => 8u16,
+            WizardStep::ConnectTailscale => 9u16,
+            WizardStep::NeedsOperator { .. } => 10u16,
+            WizardStep::EnableServe { .. } => 11u16,
+            WizardStep::ServeError { .. } => 8u16,
             WizardStep::Ready => unreachable!(),
         }
         .min(max_rows);
         let origin_col = grid_cols.saturating_sub(cols);
-        // Anchor directly below the top-bar Mobile icon, matching the AI Limits popover.
         let origin_row = 0;
         let mut cells = vec![Cell::blank(fg, bg); usize::from(cols) * usize::from(rows)];
         let mut zones = Vec::new();
+        let mut buttons = Vec::new();
+        let mut dividers = Vec::new();
 
         match page.step {
             WizardStep::Off => {
-                paint_header(&mut cells, &mut zones, cols, "Mobile Companion", None);
-                paint(&mut cells, width, 2, 1, &fit("Access your CLIs from Android/iOS", room), fg, bg, 0);
-                paint(&mut cells, width, 3, 1, &fit("with Push alerts over Tailscale.", room), muted, bg, 0);
-                let btn = "[Start Setup]";
-                paint(&mut cells, width, 5, 1, btn, accent, bg, 0);
-                zones.push(Zone { col: 1, end: 1 + btn.len() as u16, row: 5, action: PanelHit::RemoteStart });
+                paint_header(&mut cells, &mut zones, &mut buttons, cols, "Mobile Companion", None);
+                paint(&mut cells, width, 2, 2, &fit("Access your CLIs from Android/iOS", room), fg, bg, 0);
+                paint(&mut cells, width, 3, 2, &fit("with Push alerts over Tailscale.", room), muted, bg, 0);
+                if rows > 6 {
+                    let lim = cols.saturating_sub(1);
+                    dividers.push(4);
+                    push_btn(&mut cells, &mut zones, &mut buttons, cols, lim, 6, 2, " Start Setup ", accent, PanelButtonKind::Primary, PanelHit::RemoteStart);
+                }
             }
             WizardStep::Checking => {
-                paint_header(&mut cells, &mut zones, cols, "Mobile Setup", None);
-                paint(&mut cells, width, 2, 1, &fit("Checking Tailscale...", room), muted, bg, 0);
+                paint_header(&mut cells, &mut zones, &mut buttons, cols, "Mobile Setup", None);
+                paint(&mut cells, width, 2, 2, &fit("Checking Tailscale...", room), muted, bg, 0);
             }
             WizardStep::InstallTailscale => {
-                paint_header(&mut cells, &mut zones, cols, "Mobile Setup", Some("1/3"));
-                paint(&mut cells, width, 2, 1, &fit("Install Tailscale", room), fg, bg, 0);
-                paint(&mut cells, width, 3, 1, &fit("Private access without open ports.", room), muted, bg, 0);
-                let b1 = "[Open tailscale.com]";
-                let b2 = "[Check]";
-                paint(&mut cells, width, 5, 1, b1, accent, bg, 0);
-                zones.push(Zone { col: 1, end: 1 + b1.len() as u16, row: 5, action: PanelHit::RemoteOpenInstall });
-                let x2 = 2 + b1.len() as u16;
-                if x2 + b2.len() as u16 <= cols - 1 {
-                    paint(&mut cells, width, 5, x2, b2, accent, bg, 0);
-                    zones.push(Zone { col: x2, end: x2 + b2.len() as u16, row: 5, action: PanelHit::RemoteRetryServe });
+                paint_header(&mut cells, &mut zones, &mut buttons, cols, "Mobile Setup", Some("1/3"));
+                paint(&mut cells, width, 2, 2, &fit("Install Tailscale", room), fg, bg, 0);
+                paint(&mut cells, width, 3, 2, &fit("Private access without open ports.", room), muted, bg, 0);
+                if rows > 6 {
+                    let lim = cols.saturating_sub(1);
+                    dividers.push(4);
+                    let end = push_btn(&mut cells, &mut zones, &mut buttons, cols, lim, 6, 2, " Open tailscale.com ", accent, PanelButtonKind::Primary, PanelHit::RemoteOpenInstall);
+                    push_btn(&mut cells, &mut zones, &mut buttons, cols, lim, 6, end + 1, " Check ", fg, PanelButtonKind::Secondary, PanelHit::RemoteRetryServe);
                 }
             }
             WizardStep::ConnectTailscale => {
-                paint_header(&mut cells, &mut zones, cols, "Mobile Setup", Some("1/3"));
-                paint(&mut cells, width, 2, 1, &fit("Connect Tailscale", room), fg, bg, 0);
-                paint(&mut cells, width, 3, 1, &fit("Run: tailscale up", room), accent, bg, 0);
-                paint(&mut cells, width, 4, 1, &fit("Sign in on desktop and phone.", room), muted, bg, 0);
-                let btn = "[Check again]";
-                paint(&mut cells, width, 5, 1, btn, accent, bg, 0);
-                zones.push(Zone { col: 1, end: 1 + btn.len() as u16, row: 5, action: PanelHit::RemoteRetryServe });
+                paint_header(&mut cells, &mut zones, &mut buttons, cols, "Mobile Setup", Some("1/3"));
+                paint(&mut cells, width, 2, 2, &fit("Connect Tailscale", room), fg, bg, 0);
+                paint(&mut cells, width, 3, 2, &fit("Run: tailscale up", room), accent, bg, 0);
+                paint(&mut cells, width, 4, 2, &fit("Sign in on desktop and phone.", room), muted, bg, 0);
+                if rows > 7 {
+                    let lim = cols.saturating_sub(1);
+                    dividers.push(5);
+                    push_btn(&mut cells, &mut zones, &mut buttons, cols, lim, 7, 2, " Check again ", accent, PanelButtonKind::Primary, PanelHit::RemoteRetryServe);
+                }
             }
             WizardStep::NeedsOperator { command } => {
-                paint_header(&mut cells, &mut zones, cols, "Mobile Setup", Some("2/3"));
-                paint(&mut cells, width, 2, 1, &fit("Allow Tailscale HTTPS", room), fg, bg, 0);
-                paint(&mut cells, width, 3, 1, &fit(command, room), accent, bg, 0);
-                let mut ax = 1u16;
-                if crate::remote::tailscale::supports_pkexec() {
-                    let auth = "[Authorize]";
-                    paint(&mut cells, width, 5, ax, auth, accent, bg, 0);
-                    zones.push(Zone {
-                        col: ax,
-                        end: ax + auth.len() as u16,
-                        row: 5,
-                        action: PanelHit::RemoteAuthorizeOperator,
-                    });
-                    ax += auth.len() as u16 + 1;
+                paint_header(&mut cells, &mut zones, &mut buttons, cols, "Mobile Setup", Some("2/3"));
+                paint(&mut cells, width, 2, 2, &fit("Allow Tailscale HTTPS", room), fg, bg, 0);
+                paint(&mut cells, width, 3, 2, &fit(command, room), accent, bg, 0);
+                if rows > 8 {
+                    let lim = cols.saturating_sub(1);
+                    dividers.push(4);
+                    let mut ax = 2u16;
+                    if crate::remote::tailscale::supports_pkexec() {
+                        ax = push_btn(&mut cells, &mut zones, &mut buttons, cols, lim, 6, ax, " Authorize ", accent, PanelButtonKind::Primary, PanelHit::RemoteAuthorizeOperator) + 1;
+                    }
+                    let copy = if page.copied { " Copied ✓ " } else { " Copy cmd " };
+                    let copy_fg = if page.copied { ok } else { fg };
+                    ax = push_btn(&mut cells, &mut zones, &mut buttons, cols, lim, 6, ax, copy, copy_fg, PanelButtonKind::Secondary, PanelHit::RemoteCopyOperator) + 1;
+                    push_btn(&mut cells, &mut zones, &mut buttons, cols, lim, 6, ax, " Check ", fg, PanelButtonKind::Secondary, PanelHit::RemoteRetryServe);
+                    push_btn(&mut cells, &mut zones, &mut buttons, cols, lim, 8, 2, " Skip (HTTP, no Push) ", muted, PanelButtonKind::Subtle, PanelHit::RemoteSkipHttps);
                 }
-                let copy = if page.copied { "[Copied]" } else { "[Copy cmd]" };
-                if ax + copy.len() as u16 <= cols - 1 {
-                    paint(&mut cells, width, 5, ax, copy, accent, bg, 0);
-                    zones.push(Zone { col: ax, end: ax + copy.len() as u16, row: 5, action: PanelHit::RemoteCopyOperator });
-                    ax += copy.len() as u16 + 1;
-                }
-                let chk = "[Check]";
-                if ax + chk.len() as u16 <= cols - 1 {
-                    paint(&mut cells, width, 5, ax, chk, accent, bg, 0);
-                    zones.push(Zone { col: ax, end: ax + chk.len() as u16, row: 5, action: PanelHit::RemoteRetryServe });
-                }
-                let skip = "[Skip (HTTP, no Push)]";
-                paint(&mut cells, width, 6, 1, &fit(skip, room), muted, bg, 0);
-                zones.push(Zone { col: 1, end: 1 + skip.len() as u16, row: 6, action: PanelHit::RemoteSkipHttps });
             }
             WizardStep::EnableServe { .. } => {
-                paint_header(&mut cells, &mut zones, cols, "Mobile Setup", Some("2/3"));
-                paint(&mut cells, width, 2, 1, &fit("Enable Tailscale HTTPS", room), fg, bg, 0);
-                paint(&mut cells, width, 3, 1, &fit("Required for PWA install & Push.", room), muted, bg, 0);
+                paint_header(&mut cells, &mut zones, &mut buttons, cols, "Mobile Setup", Some("2/3"));
+                paint(&mut cells, width, 2, 2, &fit("Enable Tailscale HTTPS", room), fg, bg, 0);
+                paint(&mut cells, width, 3, 2, &fit("Required for PWA install & Push.", room), muted, bg, 0);
                 let status_line = if page.polling_enable {
                     "Waiting for approval in browser..."
                 } else {
                     "Approve once, then return here."
                 };
-                paint(&mut cells, width, 4, 1, &fit(status_line, room), muted, bg, 0);
-                let open = "[Open Tailscale]";
-                paint(&mut cells, width, 6, 1, open, accent, bg, 0);
-                zones.push(Zone { col: 1, end: 1 + open.len() as u16, row: 6, action: PanelHit::RemoteEnableServe });
-                let chk = "[Check now]";
-                let x2 = 2 + open.len() as u16;
-                if x2 + chk.len() as u16 <= cols - 1 {
-                    paint(&mut cells, width, 6, x2, chk, accent, bg, 0);
-                    zones.push(Zone { col: x2, end: x2 + chk.len() as u16, row: 6, action: PanelHit::RemoteRetryServe });
+                paint(&mut cells, width, 4, 2, &fit(status_line, room), muted, bg, 0);
+                if rows > 9 {
+                    let lim = cols.saturating_sub(1);
+                    dividers.push(5);
+                    let end = push_btn(&mut cells, &mut zones, &mut buttons, cols, lim, 7, 2, " Open Tailscale ", accent, PanelButtonKind::Primary, PanelHit::RemoteEnableServe);
+                    push_btn(&mut cells, &mut zones, &mut buttons, cols, lim, 7, end + 1, " Check now ", fg, PanelButtonKind::Secondary, PanelHit::RemoteRetryServe);
+                    push_btn(&mut cells, &mut zones, &mut buttons, cols, lim, 9, 2, " Skip (HTTP, no Push) ", muted, PanelButtonKind::Subtle, PanelHit::RemoteSkipHttps);
                 }
-                let skip = "[Skip (HTTP, no Push)]";
-                paint(&mut cells, width, 7, 1, &fit(skip, room), muted, bg, 0);
-                zones.push(Zone { col: 1, end: 1 + skip.len() as u16, row: 7, action: PanelHit::RemoteSkipHttps });
             }
             WizardStep::ServeError { message } => {
-                paint_header(&mut cells, &mut zones, cols, "Mobile Setup", Some("2/3"));
-                paint(&mut cells, width, 2, 1, &fit("Tailscale HTTPS issue", room), fg, bg, 0);
-                paint(&mut cells, width, 3, 1, &fit(message, room), muted, bg, 0);
-                let retry = "[Retry]";
-                paint(&mut cells, width, 5, 1, retry, accent, bg, 0);
-                zones.push(Zone { col: 1, end: 1 + retry.len() as u16, row: 5, action: PanelHit::RemoteRetryServe });
-                let skip = "[Skip (HTTP)]";
-                let x2 = 2 + retry.len() as u16;
-                if x2 + skip.len() as u16 <= cols - 1 {
-                    paint(&mut cells, width, 5, x2, skip, muted, bg, 0);
-                    zones.push(Zone { col: x2, end: x2 + skip.len() as u16, row: 5, action: PanelHit::RemoteSkipHttps });
+                paint_header(&mut cells, &mut zones, &mut buttons, cols, "Mobile Setup", Some("2/3"));
+                paint(&mut cells, width, 2, 2, &fit("Tailscale HTTPS issue", room), fg, bg, 0);
+                paint(&mut cells, width, 3, 2, &fit(message, room), muted, bg, 0);
+                if rows > 6 {
+                    let lim = cols.saturating_sub(1);
+                    dividers.push(4);
+                    let end = push_btn(&mut cells, &mut zones, &mut buttons, cols, lim, 6, 2, " Retry ", accent, PanelButtonKind::Primary, PanelHit::RemoteRetryServe);
+                    push_btn(&mut cells, &mut zones, &mut buttons, cols, lim, 6, end + 1, " Skip (HTTP) ", muted, PanelButtonKind::Secondary, PanelHit::RemoteSkipHttps);
                 }
             }
             WizardStep::Ready => unreachable!(),
         }
 
-        return Some(Panel { origin_col, origin_row, cols, rows, cells, keycaps: Vec::new(), qr_rect: None, zones });
+        return Some(Panel {
+            origin_col,
+            origin_row,
+            cols,
+            rows,
+            cells,
+            keycaps: Vec::new(),
+            buttons,
+            dividers,
+            status_dot: None,
+            qr_rect: None,
+            zones,
+        });
     }
 
-    // Step 3/3: Ready — phone Tailscale reminder + QR switcher (Pair / Android / iOS).
-    use crate::remote::MobileQrMode;
+    // Step 3/3: Ready — fixed QR slot across Pair / Android / iOS so switching never resizes the popover.
     let qr_w = page.qr.map_or(0, |(w, _, _)| w);
     let qr_h = page.qr.map_or(0, |(_, h, _)| h);
+    let slot_w = page.qr_slot.0.max(qr_w).max(35);
+    let slot_h = page.qr_slot.1.max(qr_h).max(18);
     let is_https = page.mode_label == "Tailscale HTTPS";
-    let info_rows = 10u16;
-    let info_cols = 35u16;
-
-    // Prefer vertical layout when the QR fits cleanly below the checklist; otherwise
-    // place info on the left and the QR side-by-side on the right so it fits short windows.
-    let fits_vertical = qr_w > 0
-        && qr_w + 4 <= max_cols
-        && info_rows + qr_h + 1 <= max_rows;
-    let fits_horizontal = !fits_vertical
-        && qr_w > 0
-        && info_cols + qr_w + 4 <= max_cols
-        && qr_h + 2 <= max_rows;
-
-    let (cols, rows, qr_pos, text_cols, qr_too_big) = if fits_vertical {
-        let c = qr_w.saturating_add(4).max(36).min(max_cols);
-        let r = info_rows + qr_h + 1;
-        let qx = (c.saturating_sub(qr_w)) / 2;
-        (c, r, Some((qx, info_rows)), c, false)
-    } else if fits_horizontal {
-        let c = (info_cols + qr_w + 4).min(max_cols);
-        let r = (qr_h + 2).max(info_rows + 1).min(max_rows);
-        let qx = c.saturating_sub(qr_w + 2);
-        let qy = (r.saturating_sub(qr_h)) / 2;
-        (c, r, Some((qx, qy)), info_cols, false)
+    let display_addr = if is_https {
+        page.base_url.strip_prefix("https://").unwrap_or(page.base_url)
     } else {
-        let c = 36u16.min(max_cols);
-        let too_big = qr_w > 0;
-        let r = (info_rows + u16::from(too_big)).min(max_rows);
-        (c, r, None, c, too_big)
+        page.base_url
     };
 
-    let origin_col = grid_cols.saturating_sub(cols);
-    // Anchor directly below the top-bar Mobile icon, matching the AI Limits popover.
-    let origin_row = 0;
-    let mut cells = vec![Cell::blank(fg, bg); usize::from(cols) * usize::from(rows)];
-    let mut zones = Vec::new();
-    let width = usize::from(cols);
-    let text_room = usize::from(text_cols).saturating_sub(2);
-
-    paint_header(&mut cells, &mut zones, cols, "Mobile PWA", Some("3/3"));
-
-    let status_text = format!("{} · {} push", page.mode_label, page.push_subscribers);
-    paint(&mut cells, width, 1, 1, &fit(&status_text, text_room), if is_https { accent } else { muted }, bg, 0);
-    paint(&mut cells, width, 2, 1, &fit(page.base_url, text_room), muted, bg, 0);
-
-    let copy_label = if page.copied { "[Copied]" } else { "[Copy]" };
-    let mut ax = 1u16;
-    let copy_len = copy_label.chars().count() as u16;
-    paint(&mut cells, width, 3, ax, copy_label, accent, bg, 0);
-    zones.push(Zone { col: ax, end: ax + copy_len, row: 3, action: PanelHit::RemoteCopyUrl });
-    ax += copy_len + 1;
-
-    let rot_label = "[Rotate]";
-    paint(&mut cells, width, 3, ax, rot_label, accent, bg, 0);
-    zones.push(Zone { col: ax, end: ax + rot_label.len() as u16, row: 3, action: PanelHit::RemoteRotate });
-    ax += rot_label.len() as u16 + 1;
-
-    if page.push_subscribers > 0 && ax + 6 < text_cols {
-        paint(&mut cells, width, 3, ax, "[Test]", accent, bg, 0);
-        zones.push(Zone { col: ax, end: ax + 6, row: 3, action: PanelHit::RemoteTestPush });
-        ax += 7;
-    } else if !is_https && ax + 7 < text_cols {
-        paint(&mut cells, width, 3, ax, "[HTTPS]", accent, bg, 0);
-        zones.push(Zone { col: ax, end: ax + 7, row: 3, action: PanelHit::RemoteRetryServe });
-        ax += 8;
-    }
-    if ax + 5 < text_cols {
-        paint(&mut cells, width, 3, ax, "[Off]", muted, bg, 0);
-        zones.push(Zone { col: ax, end: ax + 5, row: 3, action: PanelHit::RemoteStop });
-    }
-
-    // Live phone Tailscale status reminder.
-    let (peer_msg, peer_color) = if page.mobile_peers_online > 0 {
-        ("Phone online on Tailscale", color::Rgb::new(0x34, 0xD3, 0x99).pack())
+    let dot_rgb = if is_https && page.mobile_peers_online > 0 {
+        ok_rgb
+    } else {
+        warn_rgb
+    };
+    let peer_suffix = if page.mobile_peers_online > 0 {
+        "Phone online"
     } else if page.mobile_peers_total > 0 {
-        ("Turn on Tailscale on your phone!", accent)
+        "Turn on phone VPN"
     } else {
-        ("Install Tailscale on your phone", accent)
+        "Install on phone"
     };
-    paint(&mut cells, width, 4, 1, &fit(peer_msg, text_room), peer_color, bg, 0);
-
-    // QR mode switcher: Pair URL vs Tailscale Google Play vs App Store.
-    paint(&mut cells, width, 5, 1, "QR:", muted, bg, 0);
-    let mut qx = 5u16;
-    for (mode, label) in [
-        (MobileQrMode::Pair, "[Pair]"),
-        (MobileQrMode::AndroidStore, "[Android]"),
-        (MobileQrMode::IosStore, "[iOS]"),
-    ] {
-        let len = label.len() as u16;
-        let color = if page.qr_mode == mode { accent } else { muted };
-        if qx + len < text_cols {
-            paint(&mut cells, width, 5, qx, label, color, bg, 0);
-            zones.push(Zone { col: qx, end: qx + len, row: 5, action: PanelHit::RemoteQrMode(mode) });
-        }
-        qx += len + 1;
+    let mut status_text = if is_https {
+        format!("Tailscale HTTPS · {peer_suffix}")
+    } else {
+        "HTTP fallback · No Push".to_string()
+    };
+    if page.push_subscribers > 0 {
+        status_text.push_str(&format!(" · {} push", page.push_subscribers));
     }
 
-    match page.qr_mode {
+    let hint_text = match page.qr_mode {
         MobileQrMode::Pair => {
-            paint(&mut cells, width, 7, 1, &fit("1. Turn on Tailscale on phone", text_room), muted, bg, 0);
-            paint(&mut cells, width, 8, 1, &fit("2. Scan QR -> Home Screen", text_room), muted, bg, 0);
-            if is_https {
-                paint(&mut cells, width, 9, 1, &fit("3. Tap bell to allow Push", text_room), muted, bg, 0);
+            if page.mobile_peers_online > 0 {
+                "Scan on phone, tap ↓ to install"
             } else {
-                paint(&mut cells, width, 9, 1, &fit("3. Enable HTTPS for Push", text_room), muted, bg, 0);
+                "Turn on Tailscale VPN on phone"
             }
         }
-        MobileQrMode::AndroidStore => {
-            paint(&mut cells, width, 7, 1, &fit("Google Play · Tailscale", text_room), fg, bg, 0);
-            paint(&mut cells, width, 8, 1, &fit("1. Scan QR to install app", text_room), muted, bg, 0);
-            paint(&mut cells, width, 9, 1, &fit("2. Sign in & turn on VPN", text_room), muted, bg, 0);
+        MobileQrMode::AndroidStore => "Google Play · Install Tailscale",
+        MobileQrMode::IosStore => "App Store · Install Tailscale",
+    };
+
+    let vertical_rows = 11 + slot_h;
+    let fits_vertical = slot_w + 6 <= max_cols && vertical_rows <= max_rows;
+    let info_cols = 38u16;
+    let fits_horizontal = !fits_vertical && info_cols + slot_w + 6 <= max_cols && slot_h + 2 <= max_rows;
+
+    let mut buttons = Vec::new();
+    let mut dividers = Vec::new();
+    let mut zones = Vec::new();
+    let status_dot;
+    let qr_pos;
+    let cols;
+    let rows;
+    let mut cells;
+
+    if fits_vertical {
+        cols = (slot_w + 8).max(46).min(max_cols);
+        rows = vertical_rows;
+        let width = usize::from(cols);
+        let room = width.saturating_sub(6);
+        cells = vec![Cell::blank(fg, bg); width * usize::from(rows)];
+
+        paint_header(&mut cells, &mut zones, &mut buttons, cols, "Mobile Companion", Some("3/3"));
+        status_dot = Some((2, 1, dot_rgb));
+        paint(&mut cells, width, 1, 4, &fit(&status_text, room), if is_https { fg } else { warn_rgb.pack() }, bg, 0);
+        paint(&mut cells, width, 2, 4, &fit(display_addr, room), muted, bg, 0);
+        dividers.push(3);
+
+        // Segmented QR mode tabs.
+        let lim = cols.saturating_sub(1);
+        let mut qx = 2u16;
+        for (mode, label) in [
+            (MobileQrMode::Pair, "  Pair  "),
+            (MobileQrMode::AndroidStore, " Android "),
+            (MobileQrMode::IosStore, "  iOS  "),
+        ] {
+            let active = page.qr_mode == mode;
+            let end = push_btn(
+                &mut cells,
+                &mut zones,
+                &mut buttons,
+                cols,
+                lim,
+                4,
+                qx,
+                label,
+                if active { fg } else { muted },
+                if active { PanelButtonKind::Primary } else { PanelButtonKind::Subtle },
+                PanelHit::RemoteQrMode(mode),
+            );
+            qx = end + 1;
         }
-        MobileQrMode::IosStore => {
-            paint(&mut cells, width, 7, 1, &fit("App Store · Tailscale", text_room), fg, bg, 0);
-            paint(&mut cells, width, 8, 1, &fit("1. Scan QR to install app", text_room), muted, bg, 0);
-            paint(&mut cells, width, 9, 1, &fit("2. Sign in & turn on VPN", text_room), muted, bg, 0);
+
+        // Centered QR inside fixed slot.
+        qr_pos = if qr_w > 0 && qr_h > 0 {
+            let qx = (cols.saturating_sub(qr_w)) / 2;
+            let qy = 6 + (slot_h.saturating_sub(qr_h)) / 2;
+            Some((qx, qy))
+        } else {
+            None
+        };
+
+        let hint_row = 7 + slot_h;
+        let div_row = 8 + slot_h;
+        let foot_row = 9 + slot_h;
+        paint(&mut cells, width, hint_row, 2, &fit(hint_text, width.saturating_sub(4)), muted, bg, 0);
+        dividers.push(div_row);
+
+        let copy_fg = if page.copied { ok } else { fg };
+        if !is_https {
+            let copy_lbl = if page.copied { " Copied ✓ " } else { " Copy " };
+            let end1 = push_btn(&mut cells, &mut zones, &mut buttons, cols, lim, foot_row, 2, copy_lbl, copy_fg, PanelButtonKind::Secondary, PanelHit::RemoteCopyUrl);
+            let end2 = push_btn(&mut cells, &mut zones, &mut buttons, cols, lim, foot_row, end1 + 1, " Rotate ", fg, PanelButtonKind::Secondary, PanelHit::RemoteRotate);
+            push_btn(&mut cells, &mut zones, &mut buttons, cols, lim, foot_row, end2 + 1, " Enable HTTPS ", accent, PanelButtonKind::Primary, PanelHit::RemoteRetryServe);
+            push_btn(&mut cells, &mut zones, &mut buttons, cols, lim, foot_row, cols.saturating_sub(7), " Off ", muted, PanelButtonKind::Danger, PanelHit::RemoteStop);
+        } else {
+            let copy_lbl = if page.copied { " Copied ✓ " } else { " Copy URL " };
+            let end1 = push_btn(&mut cells, &mut zones, &mut buttons, cols, lim, foot_row, 2, copy_lbl, copy_fg, PanelButtonKind::Secondary, PanelHit::RemoteCopyUrl);
+            let end2 = push_btn(&mut cells, &mut zones, &mut buttons, cols, lim, foot_row, end1 + 1, " Rotate ", fg, PanelButtonKind::Secondary, PanelHit::RemoteRotate);
+            if page.push_subscribers > 0 {
+                push_btn(&mut cells, &mut zones, &mut buttons, cols, lim, foot_row, end2 + 1, " Test ", fg, PanelButtonKind::Secondary, PanelHit::RemoteTestPush);
+            }
+            push_btn(&mut cells, &mut zones, &mut buttons, cols, lim, foot_row, cols.saturating_sub(12), " Turn off ", muted, PanelButtonKind::Danger, PanelHit::RemoteStop);
         }
-    }
-    if qr_too_big && 10 < rows {
-        paint(&mut cells, width, 10, 1, &fit("Enlarge window for QR", text_room), muted, bg, 0);
+    } else if fits_horizontal {
+        cols = (info_cols + slot_w + 6).min(max_cols);
+        rows = (slot_h + 2).max(12).min(max_rows);
+        let width = usize::from(cols);
+        let room = usize::from(info_cols).saturating_sub(4);
+        let info_lim = info_cols.saturating_sub(1);
+        cells = vec![Cell::blank(fg, bg); width * usize::from(rows)];
+
+        paint_header(&mut cells, &mut zones, &mut buttons, cols, "Mobile Companion", Some("3/3"));
+        status_dot = Some((2, 2, dot_rgb));
+        paint(&mut cells, width, 2, 4, &fit(&status_text, room.saturating_sub(2)), if is_https { fg } else { warn_rgb.pack() }, bg, 0);
+        paint(&mut cells, width, 3, 4, &fit(display_addr, room.saturating_sub(2)), muted, bg, 0);
+
+        // Segmented QR mode tabs inside the left column (stride = full panel `cols`).
+        let mut qx = 2u16;
+        for (mode, label) in [
+            (MobileQrMode::Pair, " Pair "),
+            (MobileQrMode::AndroidStore, " Android "),
+            (MobileQrMode::IosStore, " iOS "),
+        ] {
+            let active = page.qr_mode == mode;
+            let end = push_btn(
+                &mut cells,
+                &mut zones,
+                &mut buttons,
+                cols,
+                info_lim,
+                5,
+                qx,
+                label,
+                if active { fg } else { muted },
+                if active { PanelButtonKind::Primary } else { PanelButtonKind::Subtle },
+                PanelHit::RemoteQrMode(mode),
+            );
+            qx = end + 1;
+        }
+
+        paint(&mut cells, width, 7, 2, &fit(hint_text, room), muted, bg, 0);
+
+        let foot_row = rows.saturating_sub(2).max(9);
+        let copy_lbl = if page.copied { " Copied " } else { " Copy " };
+        let copy_fg = if page.copied { ok } else { fg };
+        let mut ax = 2u16;
+        ax = push_btn(&mut cells, &mut zones, &mut buttons, cols, info_lim, foot_row, ax, copy_lbl, copy_fg, PanelButtonKind::Secondary, PanelHit::RemoteCopyUrl) + 1;
+        ax = push_btn(&mut cells, &mut zones, &mut buttons, cols, info_lim, foot_row, ax, " Rotate ", fg, PanelButtonKind::Secondary, PanelHit::RemoteRotate) + 1;
+        if page.push_subscribers > 0 {
+            ax = push_btn(&mut cells, &mut zones, &mut buttons, cols, info_lim, foot_row, ax, " Test ", fg, PanelButtonKind::Secondary, PanelHit::RemoteTestPush) + 1;
+        } else if !is_https {
+            ax = push_btn(&mut cells, &mut zones, &mut buttons, cols, info_lim, foot_row, ax, " HTTPS ", accent, PanelButtonKind::Primary, PanelHit::RemoteRetryServe) + 1;
+        }
+        push_btn(&mut cells, &mut zones, &mut buttons, cols, info_lim, foot_row, ax, " Off ", muted, PanelButtonKind::Danger, PanelHit::RemoteStop);
+
+        qr_pos = if qr_w > 0 && qr_h > 0 {
+            let slot_x = info_cols + 2;
+            let qx = slot_x + (slot_w.saturating_sub(qr_w)) / 2;
+            let qy = 1 + (rows.saturating_sub(2).saturating_sub(qr_h)) / 2;
+            Some((qx, qy))
+        } else {
+            None
+        };
+    } else {
+        cols = 40u16.min(max_cols);
+        let lim = cols.saturating_sub(1);
+        let too_big = qr_w > 0;
+        rows = (10 + u16::from(too_big)).min(max_rows);
+        let width = usize::from(cols);
+        let room = width.saturating_sub(4);
+        cells = vec![Cell::blank(fg, bg); width * usize::from(rows)];
+
+        paint_header(&mut cells, &mut zones, &mut buttons, cols, "Mobile Companion", Some("3/3"));
+        status_dot = Some((2, 1, dot_rgb));
+        paint(&mut cells, width, 1, 4, &fit(&status_text, room.saturating_sub(2)), if is_https { fg } else { warn_rgb.pack() }, bg, 0);
+        paint(&mut cells, width, 2, 4, &fit(display_addr, room.saturating_sub(2)), muted, bg, 0);
+        dividers.push(3);
+        paint(&mut cells, width, 5, 2, &fit(hint_text, room), muted, bg, 0);
+        if too_big && rows > 6 {
+            paint(&mut cells, width, 6, 2, &fit("Enlarge window to display QR", room), muted, bg, 0);
+        }
+        if rows > 8 {
+            dividers.push(rows - 3);
+            let copy_lbl = if page.copied { " Copied " } else { " Copy " };
+            let end1 = push_btn(&mut cells, &mut zones, &mut buttons, cols, lim, rows - 2, 2, copy_lbl, if page.copied { ok } else { fg }, PanelButtonKind::Secondary, PanelHit::RemoteCopyUrl);
+            push_btn(&mut cells, &mut zones, &mut buttons, cols, lim, rows - 2, end1 + 1, " Rotate ", fg, PanelButtonKind::Secondary, PanelHit::RemoteRotate);
+            push_btn(&mut cells, &mut zones, &mut buttons, cols, lim, rows - 2, cols.saturating_sub(7), " Off ", muted, PanelButtonKind::Danger, PanelHit::RemoteStop);
+        }
+        qr_pos = None;
     }
 
+    let origin_col = grid_cols.saturating_sub(cols);
+    let origin_row = 0;
+    let width = usize::from(cols);
     let mut qr_rect = None;
     if let (Some((qw, qh, chars)), Some((qr_col, qr_row))) = (page.qr, qr_pos) {
         let qr_fg = color::Rgb::new(0x00, 0x00, 0x00).pack();
@@ -1470,7 +1647,19 @@ fn render_mobile(grid_cols: u16, grid_rows: u16, theme: Theme, page: MobilePage<
         qr_rect = Some((qr_col, qr_row, qw, qh));
     }
 
-    Some(Panel { origin_col, origin_row, cols, rows, cells, keycaps: Vec::new(), qr_rect, zones })
+    Some(Panel {
+        origin_col,
+        origin_row,
+        cols,
+        rows,
+        cells,
+        keycaps: Vec::new(),
+        buttons,
+        dividers,
+        status_dot,
+        qr_rect,
+        zones,
+    })
 }
 
 /// How far the shortcut list can scroll for a grid of `grid_rows`.
@@ -1546,7 +1735,19 @@ fn render_keys(grid_cols: u16, grid_rows: u16, theme: Theme, scroll: u16) -> Opt
         }
     }
 
-    Some(Panel { origin_col, origin_row, cols, rows, cells, keycaps, qr_rect: None, zones })
+    Some(Panel {
+        origin_col,
+        origin_row,
+        cols,
+        rows,
+        cells,
+        keycaps,
+        buttons: Vec::new(),
+        dividers: Vec::new(),
+        status_dot: None,
+        qr_rect: None,
+        zones,
+    })
 }
 
 /// Columns a chord occupies, including a blank cell of padding on either side of each key.
@@ -1791,11 +1992,12 @@ mod tests {
                 push_subscribers: 0,
                 copied: false,
                 qr: None,
+                qr_slot: (0, 0),
             }),
         )
         .expect("step0");
         assert_eq!(step0.origin_row, 0, "anchors directly under the top bar");
-        assert_eq!(step0.hit(step0.origin_col + 2, step0.origin_row + 5), Some(PanelHit::RemoteStart));
+        assert_eq!(step0.hit(step0.origin_col + 3, step0.origin_row + 6), Some(PanelHit::RemoteStart));
 
         // Step 1/3: ConnectTailscale
         let step1 = render_panel(
@@ -1812,10 +2014,11 @@ mod tests {
                 push_subscribers: 0,
                 copied: false,
                 qr: None,
+                qr_slot: (0, 0),
             }),
         )
         .expect("step1");
-        assert_eq!(step1.hit(step1.origin_col + 2, step1.origin_row + 5), Some(PanelHit::RemoteRetryServe));
+        assert_eq!(step1.hit(step1.origin_col + 3, step1.origin_row + 7), Some(PanelHit::RemoteRetryServe));
         assert!(step1.qr_rect.is_none());
 
         // Step 2/3: NeedsOperator
@@ -1833,16 +2036,17 @@ mod tests {
                 push_subscribers: 0,
                 copied: false,
                 qr: None,
+                qr_slot: (0, 0),
             }),
         )
         .expect("step_op");
         if crate::remote::tailscale::supports_pkexec() {
-            assert_eq!(step_op.hit(step_op.origin_col + 2, step_op.origin_row + 5), Some(PanelHit::RemoteAuthorizeOperator));
-            assert_eq!(step_op.hit(step_op.origin_col + 15, step_op.origin_row + 5), Some(PanelHit::RemoteCopyOperator));
+            assert_eq!(step_op.hit(step_op.origin_col + 3, step_op.origin_row + 6), Some(PanelHit::RemoteAuthorizeOperator));
+            assert_eq!(step_op.hit(step_op.origin_col + 15, step_op.origin_row + 6), Some(PanelHit::RemoteCopyOperator));
         } else {
-            assert_eq!(step_op.hit(step_op.origin_col + 2, step_op.origin_row + 5), Some(PanelHit::RemoteCopyOperator));
+            assert_eq!(step_op.hit(step_op.origin_col + 3, step_op.origin_row + 6), Some(PanelHit::RemoteCopyOperator));
         }
-        assert_eq!(step_op.hit(step_op.origin_col + 2, step_op.origin_row + 6), Some(PanelHit::RemoteSkipHttps));
+        assert_eq!(step_op.hit(step_op.origin_col + 3, step_op.origin_row + 8), Some(PanelHit::RemoteSkipHttps));
 
         // Step 2/3: EnableServe
         let step2 = render_panel(
@@ -1859,14 +2063,16 @@ mod tests {
                 push_subscribers: 0,
                 copied: false,
                 qr: None,
+                qr_slot: (0, 0),
             }),
         )
         .expect("step2");
-        assert_eq!(step2.hit(step2.origin_col + 2, step2.origin_row + 6), Some(PanelHit::RemoteEnableServe));
-        assert_eq!(step2.hit(step2.origin_col + 2, step2.origin_row + 7), Some(PanelHit::RemoteSkipHttps));
+        assert_eq!(step2.hit(step2.origin_col + 3, step2.origin_row + 7), Some(PanelHit::RemoteEnableServe));
+        assert_eq!(step2.hit(step2.origin_col + 3, step2.origin_row + 9), Some(PanelHit::RemoteSkipHttps));
         assert!(step2.qr_rect.is_none());
 
-        // Step 3/3: Ready (vertical layout on tall window)
+        // Step 3/3: Ready (vertical layout on tall window) with fixed QR slot across Pair/Android/iOS.
+        let slot = (qr.0.max(37), qr.1.max(20));
         let mobile = render_panel(
             80,
             40,
@@ -1892,20 +2098,58 @@ mod tests {
                 push_subscribers: 1,
                 copied: false,
                 qr: Some((qr.0, qr.1, &qr.2)),
+                qr_slot: slot,
             }),
         )
         .expect("mobile");
         assert_eq!(mobile.origin_row, 0);
-        assert_eq!(mobile.hit(mobile.origin_col + 1, mobile.origin_row), Some(PanelHit::RemoteBack));
-        assert_eq!(mobile.hit(mobile.origin_col + 2, mobile.origin_row + 3), Some(PanelHit::RemoteCopyUrl));
-        assert_eq!(mobile.hit(mobile.origin_col + 13, mobile.origin_row + 5), Some(PanelHit::RemoteQrMode(MobileQrMode::AndroidStore)));
-        assert_eq!(mobile.hit(mobile.origin_col + 23, mobile.origin_row + 5), Some(PanelHit::RemoteQrMode(MobileQrMode::IosStore)));
+        assert_eq!(mobile.hit(mobile.origin_col + 2, mobile.origin_row), Some(PanelHit::RemoteBack));
+        assert_eq!(mobile.hit(mobile.origin_col + 3, mobile.origin_row + 4), Some(PanelHit::RemoteQrMode(MobileQrMode::Pair)));
+        assert_eq!(mobile.hit(mobile.origin_col + 12, mobile.origin_row + 4), Some(PanelHit::RemoteQrMode(MobileQrMode::AndroidStore)));
+        assert_eq!(mobile.hit(mobile.origin_col + 22, mobile.origin_row + 4), Some(PanelHit::RemoteQrMode(MobileQrMode::IosStore)));
+        let foot = 9 + slot.1;
+        assert_eq!(mobile.hit(mobile.origin_col + 3, mobile.origin_row + foot), Some(PanelHit::RemoteCopyUrl));
         assert!(mobile.qr_rect.is_some());
+        assert!(!mobile.buttons.is_empty());
+        assert!(!mobile.dividers.is_empty());
+        assert!(mobile.status_dot.is_some());
 
-        // Step 3/3: Short window (22 rows) switches to horizontal side-by-side layout and still renders QR.
+        // Switching to iOS with a slightly smaller QR keeps the exact same outer panel size.
+        let mobile_ios = render_panel(
+            80,
+            40,
+            theme,
+            "JetBrains Mono",
+            15.0,
+            0,
+            false,
+            true,
+            RestoreMode::Crash,
+            true,
+            None,
+            None,
+            Some(MobilePage {
+                step: &WizardStep::Ready,
+                show_back: true,
+                polling_enable: false,
+                qr_mode: MobileQrMode::IosStore,
+                mobile_peers_total: 1,
+                mobile_peers_online: 1,
+                mode_label: "Tailscale HTTPS",
+                base_url: "https://host.ts.net:8443",
+                push_subscribers: 1,
+                copied: false,
+                qr: Some((qr.0.saturating_sub(4), qr.1.saturating_sub(2), &qr.2)),
+                qr_slot: slot,
+            }),
+        )
+        .expect("mobile_ios");
+        assert_eq!((mobile.cols, mobile.rows), (mobile_ios.cols, mobile_ios.rows), "fixed QR slot prevents resize flicker");
+
+        // Step 3/3: Short window (24 rows) switches to horizontal side-by-side layout and still renders QR.
         let mobile_short = render_panel(
             90,
-            22,
+            24,
             theme,
             "JetBrains Mono",
             15.0,
@@ -1928,10 +2172,23 @@ mod tests {
                 push_subscribers: 0,
                 copied: false,
                 qr: Some((qr.0, qr.1, &qr.2)),
+                qr_slot: (qr.0, qr.1),
             }),
         )
         .expect("mobile_short");
-        assert!(mobile_short.qr_rect.is_some(), "QR should fit side-by-side on 90x22");
+        assert!(mobile_short.qr_rect.is_some(), "QR should fit side-by-side on 90x24");
+        let row_str = |panel: &Panel, row: u16| -> String {
+            let start = usize::from(row) * usize::from(panel.cols);
+            panel.cells[start..start + usize::from(panel.cols)]
+                .iter()
+                .filter_map(|c| char::from_u32(c.cp))
+                .collect()
+        };
+        let short_tabs = row_str(&mobile_short, 5);
+        assert!(short_tabs.contains("Pair") && short_tabs.contains("Android") && short_tabs.contains("iOS"), "row 5 tabs missing: {short_tabs:?}");
+        assert!(!row_str(&mobile_short, 2).contains("Pair"), "button label leaked onto row 2");
+        let short_foot = row_str(&mobile_short, mobile_short.rows.saturating_sub(2).max(9));
+        assert!(short_foot.contains("Copy"), "footer row missing Copy: {short_foot:?}");
         let key_row = &keys.cells[usize::from(keys.cols)..usize::from(keys.cols) * 2];
         let key_text: String = key_row.iter().filter_map(|cell| char::from_u32(cell.cp)).collect();
         let title_at = key_text.find("new tab").expect("title");

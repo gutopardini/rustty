@@ -103,6 +103,7 @@ pub struct Renderer {
     glass: Option<f32>,
     glass_layer: Option<Glass>,
     selection: (u32, u32),
+    cursor_visible: bool,
     presented: Option<Presented>,
     overlay_gpu: Vec<GpuCell>,
     upload_scratch: Vec<u8>,
@@ -515,6 +516,7 @@ impl Renderer {
             glass: None,
             glass_layer: None,
             selection: (0, 0),
+            cursor_visible: true,
             presented: None,
             overlay_gpu: Vec::new(),
             upload_scratch: Vec::new(),
@@ -852,6 +854,11 @@ impl Renderer {
         self.selection = span;
     }
 
+    /// Shows or hides the terminal cursor (hidden while a panel or dialog covers the grid).
+    pub fn set_cursor_visible(&mut self, visible: bool) {
+        self.cursor_visible = visible;
+    }
+
     /// Rewrites the uniforms from the last uploaded grid. The parser is not involved.
     pub fn refresh_cached(&mut self, show_composer: bool, accent: Rgb, scrollbar: Range<u32>) -> bool {
         let Some(frame) = self.presented else {
@@ -1138,8 +1145,8 @@ impl Renderer {
         scrollbar: Range<u32>,
     ) -> Uniforms {
         let (cursor_col, cursor_row, cursor_on) = match frame.cursor {
-            Some((col, row)) => (u32::from(col), u32::from(row), 1),
-            None => (0, 0, 0),
+            Some((col, row)) if self.cursor_visible => (u32::from(col), u32::from(row), 1),
+            _ => (0, 0, 0),
         };
         let cell_w = self.cell_px_w.max(1.0);
         let cell_h = self.cell_px_h.max(1.0);

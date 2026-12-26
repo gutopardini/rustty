@@ -182,7 +182,7 @@ This preview targets Apple Silicon Macs. The app in the disk image is ad hoc sig
 
 Use `⌘T` to open a tab, `⌘W` to close it, and `⌘C` / `⌘V` for the clipboard.
 The macOS window uses native window controls and shows the active directory in the
-title for a plain shell. The tab bar appears when you open a second tab.
+title for a plain shell. The tab bar (with the active tab and `+` button) is always shown.
 Rustty uses Menlo by default. Set `RUSTTY_SYMBOL_FONT` to a Nerd Font symbols file
 when running from a shell, or place `SymbolsNerdFontMono-Regular.ttf` in
 `~/Library/Fonts` to use its glyphs when launching from Finder.

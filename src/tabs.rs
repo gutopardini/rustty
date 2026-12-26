@@ -1063,4 +1063,14 @@ mod tests {
         draft.insert("\nab");
         assert_eq!(draft.text, "abtwo");
     }
+
+    #[test]
+    fn single_tab_renders_active_tab_and_new_tab_button() {
+        let bar = render_bar(&["shell".into()], &[None], 0, 80, crate::color::theme(0), false);
+        assert_eq!(bar.spans.len(), 1);
+        assert_eq!(bar.selected, 0);
+        let new_tab = bar.new_tab.as_ref().expect("single tab must show + button");
+        assert_eq!(new_tab.start, bar.spans[0].end);
+        assert_eq!(hit(&bar, new_tab.start + 1), Some(BarHit::NewTab));
+    }
 }

@@ -222,17 +222,50 @@ fn layers_icon(p: vec2<f32>, center: vec2<f32>, side: f32, icon: u32, light: boo
     return out;
 }
 
-// Crisp rounded smartphone outline with a bottom home-indicator bar (icon = 12).
-fn phone_cover_at(p: vec2<f32>, center: vec2<f32>, side: f32) -> f32 {
-    let half_w = 0.215 * side;
-    let half_h = 0.36 * side;
-    let rr = 0.08 * side;
-    let stroke = max(0.068 * side, 1.0);
-    let d_body = abs(sd_round(p, center, vec2<f32>(half_w, half_h), rr)) - stroke * 0.5;
-    let bar_y = center.y + half_h - 0.12 * side;
-    let bar_half = 0.085 * side;
-    let d_bar = segment_distance(p, vec2<f32>(center.x - bar_half, bar_y), vec2<f32>(center.x + bar_half, bar_y)) - stroke * 0.42;
-    return clamp(0.5 - min(d_body, d_bar), 0.0, 1.0);
+// Bold monochrome smartphone silhouette with a recessed screen (optionally tinted) and chin pill (icon = 12).
+fn phone_icon(
+    p: vec2<f32>,
+    center: vec2<f32>,
+    side: f32,
+    bezel_col: vec3<f32>,
+    bezel_a: f32,
+    screen_tint: vec4<f32>,
+    light: bool,
+) -> vec4<f32> {
+    let half_w = 0.175 * side;
+    let half_h = 0.270 * side;
+    let rr = 0.068 * side;
+    let d_outer = sd_round(p, center, vec2<f32>(half_w, half_h), rr);
+
+    let screen_c = center + vec2<f32>(0.0, -0.022 * side);
+    let screen_h = vec2<f32>(0.118 * side, 0.172 * side);
+    let screen_r = 0.028 * side;
+    let d_screen = sd_round(p, screen_c, screen_h, screen_r);
+
+    let chin_c = center + vec2<f32>(0.0, 0.208 * side);
+    let chin_h = vec2<f32>(0.042 * side, 0.014 * side);
+    let d_chin = sd_round(p, chin_c, chin_h, chin_h.y);
+
+    let d_bezel = max(d_outer, -min(d_screen, d_chin));
+    let bezel_mask = clamp(0.5 - d_bezel, 0.0, 1.0);
+    let ba = bezel_mask * bezel_a;
+    var out = vec4<f32>(bezel_col * ba, ba);
+
+    if (screen_tint.a > 0.01) {
+        let screen_mask = clamp(0.5 - d_screen, 0.0, 1.0);
+        let u = clamp((p.x - (screen_c.x - screen_h.x)) / max(2.0 * screen_h.x, 1.0), 0.0, 1.0);
+        let v = clamp((p.y - (screen_c.y - screen_h.y)) / max(2.0 * screen_h.y, 1.0), 0.0, 1.0);
+        let g = clamp((u + v) * 0.5, 0.0, 1.0);
+        let hi = min(screen_tint.rgb * 1.18 + vec3<f32>(0.05, 0.12, 0.12), vec3<f32>(1.0));
+        let lo = screen_tint.rgb * 0.86;
+        var s_col = mix(hi, lo, g);
+        if (light) {
+            s_col = s_col * 0.88;
+        }
+        let sa = screen_mask * screen_tint.a;
+        out = over(vec4<f32>(s_col * sa, sa), out);
+    }
+    return out;
 }
 
 // The window controls as strokes, all with one weight, sized on the button.
@@ -449,6 +482,17 @@ fn fs(in: VsOut) -> @location(0) vec4<f32> {
     let depth = -d;
 
     if (shape.kind == KEYCAP) {
+        if (shape.tint.a > 0.001 || shape.lit > 0.001) {
+            // Rounded UI button pill (e.g. Mobile Companion controls and segmented tabs).
+            let neutral = select(vec3<f32>(1.0), vec3<f32>(0.0), light);
+            let base_rgb = select(neutral, shape.tint.rgb, shape.tint.a > 0.001);
+            let fill_a = clamp(shape.tint.a + shape.lit * select(0.11, 0.08, light), 0.0, 0.34) * cover;
+            var out = vec4<f32>(base_rgb * fill_a, fill_a);
+            let rim_base = select(0.22, 0.52, shape.tint.a > 0.10);
+            let rim_a = clamp(rim_base + shape.lit * 0.24, 0.0, 0.80);
+            let rim = (1.0 - smoothstep(0.0, 1.05 * s, abs(d))) * rim_a;
+            return over(vec4<f32>(base_rgb * rim, rim), out);
+        }
         // Stroke only. The center stays clear so the glass sheet, or the panel, is the fill.
         // The stroke is the inverse of the theme, heavier along the bottom edge like a key.
         let rim_rgb = select(vec3<f32>(1.0), vec3<f32>(0.0), light);
@@ -722,11 +766,11 @@ fn fs(in: VsOut) -> @location(0) vec4<f32> {
             return over(vec4<f32>(ink_col * a, a), out);
         }
         if (icon == 12u) {
-            let ink_col = select(vec3<f32>(look.ink), shape.tint.rgb, shape.tint.a > 0.0);
-            let base_a = select(look.ink_alpha, shape.tint.a, shape.tint.a > 0.0);
+            let bezel_col = select(vec3<f32>(look.ink), vec3<f32>(0.16), light);
+            let bezel_a = clamp(look.ink_alpha + shape.lit * 0.12, 0.0, 1.0);
             let side = 2.0 * min(half.x, half.y);
-            let a = phone_cover_at(p, center, side * 0.92) * clamp(base_a + shape.lit * 0.12, 0.0, 1.0);
-            return over(vec4<f32>(ink_col * a, a), out);
+            let mark = phone_icon(p, center, side * 0.92, bezel_col, bezel_a, shape.tint, light);
+            return over(mark, out);
         }
         let side = 2.0 * min(half.x, half.y);
         let mark = layers_icon(p, center, side * 0.92, icon, light);
@@ -877,7 +921,8 @@ fn fs(in: VsOut) -> @location(0) vec4<f32> {
     color = over(vec4<f32>(0.0, 0.0, 0.0, inner_top * cover), color);
 
     // A tinted button, such as the one that closes the tabs, takes its color under the frost.
-    if (shape.tint.a > 0.0) {
+    // The mobile icon uses `tint` exclusively for its glowing inner screen instead.
+    if (shape.tint.a > 0.0 && u32(shape.icon + 0.5) != 12u) {
         let tint = vec4<f32>(shape.tint.rgb * shape.tint.a, shape.tint.a) * cover;
         color = over(color, tint);
     }
@@ -885,10 +930,9 @@ fn fs(in: VsOut) -> @location(0) vec4<f32> {
     let icon = u32(shape.icon + 0.5);
     if (icon == 12u) {
         let side = 2.0 * min(half.x, half.y);
-        let mark = phone_cover_at(p, center, side * 0.78);
         let ink = look.ink + shape.lit * look.ink_lit;
-        let a = mark * look.ink_alpha;
-        color = over(vec4<f32>(vec3<f32>(ink) * a, a), color);
+        let mark = phone_icon(p, center, side, vec3<f32>(ink), look.ink_alpha, shape.tint, light);
+        color = over(mark, color);
     } else if (icon >= 6u) {
         let side = 2.0 * min(half.x, half.y);
         let mark = layers_icon(p, center, side * 0.80, icon, light);

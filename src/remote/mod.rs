@@ -605,6 +605,7 @@ pub struct RemoteServer {
     serve_started: bool,
     https_port: u16,
     cached_qr: Option<(String, u16, u16, Vec<char>)>,
+    cached_qr_slot: Option<(String, u16, u16)>,
 }
 
 impl RemoteServer {
@@ -620,6 +621,7 @@ impl RemoteServer {
             serve_started: false,
             https_port: tailscale::DEFAULT_HTTPS_PORT,
             cached_qr: None,
+            cached_qr_slot: None,
         }
     }
 
@@ -657,6 +659,7 @@ impl RemoteServer {
         self.stop = Some(Arc::clone(&stop));
         self.threads = threads;
         self.cached_qr = None;
+        self.cached_qr_slot = None;
 
         // Detect Tailscale and configure `tailscale serve` off the UI thread.
         self.refresh_tailscale(bound_port, stop);
@@ -675,6 +678,7 @@ impl RemoteServer {
         self.hub.set_skip_https(false);
         self.hub.set_checking(true);
         self.cached_qr = None;
+        self.cached_qr_slot = None;
         self.refresh_tailscale(port, stop);
     }
 
@@ -700,6 +704,7 @@ impl RemoteServer {
         }
         self.hub.set_skip_https(true);
         self.cached_qr = None;
+        self.cached_qr_slot = None;
         self.hub.emit_command(RemoteCommand::StatusChanged);
     }
 
@@ -928,6 +933,7 @@ impl RemoteServer {
         };
         self.serve_started = false;
         self.cached_qr = None;
+        self.cached_qr_slot = None;
         if was_running && serve_active {
             let https_port = self.https_port;
             let _ = std::thread::Builder::new()
@@ -938,6 +944,7 @@ impl RemoteServer {
 
     pub fn rotate_token(&mut self) -> String {
         self.cached_qr = None;
+        self.cached_qr_slot = None;
         self.hub.rotate_token(&self.state_dir)
     }
 
@@ -990,6 +997,36 @@ impl RemoteServer {
         self.cached_qr
             .as_ref()
             .map(|(_, cols, rows, chars)| (*cols, *rows, chars.as_slice()))
+    }
+
+    /// Returns the maximum QR code `(cols, rows)` across Pair, Android, and iOS payloads
+    /// so Step 3/3 keeps a fixed popover size when switching between QR modes.
+    pub fn qr_max_dimensions(&mut self) -> (u16, u16) {
+        let pairing_url = self.hub.status().pairing_url;
+        if let Some((cached, w, h)) = &self.cached_qr_slot
+            && cached == &pairing_url
+        {
+            return (*w, *h);
+        }
+        let mut max_w = 0u16;
+        let mut max_h = 0u16;
+        for payload in [
+            pairing_url.as_str(),
+            tailscale::ANDROID_STORE_URL,
+            tailscale::IOS_STORE_URL,
+        ] {
+            if let Some((w, h, _)) = qr::render_qr_halfblocks(payload) {
+                max_w = max_w.max(w);
+                max_h = max_h.max(h);
+            }
+        }
+        let slot = if max_w > 0 && max_h > 0 {
+            (max_w, max_h)
+        } else {
+            (35, 18)
+        };
+        self.cached_qr_slot = Some((pairing_url, slot.0, slot.1));
+        slot
     }
 }
 

@@ -728,6 +728,7 @@ struct App {
     key_bracketed: bool,
     panel_dirty: bool,
     panel: Option<Panel>,
+    panel_hover: Option<PanelHit>,
     confirm_close: bool,
     confirm_dirty: bool,
     close_dialog: Option<Dialog>,
@@ -993,10 +994,6 @@ impl App {
                 session,
             },
         );
-        if self.tabs.len() == 2 {
-            // The tab bar appears and takes its rows from the grid.
-            self.fit();
-        }
         self.focus_tab(insert_at);
         self.mark_session_dirty();
         self.sync_remote_state();
@@ -1192,9 +1189,6 @@ impl App {
         }
         if opened > 0 {
             let target = (base_index + snapshot.active.min(opened - 1)).min(self.tabs.len() - 1);
-            if self.tabs.len() > 1 {
-                self.fit();
-            }
             self.focus_tab(target);
             self.flush_session(false);
         }
@@ -1338,11 +1332,6 @@ impl App {
         }
         if self.active >= self.tabs.len() {
             self.active = self.tabs.len() - 1;
-        }
-        if self.tabs.len() == 1 {
-            // The tab bar goes away and gives its rows back to the grid.
-            self.commit_label_edit();
-            self.fit();
         }
         let active = self.active;
         self.focus_tab(active);
@@ -1745,6 +1734,7 @@ impl App {
         gpu.set_corner_radius(corner_radius(window));
         gpu.set_clear(theme.bg);
         gpu.set_selection(selection);
+        gpu.set_cursor_visible(show_terminal);
         let tab_id = self.tabs[active].id;
         if let Some(snap) = snap {
             if !snap.suspended {
@@ -1867,6 +1857,10 @@ impl App {
             blur.sync(self.ui.glass, size.width, size.height, corner_radius(window), window.scale_factor());
         }
         if self.ui.open {
+            let prev_rect = self
+                .panel
+                .as_ref()
+                .map(|p| (p.origin_col, p.origin_row, p.cols, p.rows));
             let page = self.glass_page.then_some(settings::GlassPage {
                 tune: self.ui.glass_tune,
                 light: is_light(theme),
@@ -1874,10 +1868,15 @@ impl App {
             });
             let keys = self.keys_page.then_some(self.keys_scroll);
             let mobile_status = self.mobile_page.then(|| self.remote.status());
-            let mobile_qr = if mobile_status
+            let is_ready = mobile_status
                 .as_ref()
-                .is_some_and(|s| matches!(s.step, remote::WizardStep::Ready))
-            {
+                .is_some_and(|s| matches!(s.step, remote::WizardStep::Ready));
+            let mobile_qr_slot = if is_ready {
+                self.remote.qr_max_dimensions()
+            } else {
+                (0, 0)
+            };
+            let mobile_qr = if is_ready {
                 self.remote
                     .qr_for_mode(self.mobile_qr_mode)
                     .map(|(w, h, c)| (w, h, c))
@@ -1899,8 +1898,9 @@ impl App {
                 push_subscribers: status.push_subscribers,
                 copied: mobile_copied,
                 qr: mobile_qr,
+                qr_slot: mobile_qr_slot,
             });
-            self.panel = settings::render_panel(
+            let mut next_panel = settings::render_panel(
                 self.grid_cols,
                 self.grid_rows,
                 theme,
@@ -1915,7 +1915,7 @@ impl App {
                 keys,
                 mobile,
             );
-            if let Some(panel) = self.panel.as_mut().filter(|_| self.ui.glass) {
+            if let Some(panel) = next_panel.as_mut().filter(|_| self.ui.glass) {
                 let panel_bg = theme.panel.pack();
                 let term_bg = theme.bg.pack();
                 for cell in &mut panel.cells {
@@ -1924,6 +1924,28 @@ impl App {
                     }
                 }
             }
+            let next_rect = next_panel
+                .as_ref()
+                .map(|p| (p.origin_col, p.origin_row, p.cols, p.rows));
+            // Whenever a panel changes size or position, repaint the underlying terminal cells
+            // before stamping the new panel so no stale edge or QR remnants remain on screen.
+            if prev_rect.is_some() && prev_rect != next_rect && !terminal_dirty {
+                self.tabs[active].session.update(|term| term.damage_all());
+                if let Some(restored) = self.tabs[active].session.take_frame() {
+                    if !restored.suspended {
+                        gpu.upload(
+                            &mut self.atlas,
+                            &self.face,
+                            &restored,
+                            false,
+                            theme.accent,
+                            scrollbar.track(),
+                        );
+                    }
+                    self.tabs[active].session.recycle_frame(restored);
+                }
+            }
+            self.panel = next_panel;
             if let Some(panel) = &self.panel {
                 gpu.stamp(
                     &mut self.atlas,
@@ -2266,6 +2288,17 @@ impl App {
         let overlay = shapes.len();
         if let Some(panel) = &self.panel {
             push_keycaps(shapes, panel, origin, cell, scale);
+            push_panel_decorations(
+                shapes,
+                panel,
+                origin,
+                cell,
+                scale,
+                theme,
+                self.ui.glass,
+                light,
+                self.panel_hover,
+            );
         }
         self.copy_block_rects.clear();
         let show_copy_blocks = show_terminal
@@ -2428,7 +2461,6 @@ impl App {
             // In opaque mode, draw the mobile, AI limits, and settings icons as matched,
             // centered vector icons on top of the title bar with the same optical size.
             if !self.title_bar.mobile.is_empty() {
-                let tint = mobile_tint.unwrap_or(theme.fg);
                 shapes.push(opaque_title_icon(
                     &self.title_bar.mobile,
                     scrollbar.top,
@@ -2436,7 +2468,7 @@ impl App {
                     scale,
                     self.mobile_hot || (self.ui.open && self.mobile_page),
                     ICON_PHONE,
-                    Some((tint, 0.88)),
+                    mobile_tint.map(|c| (c, 1.0)),
                 ));
             }
             if !self.title_bar.limits.is_empty() {
@@ -2601,7 +2633,7 @@ impl App {
         if self.ui.open || self.confirm_close || self.limits_open || self.tab_edit.is_some() {
             return false;
         }
-        if self.tabs.len() <= 1 {
+        if self.tabs.is_empty() {
             return false;
         }
         let Some((x, y)) = self.cursor else {
@@ -3039,6 +3071,7 @@ impl App {
         self.mobile_from_topbar = false;
         self.mobile_qr_mode = remote::MobileQrMode::Pair;
         self.panel = None;
+        self.panel_hover = None;
         self.panel_dirty = false;
         if self.restore_banner.is_some() {
             self.restore_banner_dirty = true;
@@ -3681,7 +3714,7 @@ impl App {
     }
 
     fn on_bar_press(&mut self) -> bool {
-        if self.tabs.len() < 2 {
+        if self.tabs.is_empty() {
             return false;
         }
         let Some((x, y)) = self.cursor else {
@@ -3709,7 +3742,9 @@ impl App {
         self.tooltip_shown = false;
         self.tooltip_at = None;
         self.focus_tab(index);
-        self.tab_drag = Some(TabDrag { index, origin_x: x, armed: false });
+        if self.tabs.len() > 1 {
+            self.tab_drag = Some(TabDrag { index, origin_x: x, armed: false });
+        }
         true
     }
 
@@ -4719,7 +4754,7 @@ impl App {
         let Some(window) = &self.window else {
             return false;
         };
-        if window.is_maximized() {
+        if window.is_maximized() || window.fullscreen().is_some() {
             return false;
         }
         let Some(direction) = resize_edge(x, y, window.inner_size(), window.scale_factor()) else {
@@ -4739,7 +4774,7 @@ impl App {
     }
 
     fn tab_bar_height(&self) -> u32 {
-        if self.tabs.len() > 1 { self.chrome_height() } else { 0 }
+        self.chrome_height()
     }
 
     /// Top of the first row: the title bar and the space below it.
@@ -5463,7 +5498,7 @@ fn push_glass_title_shapes(
             (0, Some(icon)) => {
                 let b = button.lit(mobile_lit).with_icon(icon);
                 if let Some(tint) = mobile_tint {
-                    b.with_tint(tint, 0.16)
+                    b.with_tint(tint, 1.0)
                 } else {
                     b
                 }
@@ -5528,6 +5563,80 @@ fn push_keycaps(shapes: &mut Vec<GlassShape>, panel: &Panel, origin: (f32, f32),
         let h = (cell.1 - 2.0 * inset_y).max(1.0);
         let radius = (h * 0.28).min(4.0 * scale as f32);
         shapes.push(GlassShape::new(x, y, w, h, GLASS_KEYCAP).with_radius(radius));
+    }
+}
+
+/// Renders rounded GPU pill buttons, horizontal hairline dividers, and the live status dot
+/// inside a `Panel` (such as the Mobile Companion popover).
+#[allow(clippy::too_many_arguments)]
+fn push_panel_decorations(
+    shapes: &mut Vec<GlassShape>,
+    panel: &Panel,
+    origin: (f32, f32),
+    cell: (f32, f32),
+    scale: f64,
+    theme: Theme,
+    glass: bool,
+    light: bool,
+    hover: Option<PanelHit>,
+) {
+    let s = scale as f32;
+    let neutral_ink = if light {
+        crate::color::Rgb::new(0x00, 0x00, 0x00)
+    } else {
+        crate::color::Rgb::new(0xFF, 0xFF, 0xFF)
+    };
+    let inset_x = (1.0 * s).max(0.5);
+    let inset_y = (1.5 * s).max(1.0);
+    for btn in &panel.buttons {
+        let span = f32::from(btn.end.saturating_sub(btn.col));
+        let x = origin.0 + f32::from(panel.origin_col + btn.col) * cell.0 + inset_x;
+        let y = origin.1 + f32::from(panel.origin_row + btn.row) * cell.1 + inset_y;
+        let w = (span * cell.0 - 2.0 * inset_x).max(1.0);
+        let h = (cell.1 - 2.0 * inset_y).max(1.0);
+        let radius = (h * 0.34).min(6.0 * s);
+        let hovered = hover == Some(btn.action);
+        let (rgb, alpha, lit) = match btn.kind {
+            settings::PanelButtonKind::Primary => {
+                (theme.accent, 0.18, if hovered { 1.0 } else { 0.15 })
+            }
+            settings::PanelButtonKind::Secondary => {
+                (neutral_ink, 0.07, if hovered { 0.9 } else { 0.0 })
+            }
+            settings::PanelButtonKind::Subtle => {
+                (neutral_ink, 0.02, if hovered { 0.85 } else { 0.0 })
+            }
+            settings::PanelButtonKind::Danger => {
+                if hovered {
+                    (theme.danger, 0.18, 0.9)
+                } else {
+                    (neutral_ink, 0.02, 0.0)
+                }
+            }
+        };
+        shapes.push(
+            GlassShape::new(x, y, w, h, GLASS_KEYCAP)
+                .with_radius(radius)
+                .with_tint(rgb, alpha)
+                .with_lit(lit),
+        );
+    }
+    let div_x = origin.0 + f32::from(panel.origin_col + 2) * cell.0;
+    let div_w = (f32::from(panel.cols.saturating_sub(4)) * cell.0).max(1.0);
+    let div_h = (1.0 * s).max(1.0);
+    for &row in &panel.dividers {
+        let div_y = origin.1 + f32::from(panel.origin_row + row) * cell.1 + (cell.1 - div_h) * 0.5;
+        shapes.push(GlassShape::new(div_x, div_y, div_w, div_h, GLASS_DIVIDER));
+    }
+    if let Some((col, row, rgb)) = panel.status_dot {
+        let d = (6.5 * s).max(5.0);
+        let dx = origin.0 + f32::from(panel.origin_col + col) * cell.0 + (cell.0 - d) * 0.5;
+        let dy = origin.1 + f32::from(panel.origin_row + row) * cell.1 + (cell.1 - d) * 0.5;
+        shapes.push(
+            GlassShape::new(dx, dy, d, d, GLASS_DOT)
+                .with_tint(rgb, 1.0)
+                .with_icon(if glass { 1.0 } else { 0.0 }),
+        );
     }
 }
 
@@ -5617,26 +5726,47 @@ fn corner_radius(window: &Window) -> f32 {
 }
 
 fn resize_margin(scale: f64) -> f64 {
-    (5.0 * scale).clamp(4.0, 12.0)
+    (8.0 * scale).clamp(6.0, 16.0)
 }
 
 fn resize_edge(x: f64, y: f64, size: PhysicalSize<u32>, scale: f64) -> Option<ResizeDirection> {
-    let margin = resize_margin(scale);
+    let edge = resize_margin(scale);
+    let top_edge = (6.0 * scale).clamp(5.0, 12.0);
+    let corner_top = (12.0 * scale).clamp(10.0, 24.0);
+    let corner_bot = (18.0 * scale).clamp(14.0, 32.0);
     let width = f64::from(size.width);
     let height = f64::from(size.height);
-    let left = x < margin;
-    let right = x > width - margin;
-    let bottom = y > height - margin;
-    let top = y < margin;
-    match (left, right, top, bottom) {
-        (true, _, true, _) => Some(ResizeDirection::NorthWest),
-        (_, true, true, _) => Some(ResizeDirection::NorthEast),
-        (true, _, _, true) => Some(ResizeDirection::SouthWest),
-        (_, true, _, true) => Some(ResizeDirection::SouthEast),
-        (true, _, _, _) => Some(ResizeDirection::West),
-        (_, true, _, _) => Some(ResizeDirection::East),
-        (_, _, _, true) => Some(ResizeDirection::South),
-        _ => None,
+    if x < corner_top && y < corner_top {
+        return Some(ResizeDirection::NorthWest);
+    }
+    if x > width - corner_top && y < corner_top {
+        return Some(ResizeDirection::NorthEast);
+    }
+    if x < corner_bot && y > height - corner_bot {
+        return Some(ResizeDirection::SouthWest);
+    }
+    if x > width - corner_bot && y > height - corner_bot {
+        return Some(ResizeDirection::SouthEast);
+    }
+    if x < edge {
+        Some(ResizeDirection::West)
+    } else if x > width - edge {
+        Some(ResizeDirection::East)
+    } else if y < top_edge {
+        Some(ResizeDirection::North)
+    } else if y > height - edge {
+        Some(ResizeDirection::South)
+    } else {
+        None
+    }
+}
+
+fn resize_cursor(dir: ResizeDirection) -> CursorIcon {
+    match dir {
+        ResizeDirection::North | ResizeDirection::South => CursorIcon::NsResize,
+        ResizeDirection::East | ResizeDirection::West => CursorIcon::EwResize,
+        ResizeDirection::NorthWest | ResizeDirection::SouthEast => CursorIcon::NwseResize,
+        ResizeDirection::NorthEast | ResizeDirection::SouthWest => CursorIcon::NeswResize,
     }
 }
 
@@ -5707,7 +5837,7 @@ impl ApplicationHandler<Wake> for App {
                             needs_redraw = true;
                         }
                     }
-                    if !self.window_occluded && self.tabs.len() > 1 && self.has_ping_pong_tab() {
+                    if !self.window_occluded && !self.tabs.is_empty() && self.has_ping_pong_tab() {
                         self.status_anim_dirty = true;
                         needs_redraw = true;
                     }
@@ -5832,7 +5962,7 @@ impl ApplicationHandler<Wake> for App {
                     self.bar_dirty = true;
                     self.redraw();
                 }
-                let bar_hover = if self.tabs.len() > 1
+                let bar_hover = if !self.tabs.is_empty()
                     && !self.selecting
                     && !self.ui.open
                     && !self.limits_open
@@ -5921,22 +6051,74 @@ impl ApplicationHandler<Wake> for App {
                         .cell_at(position.x, position.y)
                         .and_then(|(col, row)| self.limits_popover.as_ref().and_then(|p| p.hit(col, row)))
                         .is_some();
+                let (next_panel_hover, on_panel) = if self.ui.open {
+                    if let (Some((col, row)), Some(panel)) =
+                        (self.cell_at(position.x, position.y), self.panel.as_ref())
+                    {
+                        (panel.hit(col, row), panel.contains(col, row))
+                    } else {
+                        (None, false)
+                    }
+                } else {
+                    (None, false)
+                };
+                let panel_hover_changed = next_panel_hover != self.panel_hover;
+                if panel_hover_changed {
+                    self.panel_hover = next_panel_hover;
+                    self.panel_dirty = true;
+                    self.redraw();
+                }
+                let on_panel_hit = next_panel_hover.is_some();
                 let on_top_btn = self.limits_hot || self.settings_hot || self.mobile_hot;
-                let bar_cursor = on_label
+                let resize_icon = if !self.selecting && self.tab_drag.is_none() {
+                    self.window.as_ref().and_then(|w| {
+                        if w.is_maximized() || w.fullscreen().is_some() {
+                            None
+                        } else {
+                            resize_edge(position.x, position.y, w.inner_size(), w.scale_factor())
+                                .map(resize_cursor)
+                        }
+                    })
+                } else {
+                    None
+                };
+                let was_resize = matches!(
+                    self.hover_icon,
+                    CursorIcon::NsResize
+                        | CursorIcon::EwResize
+                        | CursorIcon::NwseResize
+                        | CursorIcon::NeswResize
+                );
+                let bar_cursor = resize_icon.is_some()
+                    || was_resize
+                    || on_label
                     || on_voice_btn
                     || voice_hover_changed
                     || on_copy_btn
                     || copy_hover_changed
                     || on_bar_btn
                     || on_popover_hit
+                    || on_panel_hit
+                    || on_panel
+                    || panel_hover_changed
                     || on_top_btn
                     || (cell.is_none() && matches!(self.hover_icon, CursorIcon::Text | CursorIcon::Pointer));
                 if self.tab_drag.is_none() && (cell != self.link_cell || bar_cursor) {
                     self.link_cell = cell;
-                    let icon = if on_label {
+                    let icon = if let Some(rc) = resize_icon {
+                        rc
+                    } else if on_label {
                         CursorIcon::Text
-                    } else if on_voice_btn || on_copy_btn || on_bar_btn || on_popover_hit || on_top_btn {
+                    } else if on_voice_btn
+                        || on_copy_btn
+                        || on_bar_btn
+                        || on_popover_hit
+                        || on_panel_hit
+                        || on_top_btn
+                    {
                         CursorIcon::Pointer
+                    } else if on_panel {
+                        CursorIcon::Default
                     } else if cell.is_some() && self.link_at(position.x, position.y).is_some() {
                         CursorIcon::Pointer
                     } else if cell.is_some() {
@@ -5959,6 +6141,7 @@ impl ApplicationHandler<Wake> for App {
                 let cleared_settings = std::mem::replace(&mut self.settings_hot, false);
                 let cleared_limits = std::mem::replace(&mut self.limits_hot, false);
                 let cleared_mobile = std::mem::replace(&mut self.mobile_hot, false);
+                let cleared_panel = self.panel_hover.take().is_some();
                 let cleared_copy =
                     self.copy_hover_card.take().is_some() || self.copy_hover_btn.take().is_some();
                 let cleared_voice = std::mem::replace(&mut self.voice_btn_hot, false)
@@ -5967,9 +6150,12 @@ impl ApplicationHandler<Wake> for App {
                     .restore_banner
                     .as_mut()
                     .is_some_and(|banner| banner.hover.take().is_some());
-                if cleared_bar || cleared_tip || cleared_settings || cleared_limits || cleared_mobile || cleared_copy || cleared_voice || cleared_banner {
+                if cleared_bar || cleared_tip || cleared_settings || cleared_limits || cleared_mobile || cleared_panel || cleared_copy || cleared_voice || cleared_banner {
                     if cleared_bar || cleared_tip || cleared_settings || cleared_limits || cleared_mobile {
                         self.bar_dirty = true;
+                    }
+                    if cleared_panel {
+                        self.panel_dirty = true;
                     }
                     if cleared_copy {
                         self.blocks_dirty = true;
@@ -6312,7 +6498,7 @@ impl ApplicationHandler<Wake> for App {
         // and the window is focused and visible. Wayland never delivers Occluded(true), so
         // gating on window_focused prevents 20-40 FPS invisible full-surface redraws while the
         // user is in GNOME Overview, Alt+Tab, or another app.
-        if self.window_focused && !self.window_occluded && self.tabs.len() > 1 && self.has_ping_pong_tab() {
+        if self.window_focused && !self.window_occluded && !self.tabs.is_empty() && self.has_ping_pong_tab() {
             match self.status_anim_at {
                 Some(at) if now >= at => {
                     let next = now + STATUS_ANIM_TICK;
@@ -6500,6 +6686,7 @@ pub fn run() -> anyhow::Result<()> {
         key_bracketed: false,
         panel_dirty: false,
         panel: None,
+        panel_hover: None,
         confirm_close: false,
         confirm_dirty: false,
         close_dialog: None,
@@ -6841,11 +7028,25 @@ mod tests {
     fn floating_scrollbar_leaves_room_to_resize() {
         let size = PhysicalSize::new(2200, 1400);
         let scroll = Scrollbar::new(size, 64, 64, 2.0, false);
-        assert_eq!(scroll.track(), 2182..2190);
-        assert_eq!(scroll.hit(2189.0, 700.0), Some(0.5));
-        assert_eq!(resize_edge(2189.0, 700.0, size, 2.0), None);
+        assert_eq!(scroll.track(), 2176..2184);
+        assert_eq!(scroll.hit(2183.0, 700.0), Some(0.5));
+        assert_eq!(resize_edge(2183.0, 700.0, size, 2.0), None);
         assert_eq!(scroll.hit(2199.0, 700.0), None);
         assert_eq!(resize_edge(2199.0, 700.0, size, 2.0), Some(ResizeDirection::East));
+    }
+
+    #[test]
+    fn resize_edge_covers_all_eight_directions() {
+        let size = PhysicalSize::new(1100, 700);
+        assert_eq!(resize_edge(550.0, 350.0, size, 1.0), None);
+        assert_eq!(resize_edge(550.0, 2.0, size, 1.0), Some(ResizeDirection::North));
+        assert_eq!(resize_edge(550.0, 696.0, size, 1.0), Some(ResizeDirection::South));
+        assert_eq!(resize_edge(2.0, 350.0, size, 1.0), Some(ResizeDirection::West));
+        assert_eq!(resize_edge(1096.0, 350.0, size, 1.0), Some(ResizeDirection::East));
+        assert_eq!(resize_edge(6.0, 6.0, size, 1.0), Some(ResizeDirection::NorthWest));
+        assert_eq!(resize_edge(1094.0, 6.0, size, 1.0), Some(ResizeDirection::NorthEast));
+        assert_eq!(resize_edge(10.0, 690.0, size, 1.0), Some(ResizeDirection::SouthWest));
+        assert_eq!(resize_edge(1090.0, 690.0, size, 1.0), Some(ResizeDirection::SouthEast));
     }
 
     #[test]

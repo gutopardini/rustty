@@ -879,6 +879,7 @@ const KEYS: &[(&str, &str)] = &[
     ("Ctrl+,", "appearance"),
     ("Ctrl+Shift+L", "AI limits"),
     ("Ctrl+Shift+M", "mobile companion"),
+    ("Copilot / RCtrl", "voice (hold/tap)"),
     ("Ctrl+Enter", "insert a newline"),
     ("Shift+Enter", "insert a newline"),
     ("Esc", "back or close"),

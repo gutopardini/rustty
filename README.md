@@ -126,6 +126,7 @@ And to `~/.gemini/antigravity-cli/settings.json` (`stack_with_default: true` kee
 | `Ctrl+,` | appearance |
 | `Ctrl+Shift+L` | AI limits |
 | `Ctrl+Shift+M` | mobile companion (Tailscale PWA & QR) |
+| `Copilot` / `Right Ctrl` | push-to-talk voice (tap to lock hands-free, release to send) |
 
 The close button on the title bar asks before it closes the window when more than one tab is open. One tab closes immediately.
 

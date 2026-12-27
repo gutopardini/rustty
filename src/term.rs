@@ -682,14 +682,14 @@ impl Term {
         // 1. Prefer the live hardware cursor row when visible.
         if self.cursor_visible {
             let cur_row = self.cursor.row;
-            let top_rule = (cur_row.saturating_sub(6)..cur_row).rev().find(|&r| is_rule_row(r));
-            let bot_rule = ((cur_row + 1)..(cur_row + 5).min(self.rows)).find(|&r| is_rule_row(r));
+            let top_rule = (cur_row.saturating_sub(14)..cur_row).rev().find(|&r| is_rule_row(r));
+            let bot_rule = ((cur_row + 1)..(cur_row + 10).min(self.rows)).find(|&r| is_rule_row(r));
             if top_rule.is_some() || bot_rule.is_some() {
                 let band_top = top_rule.map_or(cur_row.saturating_sub(3), |r| r + 1);
                 let band_bot = bot_rule.unwrap_or((cur_row + 1).min(self.rows));
                 if band_top <= cur_row
                     && band_bot > cur_row
-                    && band_bot - band_top <= 8
+                    && band_bot - band_top <= 16
                     && (band_top..=cur_row).any(has_prompt)
                 {
                     let band = [0, band_top, self.cols, band_bot];
@@ -700,17 +700,17 @@ impl Term {
 
         // 2. Ink/React TUIs (Claude Code, Antigravity `agy`) hide the hardware cursor and draw
         // a software cursor inside the bottom composer band bounded by horizontal rules.
-        let scan_top = self.rows.saturating_sub(18);
+        let scan_top = self.rows.saturating_sub(24);
         for prompt_row in (scan_top..self.rows).rev() {
             if !has_prompt(prompt_row) {
                 continue;
             }
             let top_rule = (prompt_row.saturating_sub(3)..prompt_row).rev().find(|&r| is_rule_row(r));
-            let bot_rule = ((prompt_row + 1)..(prompt_row + 7).min(self.rows)).find(|&r| is_rule_row(r));
+            let bot_rule = ((prompt_row + 1)..(prompt_row + 15).min(self.rows)).find(|&r| is_rule_row(r));
             if top_rule.is_some() || bot_rule.is_some() {
                 let band_top = top_rule.map_or(prompt_row, |r| r + 1);
                 let band_bot = bot_rule.unwrap_or((prompt_row + 1).min(self.rows));
-                if band_bot > band_top && band_bot - band_top <= 8 {
+                if band_bot > band_top && band_bot - band_top <= 16 {
                     let band = [0, band_top, self.cols, band_bot];
                     return Some((band, anchor_band(band_bot)));
                 }
@@ -1665,6 +1665,74 @@ impl Term {
         let start = bottom.saturating_sub(span).max(self.dropped);
         let last_col = self.cols.saturating_sub(1);
         self.selected_text((0, start), (last_col, bottom))
+    }
+
+    /// Returns the trimmed text currently inside the active prompt composer band (with the leading
+    /// prompt glyph stripped), or `Some("")` for an empty composer, or `None` when no composer is visible.
+    pub fn composer_prompt_text(&self) -> Option<String> {
+        let ([left, top, right, bottom], _) = self.prompt_composer_bands()?;
+        let screen = self.screen();
+        let mut out = String::new();
+        let mut saw_content_row = false;
+        for row in top..bottom {
+            let line = &screen.lines[usize::from(row)];
+            let end = usize::from(right).min(line.cells.len());
+            let start = usize::from(left).min(end);
+            let mut row_text = String::with_capacity(end.saturating_sub(start));
+            for cell in &line.cells[start..end] {
+                if cell.flags & SPACER != 0 {
+                    continue;
+                }
+                if is_blank_cell(*cell) {
+                    row_text.push(' ');
+                } else if let Some(ch) = char::from_u32(cell.cp) {
+                    row_text.push(ch);
+                }
+            }
+            let mut trimmed = row_text.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if !saw_content_row {
+                if let Some(first) = trimmed.chars().next()
+                    && matches!(first, '❯' | '>' | '›' | '⟩' | '❱' | '»')
+                {
+                    trimmed = trimmed[first.len_utf8()..].trim_start();
+                }
+                saw_content_row = true;
+            }
+            if trimmed.is_empty() {
+                continue;
+            }
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            out.push_str(trimmed);
+        }
+        Some(out)
+    }
+
+    /// Returns true when the bottom 4 visible rows indicate that an AI CLI voice session is
+    /// still actively recording or transcribing (so push-to-talk auto-submit waits cleanly).
+    pub fn voice_ui_busy(&self) -> bool {
+        if self.rows == 0 || self.cols == 0 {
+            return false;
+        }
+        let bottom = self.dropped + (self.scrollback.len() + usize::from(self.rows)).saturating_sub(1) as u64;
+        let start = bottom.saturating_sub(3).max(self.dropped);
+        let last_col = self.cols.saturating_sub(1);
+        let tail = self.selected_text((0, start), (last_col, bottom)).to_ascii_lowercase();
+        [
+            "recording",
+            "listening",
+            "transcribing",
+            "processing",
+            "finalizing",
+            "gravando",
+            "transcrevendo",
+        ]
+        .iter()
+        .any(|needle| tail.contains(needle))
     }
 
     /// Monotonic-ish stamp covering cell content, cursor position/visibility, and alt-screen state.
@@ -5044,6 +5112,53 @@ mod tests {
         let mut plain = Term::new(80, 10);
         plain.advance(b"hello world");
         assert_eq!(plain.snapshot().voice_composer, None);
+    }
+
+    #[test]
+    fn voice_ui_busy_detects_recording_and_transcribing_footer() {
+        let mut rec = Term::new(60, 8);
+        rec.advance(b"\r\n\r\n\r\n\r\n\r\n\xe2\x97\xa6 Recording 00:05");
+        assert!(rec.voice_ui_busy());
+
+        let mut tr = Term::new(60, 8);
+        tr.advance(b"\r\n\r\n\r\n\r\n\r\nTranscribing...");
+        assert!(tr.voice_ui_busy());
+
+        let mut idle = Term::new(60, 8);
+        idle.advance(b"\r\n\r\n\r\n\r\n\r\n? for shortcuts");
+        assert!(!idle.voice_ui_busy());
+    }
+
+    #[test]
+    fn composer_prompt_text_extracts_single_multiline_and_empty_prompts() {
+        let hr = "─".repeat(40);
+
+        // Single-line prompt with leading `❯`.
+        let mut single = Term::new(40, 8);
+        single.advance(format!("\x1b[?25l\r\n{hr}\r\n❯ oi mundo\r\n{hr}\r\n").as_bytes());
+        assert_eq!(single.composer_prompt_text().as_deref(), Some("oi mundo"));
+
+        // Empty prompt with software cursor returns Some("").
+        let mut empty = Term::new(40, 8);
+        empty.advance(format!("\x1b[?25l\r\n{hr}\r\n> \x1b[7m \x1b[0m\r\n{hr}\r\n").as_bytes());
+        assert_eq!(empty.composer_prompt_text().as_deref(), Some(""));
+
+        // Multi-line wrapped dictation (>8 rows) is captured in full with leading `>` stripped.
+        let mut multi = Term::new(40, 16);
+        let mut body = String::from("> line1");
+        for i in 2..=10 {
+            body.push_str(&format!("\r\nline{i}"));
+        }
+        multi.advance(format!("\x1b[?25l\r\n{hr}\r\n{body}\r\n{hr}\r\n").as_bytes());
+        assert_eq!(
+            multi.composer_prompt_text().as_deref(),
+            Some("line1 line2 line3 line4 line5 line6 line7 line8 line9 line10")
+        );
+
+        // Plain screen without composer rules returns None.
+        let mut plain = Term::new(40, 8);
+        plain.advance(b"just normal output");
+        assert_eq!(plain.composer_prompt_text(), None);
     }
 
     #[test]

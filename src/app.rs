@@ -781,6 +781,12 @@ struct App {
     voice_stop_hot: bool,
     voice: Option<VoiceSession>,
     voice_dirty: bool,
+    /// Cache key `(tab_id, elapsed_secs, pill_mode, text_x, text_y, style)` for the floating voice pill label.
+    voice_pill_text_key: Option<(u64, u64, voice::VoicePillMode, i32, i32, usize)>,
+    /// Armed Right-Ctrl hold waiting briefly so `RightCtrl+<key>` chords keep working.
+    voice_ptt_arm: Option<(VoicePttKey, Instant)>,
+    /// Pending automatic `Enter` after releasing push-to-talk so trailing transcription finishes.
+    pending_voice_submit: Option<voice::PendingVoiceSubmit>,
 }
 
 impl App {
@@ -1250,6 +1256,8 @@ impl App {
         self.copy_hover_btn = None;
         self.blocks_dirty = true;
         self.stop_voice(true);
+        self.voice_ptt_arm = None;
+        self.pending_voice_submit = None;
         self.voice_composer = None;
         self.voice_composer_band = None;
         self.voice_btn_rect = None;
@@ -1257,6 +1265,7 @@ impl App {
         self.voice_stop_rect = None;
         self.voice_btn_hot = false;
         self.voice_stop_hot = false;
+        self.voice_pill_text_key = None;
         self.voice_dirty = true;
         self.tabs[index].activity.clear_attention();
         #[cfg(target_os = "linux")]
@@ -1305,7 +1314,12 @@ impl App {
         }
         if self.voice.as_ref().is_some_and(|v| v.tab_id == self.tabs[index].id) {
             self.voice = None;
+            self.voice_ptt_arm = None;
+            self.pending_voice_submit = None;
             self.voice_dirty = true;
+        }
+        if self.pending_voice_submit.as_ref().is_some_and(|p| p.tab_id == self.tabs[index].id) {
+            self.clear_pending_voice_submit();
         }
         #[cfg(target_os = "linux")]
         self.notifier.dismiss(self.tabs[index].id);
@@ -1674,7 +1688,14 @@ impl App {
         let snap = self.tabs[active].session.take_frame();
         // Output elsewhere, such as an agent's spinner, keeps the selection. It goes only when
         // the selected text itself changes.
-        self.selection_stale |= snap.as_ref().is_some_and(|snap| snap.content_changed);
+        let content_changed = snap.as_ref().is_some_and(|snap| snap.content_changed);
+        self.selection_stale |= content_changed;
+        if content_changed
+            && let Some(pending) = &mut self.pending_voice_submit
+            && pending.tab_id == self.tabs[active].id
+        {
+            pending.note_content_change(Instant::now());
+        }
         let cleared = self.selection_stale && !self.selecting && self.selection_changed(active);
         let paint_selection = self.selection_dirty || cleared;
         self.selection_dirty = false;
@@ -2039,6 +2060,7 @@ impl App {
             self.tab_menu_view = None;
             self.tab_menu_layout = None;
             self.tab_menu_dirty = false;
+            self.voice_pill_text_key = None;
             self.tooltip_uploaded = true;
             tooltip_card = Some(rect);
         } else if let Some(state) = &self.tab_menu {
@@ -2061,6 +2083,7 @@ impl App {
             self.open_with_menu = None;
             self.open_with_layout = None;
             self.open_with_dirty = false;
+            self.voice_pill_text_key = None;
             self.tooltip_uploaded = true;
             tooltip_card = Some(rect);
         } else if self.file_drag_hover && !self.ui.open {
@@ -2087,6 +2110,7 @@ impl App {
             self.tab_menu_view = None;
             self.tab_menu_layout = None;
             self.tab_menu_dirty = false;
+            self.voice_pill_text_key = None;
             self.tooltip_uploaded = true;
             tooltip_card = Some(rect);
         } else if show_terminal
@@ -2094,13 +2118,31 @@ impl App {
             && self.open_with.is_none()
             && self.tab_menu.is_none()
             && self.tab_edit.is_none()
-            && let Some(voice_session) = self.voice.as_ref().filter(|v| v.tab_id == tab_id)
+            && let Some((pill_agent, pill_label, pill_mode, elapsed_key)) = self
+                .voice
+                .as_ref()
+                .filter(|v| v.tab_id == tab_id)
+                .map(|v| {
+                    let secs = v.elapsed_secs();
+                    let mode = if v.ptt_holding {
+                        voice::VoicePillMode::Hold
+                    } else {
+                        voice::VoicePillMode::HandsFree
+                    };
+                    (v.agent, format!("{}:{:02}", secs / 60, secs % 60), mode, secs)
+                })
+                .or_else(|| {
+                    self.pending_voice_submit
+                        .as_ref()
+                        .filter(|p| p.tab_id == tab_id)
+                        .map(|p| (p.agent, "sending…".to_owned(), voice::VoicePillMode::Sending, u64::MAX))
+                })
         {
-            let timer = voice_session.elapsed_label();
-            let badge = voice::command_badge(voice_session.agent);
-            let (cols, cells) = voice::render_pill_text(&timer, badge, theme);
+            let badge = voice::command_badge(pill_agent);
+            let (label_cols, stop_cols) = voice::pill_text_metrics(&pill_label, badge, pill_mode);
             let layout = compute_voice_pill_layout(
-                cols,
+                label_cols,
+                stop_cols,
                 cell,
                 origin,
                 self.grid_cols,
@@ -2111,7 +2153,19 @@ impl App {
                 tab_bar_h,
                 scale,
             );
-            gpu.upload_floating_cells(&mut self.atlas, &self.face, layout.text_x, layout.text_y, cols, 1, &cells);
+            let text_key = (
+                tab_id,
+                elapsed_key,
+                pill_mode,
+                layout.text_x.round() as i32,
+                layout.text_y.round() as i32,
+                self.ui.style,
+            );
+            if self.voice_pill_text_key != Some(text_key) || !self.tooltip_uploaded {
+                let (cols, cells) = voice::render_pill_text(&pill_label, badge, pill_mode, theme);
+                gpu.upload_floating_cells(&mut self.atlas, &self.face, layout.text_x, layout.text_y, cols, 1, &cells);
+                self.voice_pill_text_key = Some(text_key);
+            }
             self.open_with_menu = None;
             self.open_with_layout = None;
             self.open_with_dirty = false;
@@ -2135,6 +2189,7 @@ impl App {
             self.tab_menu_view = None;
             self.tab_menu_layout = None;
             self.tab_menu_dirty = false;
+            self.voice_pill_text_key = None;
             let full_title = visible_title(tab_state);
             let max_cols = ((size.width / self.face.cell_w().max(1)).saturating_sub(4)).clamp(1, 72) as u16;
             if let Some(tooltip) = tabs::render_tooltip(&full_title, max_cols, span.start, theme) {
@@ -2190,6 +2245,7 @@ impl App {
             self.tab_menu_view = None;
             self.tab_menu_layout = None;
             self.tab_menu_dirty = false;
+            self.voice_pill_text_key = None;
             self.tooltip_uploaded = true;
             tooltip_card = Some(rect);
         } else if self.tooltip_uploaded
@@ -2208,6 +2264,7 @@ impl App {
             self.restore_banner_view = None;
             self.restore_banner_layout = None;
             self.restore_banner_dirty = false;
+            self.voice_pill_text_key = None;
         }
         let limits_health = self.limits_snap.health();
         self.scratch_tab_statuses.clear();
@@ -2371,7 +2428,8 @@ impl App {
         self.voice_btn_rect = None;
         self.voice_pill_rect = None;
         self.voice_stop_rect = None;
-        let voice_recording = self.voice.as_ref().is_some_and(|v| v.tab_id == tab_id);
+        let voice_recording = self.voice.as_ref().is_some_and(|v| v.tab_id == tab_id)
+            || self.pending_voice_submit.as_ref().is_some_and(|p| p.tab_id == tab_id);
         let show_voice_btn = show_terminal
             && !self.limits_open
             && self.open_with.is_none()
@@ -2394,7 +2452,17 @@ impl App {
             );
         }
         if let Some(layout) = voice_pill_layout
-            && let Some(voice_session) = self.voice.as_ref().filter(|v| v.tab_id == tab_id)
+            && let Some((pill_agent, bars)) = self
+                .voice
+                .as_ref()
+                .filter(|v| v.tab_id == tab_id)
+                .map(|v| (v.agent, v.bars()))
+                .or_else(|| {
+                    self.pending_voice_submit
+                        .as_ref()
+                        .filter(|p| p.tab_id == tab_id)
+                        .map(|p| (p.agent, [0.16; WAVE_BARS]))
+                })
         {
             let s = scale as f32;
             let pill_alpha = if light {
@@ -2405,7 +2473,7 @@ impl App {
                 0.96
             };
             // Match the active AI's brand color (same palette as the tab's Working bar).
-            let accent = voice_session.agent.color();
+            let accent = pill_agent.color();
             self.voice_pill_rect = Some(layout.pill);
             self.voice_stop_rect = Some(layout.stop);
             shapes.push(
@@ -2418,7 +2486,6 @@ impl App {
                     .with_tint(accent, 1.0)
                     .with_icon(1.0),
             );
-            let bars = voice_session.bars();
             let bar_w = (2.2 * s).max(2.0);
             let bar_gap = (2.4 * s).max(2.0);
             let wave_cy = layout.wave[1] + layout.wave[3] * 0.5;
@@ -3399,8 +3466,78 @@ impl App {
     }
 
     fn on_key(&mut self, event: &winit::event::KeyEvent) {
-        if self.tabs.is_empty() || event.state == ElementState::Released {
+        if self.tabs.is_empty() {
             return;
+        }
+        // Dedicated push-to-talk + hands-free voice shortcut (Copilot / F23 or Right Ctrl).
+        if let Some(ptt_key) = voice_ptt_key(event) {
+            if event.repeat {
+                return;
+            }
+            let active = self.active.min(self.tabs.len() - 1);
+            match event.state {
+                ElementState::Pressed => {
+                    if self.ui.open || self.limits_open || self.confirm_close || self.tab_edit.is_some() {
+                        return;
+                    }
+                    self.pending_voice_submit = None;
+                    let tab_id = self.tabs[active].id;
+                    if self.voice.as_ref().is_some_and(|v| v.tab_id == tab_id) {
+                        self.stop_voice_with_submit(false, true);
+                        return;
+                    }
+                    match ptt_key {
+                        VoicePttKey::Copilot => {
+                            let chord = (self.mods.super_key(), self.mods.shift_key());
+                            tracing::debug!(super_held = chord.0, shift_held = chord.1, "voice ptt press (copilot)");
+                            self.start_voice(true, chord);
+                        }
+                        VoicePttKey::RightCtrl => {
+                            if voice::supports_native_voice(self.tabs[active].agent) {
+                                tracing::debug!("voice ptt arm (right_ctrl)");
+                                self.voice_ptt_arm = Some((
+                                    VoicePttKey::RightCtrl,
+                                    Instant::now() + voice::RIGHT_CTRL_ARM_DELAY,
+                                ));
+                            }
+                        }
+                    }
+                }
+                ElementState::Released => {
+                    if self.voice_ptt_arm.is_some_and(|(k, _)| k == ptt_key) {
+                        self.voice_ptt_arm = None;
+                        return;
+                    }
+                    self.finish_ptt_release("key_release");
+                }
+            }
+            return;
+        }
+        if event.state == ElementState::Released {
+            // Laptop Copilot keys (`Super+Shift+F23`) may drop a chord modifier instead of sending `F23 Released`.
+            let chord_released = self.voice.as_ref().is_some_and(|v| {
+                v.ptt_holding
+                    && ((v.ptt_chord_mods.0
+                        && matches!(event.physical_key, PhysicalKey::Code(KeyCode::SuperLeft | KeyCode::SuperRight)))
+                        || (v.ptt_chord_mods.1
+                            && matches!(event.physical_key, PhysicalKey::Code(KeyCode::ShiftLeft | KeyCode::ShiftRight))))
+            });
+            if chord_released {
+                self.finish_ptt_release("chord_key_release");
+            }
+            return;
+        }
+        // Any non-PTT key press cancels Right-Ctrl arming, and non-modifier keys cancel auto-submit.
+        self.voice_ptt_arm = None;
+        if self.pending_voice_submit.is_some() && !is_pure_modifier(event) {
+            tracing::debug!(key = ?event.physical_key, "voice auto-submit cancelled by key");
+            self.clear_pending_voice_submit();
+            if !self.mods.control_key()
+                && !self.mods.alt_key()
+                && matches!(event.logical_key, Key::Named(NamedKey::Escape))
+            {
+                return;
+            }
         }
         if self.tab_edit.is_some() {
             self.on_label_key(event);
@@ -3513,6 +3650,25 @@ impl App {
             self.redraw();
             return;
         }
+        let active = self.active.min(self.tabs.len() - 1);
+        // Handle Esc/Enter for active voice recording before locking `Term` for input encoding.
+        if self.voice.as_ref().is_some_and(|v| v.tab_id == self.tabs[active].id) {
+            if !self.mods.control_key()
+                && !self.mods.alt_key()
+                && matches!(event.logical_key, Key::Named(NamedKey::Escape))
+            {
+                self.stop_voice(true);
+                return;
+            }
+            if !self.mods.control_key()
+                && !self.mods.shift_key()
+                && !self.mods.alt_key()
+                && matches!(event.logical_key, Key::Named(NamedKey::Enter))
+            {
+                self.stop_voice_with_submit(false, true);
+                return;
+            }
+        }
         if self.selection.is_some() && matches!(event.logical_key, Key::Named(winit::keyboard::NamedKey::Escape)) {
             self.clear_selection();
             return;
@@ -3558,16 +3714,6 @@ impl App {
         }
         match action {
             Some(Input::Bytes(bytes)) => {
-                if self.voice.as_ref().is_some_and(|v| v.tab_id == self.tabs[active].id) {
-                    if bytes == b"\x1b" {
-                        self.stop_voice(true);
-                        return;
-                    }
-                    if bytes == b"\r" {
-                        self.stop_voice(false);
-                        return;
-                    }
-                }
                 self.clear_selection();
                 self.tabs[active].user_touched = true;
                 if self.tabs[active].activity.on_input(Instant::now()) {
@@ -4427,11 +4573,65 @@ impl App {
             self.stop_voice(false);
             return;
         }
+        self.start_voice(false, (false, false));
+    }
+
+    fn finish_ptt_release(&mut self, source: &'static str) {
+        let (should_lock, elapsed_ms) = if let Some(session) = self.voice.as_mut()
+            && session.ptt_holding
+        {
+            let elapsed = session.started.elapsed();
+            if elapsed < voice::PTT_TAP_THRESHOLD {
+                session.ptt_holding = false;
+                session.ptt_chord_mods = (false, false);
+                (true, elapsed.as_millis() as u64)
+            } else {
+                (false, elapsed.as_millis() as u64)
+            }
+        } else {
+            return;
+        };
+        tracing::debug!(source, elapsed_ms, lock_hands_free = should_lock, "voice ptt release");
+        if should_lock {
+            // Quick tap locks into hands-free mode for longer dictation.
+            self.voice_pill_text_key = None;
+            self.voice_dirty = true;
+            self.redraw();
+        } else {
+            self.stop_voice_with_submit(false, true);
+        }
+    }
+
+    fn clear_pending_voice_submit(&mut self) {
+        self.pending_voice_submit = None;
+        if self.voice.is_none() {
+            self.voice_pill_rect = None;
+            self.voice_stop_rect = None;
+            self.voice_stop_hot = false;
+            self.voice_pill_text_key = None;
+        }
+        self.voice_dirty = true;
+        self.redraw();
+    }
+
+    fn start_voice(&mut self, ptt_holding: bool, chord_mods: (bool, bool)) {
+        if self.tabs.is_empty() || self.ui.open || self.limits_open || self.confirm_close {
+            return;
+        }
+        let active = self.active.min(self.tabs.len() - 1);
+        let tab_id = self.tabs[active].id;
         let Some(agent) = self.tabs[active].agent.filter(|&a| voice::supports_native_voice(Some(a))) else {
             return;
         };
         self.stop_voice(true);
-        let (session, initial_bytes) = VoiceSession::start(tab_id, agent);
+        let before_prompt = self.tabs[active]
+            .session
+            .term
+            .try_lock()
+            .ok()
+            .and_then(|term| term.composer_prompt_text());
+        let (session, initial_bytes) =
+            VoiceSession::start_with_chord(tab_id, agent, ptt_holding, chord_mods, before_prompt);
         if !initial_bytes.is_empty() {
             if let Err(err) = self.tabs[active].session.pty.write_all(&initial_bytes) {
                 tracing::warn!(%err, "voice pty write");
@@ -4442,25 +4642,54 @@ impl App {
             return;
         }
         self.voice = Some(session);
+        self.voice_pill_text_key = None;
         self.voice_dirty = true;
         self.redraw();
     }
 
     fn stop_voice(&mut self, cancel: bool) {
+        self.stop_voice_with_submit(cancel, false);
+    }
+
+    fn stop_voice_with_submit(&mut self, cancel: bool, auto_submit: bool) {
+        self.voice_ptt_arm = None;
+        self.pending_voice_submit = None;
         let Some(session) = self.voice.take() else {
             return;
         };
         let bytes = if cancel { session.cancel_bytes() } else { session.stop_bytes() };
-        if !bytes.is_empty()
-            && let Some(tab) = self.tabs.iter().find(|t| t.id == session.tab_id)
-        {
-            if let Err(err) = tab.session.pty.write_all(&bytes) {
+        let current_prompt = if let Some(tab) = self.tabs.iter().find(|t| t.id == session.tab_id) {
+            let snap = if !cancel && auto_submit {
+                tab.session
+                    .term
+                    .try_lock()
+                    .ok()
+                    .and_then(|term| term.composer_prompt_text())
+            } else {
+                None
+            };
+            if !bytes.is_empty()
+                && let Err(err) = tab.session.pty.write_all(&bytes)
+            {
                 tracing::warn!(%err, "voice stop write");
             }
+            snap
+        } else {
+            None
+        };
+        if !cancel && auto_submit {
+            self.pending_voice_submit = Some(voice::PendingVoiceSubmit::new(
+                session.tab_id,
+                session.agent,
+                Instant::now(),
+                session.before_prompt,
+                current_prompt,
+            ));
         }
         self.voice_pill_rect = None;
         self.voice_stop_rect = None;
         self.voice_stop_hot = false;
+        self.voice_pill_text_key = None;
         self.voice_dirty = true;
         self.redraw();
     }
@@ -4473,7 +4702,11 @@ impl App {
         if self.voice_stop_rect.is_some_and(|r| rect_contains(r, px, py))
             || self.voice_pill_rect.is_some_and(|r| rect_contains(r, px, py))
         {
-            self.stop_voice(false);
+            if self.pending_voice_submit.is_some() && self.voice.is_none() {
+                self.clear_pending_voice_submit();
+            } else {
+                self.stop_voice(false);
+            }
             return true;
         }
         if self.voice_btn_rect.is_some_and(|r| rect_contains(r, px, py)) {
@@ -5131,6 +5364,7 @@ fn voice_button_layout(
 #[allow(clippy::too_many_arguments)]
 fn compute_voice_pill_layout(
     text_cols: u16,
+    stop_cols: u16,
     cell: (f32, f32),
     origin: (f32, f32),
     _grid_cols: u16,
@@ -5152,7 +5386,7 @@ fn compute_voice_pill_layout(
     let text_w = f32::from(text_cols) * cell.0;
 
     let pill_h = (cell.1 + 14.0 * s).clamp(32.0 * s, 38.0 * s).round();
-    let pill_w = (pad_x + dot_sz + gap + wave_w + gap + div_w + gap + text_w + pad_x + 4.0 * s).round();
+    let pill_w = (pad_x + dot_sz + gap + wave_w + gap + div_w + gap + text_w + 6.0 * s + pad_x).round();
     let pill_x = ((size.width as f32 - pill_w) * 0.5).max(8.0 * s).round();
 
     let default_y = (size.height as f32 - tab_bar_h - pill_h - 14.0 * s).max(chrome_h + 12.0 * s);
@@ -5180,8 +5414,8 @@ fn compute_voice_pill_layout(
     let text_x = (div_x + div_w + gap).round();
     let text_y = (pill_y + (pill_h - cell.1) * 0.5).round();
 
-    // Rounded hover chip wrapping the trailing `■ Esc` (last 5 columns of text).
-    let stop_cols = 5.0f32.min(f32::from(text_cols));
+    // Rounded hover chip wrapping the trailing action (`↑ send` or `■ Esc`).
+    let stop_cols = f32::from(stop_cols).min(f32::from(text_cols));
     let stop_w = (stop_cols * cell.0 + 12.0 * s).round();
     let stop_h = (pill_h - 8.0 * s).max(20.0 * s).round();
     let stop_x = (text_x + text_w - stop_cols * cell.0 - 6.0 * s).round();
@@ -5717,6 +5951,40 @@ impl Scrollbar {
 
 /// Corner radius of an Adwaita window, 15 logical pixels in libadwaita 1.10. Square when maximized
 /// or fullscreen, as GNOME draws its own windows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VoicePttKey {
+    Copilot,
+    RightCtrl,
+}
+
+fn voice_ptt_key(event: &winit::event::KeyEvent) -> Option<VoicePttKey> {
+    if matches!(event.physical_key, PhysicalKey::Code(KeyCode::F23))
+        || matches!(event.logical_key, Key::Named(NamedKey::F23))
+    {
+        return Some(VoicePttKey::Copilot);
+    }
+    if matches!(event.physical_key, PhysicalKey::Code(KeyCode::ControlRight)) {
+        return Some(VoicePttKey::RightCtrl);
+    }
+    None
+}
+
+fn is_pure_modifier(event: &winit::event::KeyEvent) -> bool {
+    matches!(
+        event.physical_key,
+        PhysicalKey::Code(
+            KeyCode::ShiftLeft
+                | KeyCode::ShiftRight
+                | KeyCode::SuperLeft
+                | KeyCode::SuperRight
+                | KeyCode::ControlLeft
+                | KeyCode::ControlRight
+                | KeyCode::AltLeft
+                | KeyCode::AltRight
+        )
+    )
+}
+
 fn corner_radius(window: &Window) -> f32 {
     if window.is_maximized() || window.fullscreen().is_some() {
         0.0
@@ -5825,6 +6093,10 @@ impl ApplicationHandler<Wake> for App {
                     self.close_open_with();
                     self.close_tab_menu();
                     self.status_anim_at = None;
+                    self.voice_ptt_arm = None;
+                    if self.voice.as_ref().is_some_and(|v| v.ptt_holding) {
+                        self.stop_voice(true);
+                    }
                 }
                 if focused {
                     let mut needs_redraw = false;
@@ -5868,7 +6140,17 @@ impl ApplicationHandler<Wake> for App {
                 }
                 self.dropped_files.push(path);
             }
-            WindowEvent::ModifiersChanged(modifiers) => self.mods = modifiers.state(),
+            WindowEvent::ModifiersChanged(modifiers) => {
+                self.mods = modifiers.state();
+                let chord_dropped = self.voice.as_ref().is_some_and(|v| {
+                    v.ptt_holding
+                        && ((v.ptt_chord_mods.0 && !self.mods.super_key())
+                            || (v.ptt_chord_mods.1 && !self.mods.shift_key()))
+                });
+                if chord_dropped {
+                    self.finish_ptt_release("mods_changed");
+                }
+            }
             WindowEvent::KeyboardInput { event, .. } => {
                 self.on_key(&event);
                 if self.exit_confirmed {
@@ -6432,6 +6714,69 @@ impl ApplicationHandler<Wake> for App {
                 until = until.min(at);
             }
         }
+        if let Some((_, arm_at)) = self.voice_ptt_arm {
+            if now >= arm_at {
+                self.voice_ptt_arm = None;
+                self.start_voice(true, (false, false));
+            } else {
+                until = until.min(arm_at);
+            }
+        }
+        if let Some(mut pending) = self.pending_voice_submit.take() {
+            let active_id = self.tabs.get(self.active).map(|t| t.id);
+            if active_id != Some(pending.tab_id) {
+                self.clear_pending_voice_submit();
+            } else if let Some(tab) = self.tabs.get_mut(self.active) {
+                let locked = tab
+                    .session
+                    .term
+                    .try_lock()
+                    .ok()
+                    .map(|term| (term.voice_ui_busy(), term.composer_prompt_text()));
+                if let Some((busy, prompt)) = locked {
+                    match pending.poll(now, busy, prompt.as_deref()) {
+                        voice::SubmitAction::Wait => {
+                            let next_poll = pending.next_poll_at(now);
+                            self.pending_voice_submit = Some(pending);
+                            until = until.min(next_poll);
+                        }
+                        voice::SubmitAction::SendEnter => {
+                            let prompt_len = pending.last_prompt.as_deref().map_or(0, str::len);
+                            tracing::debug!(
+                                elapsed_ms = pending.started.elapsed().as_millis() as u64,
+                                attempts = pending.attempts,
+                                prompt_len,
+                                saw_prompt_change = pending.saw_prompt_change,
+                                saw_busy = pending.saw_busy,
+                                "voice auto-submit enter"
+                            );
+                            if tab.activity.on_input(now) {
+                                self.bar_dirty = true;
+                            }
+                            if let Err(err) = tab.session.pty.write_all(b"\r") {
+                                tracing::warn!(%err, "voice auto-submit write");
+                            }
+                            self.mark_session_dirty();
+                            let next_poll = pending.next_poll_at(now);
+                            self.pending_voice_submit = Some(pending);
+                            until = until.min(next_poll);
+                        }
+                        voice::SubmitAction::Done => {
+                            tracing::debug!(
+                                elapsed_ms = pending.started.elapsed().as_millis() as u64,
+                                attempts = pending.attempts,
+                                "voice auto-submit done"
+                            );
+                            self.clear_pending_voice_submit();
+                        }
+                    }
+                } else {
+                    // Never treat a missed lock as a vanished composer.
+                    self.pending_voice_submit = Some(pending);
+                    until = until.min(now + Duration::from_millis(25));
+                }
+            }
+        }
         if let Some(session) = &mut self.voice {
             let tab_id = session.tab_id;
             let (pulse, redraw_pill) = session.tick(now);
@@ -6441,8 +6786,11 @@ impl ApplicationHandler<Wake> for App {
             {
                 let _ = tab.session.pty.write_all(bytes);
             }
-            if redraw_pill && !self.window_occluded {
+            if redraw_pill && self.window_focused && !self.window_occluded {
                 self.voice_dirty = true;
+                if self.has_ping_pong_tab() {
+                    self.status_anim_dirty = true;
+                }
                 self.redraw();
             }
             until = until.min(next_wake);
@@ -6498,7 +6846,14 @@ impl ApplicationHandler<Wake> for App {
         // and the window is focused and visible. Wayland never delivers Occluded(true), so
         // gating on window_focused prevents 20-40 FPS invisible full-surface redraws while the
         // user is in GNOME Overview, Alt+Tab, or another app.
-        if self.window_focused && !self.window_occluded && !self.tabs.is_empty() && self.has_ping_pong_tab() {
+        // While voice is recording, coalesce status bar animation into the pill's 15 FPS tick
+        // to avoid extra blurred full-surface Wayland redraws.
+        if self.voice.is_none()
+            && self.window_focused
+            && !self.window_occluded
+            && !self.tabs.is_empty()
+            && self.has_ping_pong_tab()
+        {
             match self.status_anim_at {
                 Some(at) if now >= at => {
                     let next = now + STATUS_ANIM_TICK;
@@ -6729,6 +7084,9 @@ pub fn run() -> anyhow::Result<()> {
         voice_stop_hot: false,
         voice: None,
         voice_dirty: false,
+        voice_pill_text_key: None,
+        voice_ptt_arm: None,
+        pending_voice_submit: None,
     };
     match boot_recovery {
         BootRecovery::AutoRestore {

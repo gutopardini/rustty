@@ -165,13 +165,22 @@ fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) inst: u32) -> VsO
         bg = swapped;
     }
     let selected = u.sel_hi > u.sel_lo && inst >= u.sel_lo && inst < u.sel_hi;
+    let search_match = (cell.flags & (1u << 22u)) != 0u;
+    let search_active = (cell.flags & (1u << 23u)) != 0u;
     if (selected) {
         fg = vec4<f32>(1.0, 1.0, 1.0, 1.0);
         bg = vec4<f32>(0.23, 0.45, 0.85, 1.0);
+    } else if (search_active) {
+        fg = vec4<f32>(0.08, 0.08, 0.10, 1.0);
+        bg = vec4<f32>(0.98, 0.72, 0.22, 1.0);
+    } else if (search_match) {
+        fg = vec4<f32>(0.98, 0.94, 0.82, 1.0);
+        bg = vec4<f32>(0.50, 0.36, 0.12, 1.0);
     }
+    let highlighted = selected || search_active || search_match;
     // Glass mode: the default background is see-through, premultiplied to zero.
-    // Explicit colors, the cursor block and the selection stay opaque.
-    if (u.glass != 0u && cell.bg == u.glass_key && !swapped_colors && !selected) {
+    // Explicit colors, the cursor block, selection and search matches stay opaque.
+    if (u.glass != 0u && cell.bg == u.glass_key && !swapped_colors && !highlighted) {
         bg = vec4<f32>(0.0);
     }
 

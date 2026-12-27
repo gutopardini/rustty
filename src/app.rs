@@ -42,6 +42,7 @@ use crate::gpu::{
     GLASS_VOICE_BUTTON,
     GLASS_VOICE_PILL, ICON_CHECK, ICON_CLOSE, ICON_COPY, ICON_LIMITS_CRIT, ICON_LIMITS_OK,
     ICON_LIMITS_WARN, ICON_MAXIMIZE, ICON_MINIMIZE, ICON_PHONE, ICON_PLUS, ICON_RESTORE,
+    ICON_SCROLL_DOWN,
 };
 use crate::input::{self, Input};
 use crate::limits::{self, Health as LimitsHealth, Popover, PopoverHit};
@@ -54,6 +55,7 @@ use crate::remote::{
     self, RemoteAvailableAgent, RemoteCommand, RemoteHub, RemoteLimitInfo, RemoteServer,
     RemoteStateSnapshot, RemoteTabInfo,
 };
+use crate::search::{self, SearchHit, SearchState};
 use crate::session::{
     self, BannerAction, BootRecovery, ClosedStack, ClosedTab, RenderedBanner, RenderedTabMenu,
     RestoreBanner, RestoreMode, SessionSnapshot, SessionStore, TabEntry, TabMenuAction,
@@ -787,6 +789,14 @@ struct App {
     voice_ptt_arm: Option<(VoicePttKey, Instant)>,
     /// Pending automatic `Enter` after releasing push-to-talk so trailing transcription finishes.
     pending_voice_submit: Option<voice::PendingVoiceSubmit>,
+    /// Active in-tab scrollback search bar (`Ctrl+F` / `Ctrl+Shift+F` / `Cmd+F`).
+    search: Option<SearchState>,
+    search_view: Option<search::RenderedSearch>,
+    search_layout: Option<([f32; 4], f32, f32)>,
+    search_dirty: bool,
+    scrolled_up: bool,
+    scroll_bottom_rect: Option<[f32; 4]>,
+    scroll_bottom_hot: bool,
 }
 
 impl App {
@@ -1267,16 +1277,22 @@ impl App {
         self.voice_stop_hot = false;
         self.voice_pill_text_key = None;
         self.voice_dirty = true;
+        self.scroll_bottom_rect = None;
+        self.scroll_bottom_hot = false;
+        if self.search.as_ref().is_some_and(|s| s.tab_id != self.tabs[index].id) {
+            self.close_search();
+        }
         self.tabs[index].activity.clear_attention();
         #[cfg(target_os = "linux")]
         self.notifier.dismiss(self.tabs[index].id);
         for (tab_index, tab) in self.tabs.iter().enumerate() {
             tab.session.visible.store(tab_index == index, Ordering::Relaxed);
         }
-        let title = self.tabs[index].session.update(|term| {
+        let (title, scrolled_up) = self.tabs[index].session.update(|term| {
             term.damage_all();
-            term.title().to_string()
+            (term.title().to_string(), term.view_offset() > 0)
         });
+        self.scrolled_up = scrolled_up;
         if !title.is_empty() {
             self.tabs[index].title = title;
         }
@@ -1320,6 +1336,9 @@ impl App {
         }
         if self.pending_voice_submit.as_ref().is_some_and(|p| p.tab_id == self.tabs[index].id) {
             self.clear_pending_voice_submit();
+        }
+        if self.search.as_ref().is_some_and(|s| s.tab_id == self.tabs[index].id) {
+            self.close_search();
         }
         #[cfg(target_os = "linux")]
         self.notifier.dismiss(self.tabs[index].id);
@@ -1696,11 +1715,20 @@ impl App {
         {
             pending.note_content_change(Instant::now());
         }
+        if content_changed
+            && self
+                .search
+                .as_ref()
+                .is_some_and(|s| s.tab_id == self.tabs[active].id && !s.draft.text.is_empty())
+        {
+            self.refresh_search(false);
+        }
         let cleared = self.selection_stale && !self.selecting && self.selection_changed(active);
         let paint_selection = self.selection_dirty || cleared;
         self.selection_dirty = false;
         if let Some(snap) = snap.as_ref().filter(|snap| !snap.suspended) {
             self.view_top = snap.view_top;
+            self.scrolled_up = snap.scrolled_up;
         }
         if let Some(snap) = &snap {
             if snap.title_changed && snap.title != self.tabs[active].title && !snap.title.is_empty() {
@@ -1724,6 +1752,7 @@ impl App {
         let draw_restore_banner = self.restore_banner_dirty;
         let draw_blocks = std::mem::replace(&mut self.blocks_dirty, false);
         let draw_voice = std::mem::replace(&mut self.voice_dirty, false);
+        let draw_search = self.search_dirty;
         if snap.is_none()
             && !self.bar_dirty
             && !stamp_panel
@@ -1735,6 +1764,7 @@ impl App {
             && !draw_restore_banner
             && !draw_blocks
             && !draw_voice
+            && !draw_search
         {
             return;
         }
@@ -2118,6 +2148,61 @@ impl App {
             && self.open_with.is_none()
             && self.tab_menu.is_none()
             && self.tab_edit.is_none()
+            && let Some(search) = &self.search
+            && search.tab_id == tab_id
+        {
+            let max_cols = ((size.width / self.face.cell_w().max(1)).saturating_sub(4)).clamp(28, 48) as u16;
+            let view = search.render(theme, max_cols, self.label_blink_on);
+            let s = scale as f32;
+            let pad_x = (10.0 * s).round();
+            let pad_y = (7.0 * s).round();
+            let card_w = f32::from(view.cols) * cell.0 + 2.0 * pad_x;
+            let card_h = f32::from(view.rows) * cell.1 + 2.0 * pad_y;
+            let margin = (14.0 * s).round();
+            let card_x = (size.width as f32 - card_w - margin).max(8.0 * s).round();
+            let card_y = (chrome_h + 10.0 * s).round();
+            let tx = card_x + pad_x;
+            let ty = card_y + pad_y;
+            let rect = [card_x, card_y, card_w, card_h];
+            gpu.upload_floating_cells(&mut self.atlas, &self.face, tx, ty, view.cols, view.rows, &view.cells);
+            let span_rect = |cols: std::ops::Range<u16>| {
+                [
+                    tx + f32::from(cols.start) * cell.0,
+                    ty - (2.0 * s).round(),
+                    f32::from(cols.end - cols.start) * cell.0,
+                    cell.1 + (4.0 * s).round(),
+                ]
+            };
+            banner_buttons.push((span_rect(view.field_cols.clone()), true));
+            if search.case_sensitive || search.hover == Some(SearchHit::CaseToggle) {
+                banner_buttons.push((span_rect(view.case_cols.clone()), true));
+            }
+            if search.hover == Some(SearchHit::Prev) {
+                banner_buttons.push((span_rect(view.prev_cols.clone()), true));
+            }
+            if search.hover == Some(SearchHit::Next) {
+                banner_buttons.push((span_rect(view.next_cols.clone()), true));
+            }
+            if search.hover == Some(SearchHit::Close) {
+                banner_buttons.push((span_rect(view.close_cols.clone()), true));
+            }
+            self.search_view = Some(view);
+            self.search_layout = Some((rect, tx, ty));
+            self.search_dirty = false;
+            self.open_with_menu = None;
+            self.open_with_layout = None;
+            self.open_with_dirty = false;
+            self.tab_menu_view = None;
+            self.tab_menu_layout = None;
+            self.tab_menu_dirty = false;
+            self.voice_pill_text_key = None;
+            self.tooltip_uploaded = true;
+            tooltip_card = Some(rect);
+        } else if show_terminal
+            && !self.limits_open
+            && self.open_with.is_none()
+            && self.tab_menu.is_none()
+            && self.tab_edit.is_none()
             && let Some((pill_agent, pill_label, pill_mode, elapsed_key)) = self
                 .voice
                 .as_ref()
@@ -2252,6 +2337,7 @@ impl App {
             || self.open_with_dirty
             || self.tab_menu_dirty
             || self.restore_banner_dirty
+            || self.search_dirty
         {
             gpu.upload_tooltip(&mut self.atlas, &self.face, None, 0.0, 0.0);
             self.tooltip_uploaded = false;
@@ -2264,6 +2350,9 @@ impl App {
             self.restore_banner_view = None;
             self.restore_banner_layout = None;
             self.restore_banner_dirty = false;
+            self.search_view = None;
+            self.search_layout = None;
+            self.search_dirty = false;
             self.voice_pill_text_key = None;
         }
         let limits_health = self.limits_snap.health();
@@ -2428,6 +2517,34 @@ impl App {
         self.voice_btn_rect = None;
         self.voice_pill_rect = None;
         self.voice_stop_rect = None;
+        self.scroll_bottom_rect = None;
+        let show_scroll_bottom = show_terminal
+            && !self.limits_open
+            && self.open_with.is_none()
+            && self.tab_edit.is_none()
+            && self.presented_tab == Some(tab_id)
+            && self.scrolled_up;
+        if show_scroll_bottom {
+            let s = scale as f32;
+            let d = (34.0 * s).round();
+            let x = (scrollbar.gutter_left() as f32 - d - 14.0 * s).max(8.0 * s).round();
+            let y = (size.height as f32 - tab_bar_h - d - 14.0 * s)
+                .max(chrome_h + 10.0 * s)
+                .round();
+            let (btn_bg, btn_alpha) = if light {
+                (crate::color::Rgb::new(0xF5, 0xF7, 0xFA), 0.90)
+            } else {
+                (crate::color::Rgb::new(0x16, 0x1A, 0x22), 0.86)
+            };
+            self.scroll_bottom_rect = Some([x, y, d, d]);
+            shapes.push(
+                GlassShape::new(x, y, d, d, GLASS_COPY_BUTTON)
+                    .with_radius(d * 0.5)
+                    .with_tint(btn_bg, btn_alpha)
+                    .with_lit(if self.scroll_bottom_hot { 1.0 } else { 0.0 })
+                    .with_icon(ICON_SCROLL_DOWN),
+            );
+        }
         let voice_recording = self.voice.as_ref().is_some_and(|v| v.tab_id == tab_id)
             || self.pending_voice_submit.as_ref().is_some_and(|p| p.tab_id == tab_id);
         let show_voice_btn = show_terminal
@@ -3543,6 +3660,10 @@ impl App {
             self.on_label_key(event);
             return;
         }
+        if self.search.is_some() {
+            self.on_search_key(event);
+            return;
+        }
         self.pending_link = None;
         if self.confirm_close {
             match event.logical_key {
@@ -3715,6 +3836,9 @@ impl App {
         match action {
             Some(Input::Bytes(bytes)) => {
                 self.clear_selection();
+                if self.scrolled_up {
+                    self.scroll_to_bottom();
+                }
                 self.tabs[active].user_touched = true;
                 if self.tabs[active].activity.on_input(Instant::now()) {
                     self.bar_dirty = true;
@@ -3725,6 +3849,8 @@ impl App {
             }
             Some(Input::Copy) => self.copy_selection(),
             Some(Input::Paste) => self.paste(false),
+            Some(Input::Find) => self.open_search(),
+            Some(Input::ScrollBottom) => self.scroll_to_bottom(),
             Some(Input::Voice) => self.toggle_voice(),
             Some(Input::Scroll(delta)) => {
                 let top = self.tabs[active].session.update(|term| {
@@ -4123,6 +4249,294 @@ impl App {
         tabs::drop_index(&self.bar, col)
     }
 
+    fn selected_single_line(&self, active: usize) -> Option<String> {
+        let (anchor, focus) = self.selection?;
+        if anchor.1 != focus.1 {
+            return None;
+        }
+        let (lo, hi) = ordered(anchor, focus);
+        let text = self
+            .tabs
+            .get(active)?
+            .session
+            .term
+            .try_lock()
+            .ok()?
+            .selected_text(lo, hi);
+        let trimmed = text.trim();
+        (!trimmed.is_empty() && !trimmed.contains('\n') && trimmed.chars().count() <= 80)
+            .then(|| trimmed.to_owned())
+    }
+
+    fn open_search(&mut self) {
+        if self.tabs.is_empty() || self.ui.open || self.confirm_close {
+            return;
+        }
+        self.close_open_with();
+        self.close_tab_menu();
+        self.close_limits();
+        let active = self.active.min(self.tabs.len() - 1);
+        let tab_id = self.tabs[active].id;
+        let prefill = self.selected_single_line(active);
+        if let Some(search) = &mut self.search
+            && search.tab_id == tab_id
+        {
+            if let Some(text) = prefill
+                && text != search.draft.text
+            {
+                search.draft = tabs::LabelDraft::new(text);
+                self.refresh_search(true);
+            } else {
+                self.search_step(false);
+            }
+            self.poke_search_cursor();
+            return;
+        }
+        let initial = prefill.unwrap_or_default();
+        self.search = Some(SearchState::new(tab_id, initial));
+        self.refresh_search(true);
+        self.poke_search_cursor();
+    }
+
+    fn close_search(&mut self) {
+        let Some(search) = self.search.take() else {
+            return;
+        };
+        if let Some(tab) = self.tabs.iter().find(|t| t.id == search.tab_id) {
+            tab.session.update(Term::clear_search_highlights);
+        }
+        self.search_view = None;
+        self.search_layout = None;
+        self.search_dirty = true;
+        if self.tab_edit.is_none() {
+            self.label_blink_at = None;
+        }
+        if matches!(self.hover_icon, CursorIcon::Text | CursorIcon::Pointer) {
+            self.hover_icon = CursorIcon::Default;
+            if let Some(window) = &self.window {
+                window.set_cursor(CursorIcon::Default);
+            }
+        }
+        self.redraw();
+    }
+
+    fn refresh_search(&mut self, jump: bool) {
+        let Some(mut search) = self.search.take() else {
+            return;
+        };
+        let Some(tab) = self.tabs.iter().find(|t| t.id == search.tab_id) else {
+            self.search = Some(search);
+            return;
+        };
+        let query = search.draft.text.clone();
+        let case_sensitive = search.case_sensitive;
+        let prev_matches = search.matches.clone();
+        let prev_active = search.active;
+        let (active_match, next_view_top) = tab.session.update(|term| {
+            let matches = term.search(&query, case_sensitive);
+            let view_bottom = term.view_top() + u64::from(term.rows()).saturating_sub(1);
+            let picked = search.apply_matches(matches, view_bottom, !jump);
+            term.set_search_highlights(search.matches.clone(), search.active);
+            if jump && let Some(m) = picked {
+                term.scroll_to_line(m.start.1);
+            }
+            (picked, term.view_top())
+        });
+        let changed = search.matches != prev_matches || search.active != prev_active;
+        self.search = Some(search);
+        if jump && active_match.is_some() {
+            self.view_top = next_view_top;
+        }
+        if jump || changed {
+            self.search_dirty = true;
+            self.redraw();
+        }
+    }
+
+    fn search_step(&mut self, forward_down: bool) {
+        if self.search.is_none() {
+            return;
+        }
+        self.clear_selection();
+        let Some(search) = &mut self.search else {
+            return;
+        };
+        let picked = if forward_down {
+            search.step_next()
+        } else {
+            search.step_prev()
+        };
+        if let Some(tab) = self.tabs.iter().find(|t| t.id == search.tab_id) {
+            let next_view_top = tab.session.update(|term| {
+                term.set_search_highlights(search.matches.clone(), search.active);
+                if let Some(m) = picked {
+                    term.scroll_to_line(m.start.1);
+                }
+                term.view_top()
+            });
+            self.view_top = next_view_top;
+        }
+        self.search_dirty = true;
+        self.redraw();
+    }
+
+    fn on_search_key(&mut self, event: &winit::event::KeyEvent) {
+        let ctrl = self.mods.control_key();
+        let alt = self.mods.alt_key();
+        let shift = self.mods.shift_key();
+        let super_key = self.mods.super_key();
+        let word = ctrl || alt;
+        let plain = event.key_without_modifiers();
+
+        // Repeat Ctrl+F / Ctrl+Shift+F / Cmd+F steps to the previous (older) match.
+        let is_find_again = (ctrl && !alt && !super_key
+            && matches!(plain.as_ref(), Key::Character(s) if s.eq_ignore_ascii_case("f")))
+            || (cfg!(target_os = "macos")
+                && super_key
+                && !ctrl
+                && !alt
+                && !shift
+                && matches!(plain.as_ref(), Key::Character(s) if s.eq_ignore_ascii_case("f")));
+        if is_find_again {
+            self.search_step(false);
+            return;
+        }
+        if alt && !ctrl && !super_key
+            && matches!(plain.as_ref(), Key::Character(s) if s.eq_ignore_ascii_case("c"))
+        {
+            if let Some(search) = &mut self.search {
+                search.case_sensitive = !search.case_sensitive;
+            }
+            self.refresh_search(true);
+            return;
+        }
+        if ctrl && !alt && !shift && matches!(plain.as_ref(), Key::Character(s) if s.eq_ignore_ascii_case("u")) {
+            if let Some(search) = &mut self.search {
+                search.draft = tabs::LabelDraft::new(String::new());
+            }
+            self.refresh_search(false);
+            self.poke_search_cursor();
+            return;
+        }
+        if label_paste(event, self.mods) {
+            if let Some(raw) = self.clipboard.get(false) {
+                let first_line = raw.lines().next().unwrap_or("");
+                if !first_line.is_empty() {
+                    if let Some(search) = &mut self.search {
+                        search.draft.insert(first_line);
+                    }
+                    self.refresh_search(true);
+                }
+            }
+            self.poke_search_cursor();
+            return;
+        }
+
+        let mut text_changed = false;
+        match &event.logical_key {
+            Key::Named(NamedKey::Escape) => {
+                self.close_search();
+                return;
+            }
+            Key::Named(NamedKey::Enter) | Key::Named(NamedKey::F3) => {
+                self.search_step(shift);
+                return;
+            }
+            Key::Named(NamedKey::ArrowUp) => {
+                self.search_step(false);
+                return;
+            }
+            Key::Named(NamedKey::ArrowDown) => {
+                self.search_step(true);
+                return;
+            }
+            Key::Named(NamedKey::Backspace) => {
+                if let Some(search) = &mut self.search {
+                    let before = search.draft.text.clone();
+                    search.draft.backspace(word);
+                    text_changed = search.draft.text != before;
+                }
+            }
+            Key::Named(NamedKey::Delete) => {
+                if let Some(search) = &mut self.search {
+                    let before = search.draft.text.clone();
+                    search.draft.delete_forward(word);
+                    text_changed = search.draft.text != before;
+                }
+            }
+            Key::Named(NamedKey::ArrowLeft) => {
+                if let Some(search) = &mut self.search {
+                    search.draft.left(word);
+                }
+            }
+            Key::Named(NamedKey::ArrowRight) => {
+                if let Some(search) = &mut self.search {
+                    search.draft.right(word);
+                }
+            }
+            Key::Named(NamedKey::Home) => {
+                if let Some(search) = &mut self.search {
+                    search.draft.home();
+                }
+            }
+            Key::Named(NamedKey::End) => {
+                if let Some(search) = &mut self.search {
+                    search.draft.end();
+                }
+            }
+            _ if super_key || ctrl => return,
+            _ => {
+                let Some(text) = event.text.as_deref() else { return };
+                let text = text.to_string();
+                if let Some(search) = &mut self.search {
+                    let before = search.draft.text.clone();
+                    search.draft.insert(&text);
+                    text_changed = search.draft.text != before;
+                }
+            }
+        }
+        if text_changed {
+            self.refresh_search(true);
+        }
+        self.poke_search_cursor();
+    }
+
+    fn poke_search_cursor(&mut self) {
+        self.label_blink_on = true;
+        self.label_blink_at = Some(Instant::now() + LABEL_BLINK);
+        self.search_dirty = true;
+        self.redraw();
+    }
+
+    fn search_contains(&self, x: f64, y: f64) -> bool {
+        let Some((rect, _, _)) = self.search_layout else {
+            return false;
+        };
+        let (px, py) = (x as f32, y as f32);
+        px >= rect[0] && px <= rect[0] + rect[2] && py >= rect[1] && py <= rect[1] + rect[3]
+    }
+
+    fn search_hit(&self, x: f64, y: f64) -> Option<SearchHit> {
+        let (rect, tx, ty) = self.search_layout?;
+        let view = self.search_view.as_ref()?;
+        let (px, py) = (x as f32, y as f32);
+        if px < rect[0] || px > rect[0] + rect[2] || py < rect[1] || py > rect[1] + rect[3] {
+            return None;
+        }
+        let cell_w = self.face.cell_w().max(1) as f32;
+        let cell_h = self.face.cell_h().max(1) as f32;
+        let local_col = ((px - tx) / cell_w).floor() as i32;
+        let local_row = ((py - ty) / cell_h).floor() as i32;
+        if local_col < 0
+            || local_row < 0
+            || local_col >= i32::from(view.cols)
+            || local_row >= i32::from(view.rows)
+        {
+            return None;
+        }
+        view.hit(local_col as u16, local_row as u16)
+    }
+
     fn move_tab(&mut self, from: usize, to: usize) {
         if from == to || from >= self.tabs.len() || to >= self.tabs.len() {
             return;
@@ -4405,7 +4819,35 @@ impl App {
         if self.tab_edit.is_some() && !self.rename_click() && !self.place_label_cursor() {
             self.cancel_label_edit();
         }
+        if self.search.is_some()
+            && !self.ui.open
+            && !self.limits_open
+            && let Some((x, y)) = self.cursor
+            && self.search_contains(x, y)
+        {
+            match self.search_hit(x, y) {
+                Some(SearchHit::Field(col)) => {
+                    if let Some(search) = &mut self.search {
+                        let width = self.search_view.as_ref().map_or(16, |v| usize::from(v.field_cols.end - v.field_cols.start));
+                        search.draft.click(width, col);
+                    }
+                    self.poke_search_cursor();
+                }
+                Some(SearchHit::CaseToggle) => {
+                    if let Some(search) = &mut self.search {
+                        search.case_sensitive = !search.case_sensitive;
+                    }
+                    self.refresh_search(true);
+                }
+                Some(SearchHit::Prev) => self.search_step(false),
+                Some(SearchHit::Next) => self.search_step(true),
+                Some(SearchHit::Close) => self.close_search(),
+                None => self.poke_search_cursor(),
+            }
+            return;
+        }
         if self.try_voice_click()
+            || self.try_scroll_bottom_click()
             || self.try_copy_block_click()
             || self.try_scroll_drag()
             || self.on_bar_press()
@@ -4692,6 +5134,34 @@ impl App {
         self.voice_pill_text_key = None;
         self.voice_dirty = true;
         self.redraw();
+    }
+
+    fn scroll_to_bottom(&mut self) {
+        if self.tabs.is_empty() {
+            return;
+        }
+        let active = self.active.min(self.tabs.len() - 1);
+        let top = self.tabs[active].session.update(|term| {
+            term.scroll_to(1.0);
+            term.view_top()
+        });
+        self.view_top = top;
+        self.scrolled_up = false;
+        self.scroll_bottom_rect = None;
+        self.scroll_bottom_hot = false;
+        self.voice_dirty = true;
+        self.redraw();
+    }
+
+    fn try_scroll_bottom_click(&mut self) -> bool {
+        let Some((x, y)) = self.cursor else {
+            return false;
+        };
+        if self.scroll_bottom_rect.is_some_and(|r| rect_contains(r, x as f32, y as f32)) {
+            self.scroll_to_bottom();
+            return true;
+        }
+        false
     }
 
     fn try_voice_click(&mut self) -> bool {
@@ -6206,6 +6676,30 @@ impl ApplicationHandler<Wake> for App {
                     }
                     return;
                 }
+                if self.search.is_some() && !self.ui.open && !self.limits_open && !self.confirm_close {
+                    let hit = self.search_hit(position.x, position.y);
+                    if let Some(search) = &mut self.search
+                        && search.hover != hit
+                    {
+                        search.hover = hit;
+                        self.search_dirty = true;
+                        self.redraw();
+                    }
+                    if self.search_contains(position.x, position.y) {
+                        let icon = match hit {
+                            Some(SearchHit::Field(_)) => CursorIcon::Text,
+                            Some(_) => CursorIcon::Pointer,
+                            None => CursorIcon::Default,
+                        };
+                        if icon != self.hover_icon {
+                            self.hover_icon = icon;
+                            if let Some(window) = &self.window {
+                                window.set_cursor(icon);
+                            }
+                        }
+                        return;
+                    }
+                }
                 if self.restore_banner.is_some() && !self.ui.open && !self.limits_open && !self.confirm_close {
                     let hit = self.restore_banner_hit(position.x, position.y);
                     if let Some(banner) = &mut self.restore_banner
@@ -6303,15 +6797,18 @@ impl ApplicationHandler<Wake> for App {
                 let (px, py) = (position.x as f32, position.y as f32);
                 let next_voice_btn = self.voice_btn_rect.is_some_and(|r| rect_contains(r, px, py));
                 let next_voice_stop = self.voice_stop_rect.is_some_and(|r| rect_contains(r, px, py));
-                let voice_hover_changed =
-                    next_voice_btn != self.voice_btn_hot || next_voice_stop != self.voice_stop_hot;
+                let next_scroll_btn = self.scroll_bottom_rect.is_some_and(|r| rect_contains(r, px, py));
+                let voice_hover_changed = next_voice_btn != self.voice_btn_hot
+                    || next_voice_stop != self.voice_stop_hot
+                    || next_scroll_btn != self.scroll_bottom_hot;
                 if voice_hover_changed {
                     self.voice_btn_hot = next_voice_btn;
                     self.voice_stop_hot = next_voice_stop;
+                    self.scroll_bottom_hot = next_scroll_btn;
                     self.voice_dirty = true;
                     self.redraw();
                 }
-                let on_voice_btn = next_voice_btn || next_voice_stop;
+                let on_voice_btn = next_voice_btn || next_voice_stop || next_scroll_btn;
                 let (next_card_hover, next_btn_hover) = self.copy_block_hit(position.x, position.y);
                 let copy_hover_changed =
                     next_card_hover != self.copy_hover_card || next_btn_hover != self.copy_hover_btn;
@@ -6427,7 +6924,8 @@ impl ApplicationHandler<Wake> for App {
                 let cleared_copy =
                     self.copy_hover_card.take().is_some() || self.copy_hover_btn.take().is_some();
                 let cleared_voice = std::mem::replace(&mut self.voice_btn_hot, false)
-                    || std::mem::replace(&mut self.voice_stop_hot, false);
+                    || std::mem::replace(&mut self.voice_stop_hot, false)
+                    || std::mem::replace(&mut self.scroll_bottom_hot, false);
                 let cleared_banner = self
                     .restore_banner
                     .as_mut()
@@ -6688,12 +7186,20 @@ impl ApplicationHandler<Wake> for App {
                 until = until.min(at);
             }
         }
-        if self.tab_edit.is_some() && self.window_focused && !self.window_occluded {
+        if (self.tab_edit.is_some() || self.search.is_some())
+            && self.window_focused
+            && !self.window_occluded
+        {
             match self.label_blink_at {
                 Some(at) if now >= at => {
                     self.label_blink_on = !self.label_blink_on;
                     self.label_blink_at = Some(now + LABEL_BLINK);
-                    self.bar_dirty = true;
+                    if self.tab_edit.is_some() {
+                        self.bar_dirty = true;
+                    }
+                    if self.search.is_some() {
+                        self.search_dirty = true;
+                    }
                     self.redraw();
                     until = until.min(now + LABEL_BLINK);
                 }
@@ -7087,6 +7593,13 @@ pub fn run() -> anyhow::Result<()> {
         voice_pill_text_key: None,
         voice_ptt_arm: None,
         pending_voice_submit: None,
+        search: None,
+        search_view: None,
+        search_layout: None,
+        search_dirty: false,
+        scrolled_up: false,
+        scroll_bottom_rect: None,
+        scroll_bottom_hot: false,
     };
     match boot_recovery {
         BootRecovery::AutoRestore {
@@ -7434,5 +7947,31 @@ mod tests {
         assert_eq!(found, dir.join("nota.txt").canonicalize().unwrap());
         assert!(existing_file("ausente.txt", &dir).is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn publish_frame_delivers_scrolled_search_viewport_and_active_highlight() {
+        let mut term = Term::new(20, 4);
+        term.advance(b"alvo antigo\r\n");
+        for i in 1..20 {
+            term.advance(format!("linha {i}\r\n").as_bytes());
+        }
+        term.advance(b"fim");
+        let frames = Mutex::new(super::FrameSlot::default());
+        assert!(super::publish_frame(&mut term, &frames));
+        let _ = frames.lock().unwrap().take();
+
+        let matches = term.search("alvo", false);
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].start, (0, 0));
+
+        term.set_search_highlights(matches, Some(0));
+        term.scroll_to_line(0);
+        assert!(super::publish_frame(&mut term, &frames));
+
+        let snap = frames.lock().unwrap().take().expect("published search frame");
+        assert_eq!(snap.view_top, 0, "frame must scroll to matched line");
+        assert!(snap.cells[0].flags & crate::cell::SEARCH_ACTIVE != 0);
+        assert!(snap.cells[3].flags & crate::cell::SEARCH_ACTIVE != 0);
     }
 }

@@ -39,6 +39,7 @@ pub mod pty;
 pub mod remote;
 #[cfg(target_os = "linux")]
 mod scope;
+pub mod search;
 pub mod session;
 pub mod settings;
 pub mod simd;

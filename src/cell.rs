@@ -36,6 +36,10 @@ pub const TAB_ACTIVE: u32 = 1 << 13;
 pub const TAB_FROM_LEFT_SHIFT: u32 = 14;
 /// Cells to the right end, 4 bits.
 pub const TAB_FROM_RIGHT_SHIFT: u32 = 18;
+/// Cell belongs to a terminal search match.
+pub const SEARCH_MATCH: u32 = 1 << 22;
+/// Cell belongs to the currently focused terminal search match.
+pub const SEARCH_ACTIVE: u32 = 1 << 23;
 
 impl Cell {
     pub const fn blank(fg: u32, bg: u32) -> Self {

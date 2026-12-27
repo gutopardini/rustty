@@ -869,6 +869,7 @@ const KEYS: &[(&str, &str)] = &[
     ("Shift+PageDown", "scroll down"),
     ("Ctrl+Shift+C", "copy"),
     ("Ctrl+Shift+V", "paste"),
+    ("Ctrl+F", "find in tab"),
     ("middle-click", "paste selection"),
     ("drag", "select text"),
     ("Shift+click", "extend selection"),

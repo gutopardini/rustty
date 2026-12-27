@@ -7,6 +7,8 @@ use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
 pub enum Input {
     Bytes(Vec<u8>),
     Scroll(isize),
+    /// Jump straight back to the bottom of scrollback (`shift+end`).
+    ScrollBottom,
     NewTab,
     ReopenTab,
     CloseTab,
@@ -15,6 +17,8 @@ pub enum Input {
     GotoTab(usize),
     Copy,
     Paste,
+    /// Open in-tab scrollback search (`ctrl+f` / `ctrl+shift+f` / `cmd+f`).
+    Find,
     /// Toggle native voice input on supported AI CLIs (`ctrl+shift+m`).
     Voice,
     /// Kitty's set-tab-title: `ctrl+alt+shift+w`.
@@ -71,6 +75,7 @@ pub fn encode_parts(
         return match key_char(plain)?.to_ascii_lowercase() {
             'c' => Some(Input::Copy),
             'v' => Some(Input::Paste),
+            'f' => Some(Input::Find),
             't' => Some(Input::NewTab),
             'w' => Some(Input::CloseTab),
             _ => None,
@@ -91,6 +96,7 @@ pub fn encode_parts(
         match logical {
             Key::Named(NamedKey::PageUp) => return Some(Input::Scroll(page)),
             Key::Named(NamedKey::PageDown) => return Some(Input::Scroll(-page)),
+            Key::Named(NamedKey::End) => return Some(Input::ScrollBottom),
             _ => {}
         }
     }
@@ -100,6 +106,13 @@ pub fn encode_parts(
     }
 
     if ctrl && !alt {
+        if !mods.super_key()
+            && key_char(plain)
+                .or_else(|| key_char(logical))
+                .is_some_and(|ch| ch.eq_ignore_ascii_case(&'f'))
+        {
+            return Some(Input::Find);
+        }
         if shift {
             if let Some(ch) = key_char(plain).or_else(|| key_char(logical)) {
                 match ch.to_ascii_lowercase() {
@@ -583,6 +596,33 @@ mod tests {
             Some(Input::GotoTab(index)) => assert_eq!(index, 0),
             other => panic!("inesperado: {other:?}"),
         }
+    }
+
+    #[test]
+    fn ctrl_shift_f_opens_find() {
+        let upper = Key::Character("F".into());
+        let lower = Key::Character("f".into());
+        assert!(matches!(
+            press(upper, Some("F"), None, ModifiersState::CONTROL | ModifiersState::SHIFT),
+            Some(Input::Find)
+        ));
+        assert!(matches!(
+            press(lower, None, None, ModifiersState::CONTROL),
+            Some(Input::Find)
+        ));
+    }
+
+    #[test]
+    fn shift_end_scrolls_to_bottom() {
+        let key = Key::Named(NamedKey::End);
+        assert!(matches!(
+            press(key.clone(), None, None, ModifiersState::SHIFT),
+            Some(Input::ScrollBottom)
+        ));
+        assert!(matches!(
+            press(key, None, None, ModifiersState::empty()),
+            Some(Input::Bytes(b)) if b == b"\x1b[F"
+        ));
     }
 
     #[test]

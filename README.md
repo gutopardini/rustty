@@ -120,6 +120,7 @@ And to `~/.gemini/antigravity-cli/settings.json` (`stack_with_default: true` kee
 | double-click / triple-click | select a word / the line |
 | `Ctrl+Shift+C` / `⌘C` (macOS) | copy the selection |
 | `Ctrl+Shift+V` / `⌘V` (macOS) | paste |
+| `Ctrl+F` / `⌘F` (macOS) | find in tab |
 | middle-click | paste the primary selection |
 | drag & drop files (Linux) | insert shell-escaped paths into the active session |
 | right-click link or path (Linux) | open the **Open with…** context menu |

@@ -4,7 +4,7 @@ use std::sync::Arc;
 use unicode_width::UnicodeWidthChar;
 use vte::{Params, Perform};
 
-use crate::cell::{Cell, BOLD, DIM, ITALIC, REVERSE, SPACER, UNDERLINE, WIDE};
+use crate::cell::{Cell, BOLD, DIM, ITALIC, REVERSE, SEARCH_ACTIVE, SEARCH_MATCH, SPACER, UNDERLINE, WIDE};
 use crate::color::{self, Rgb, DEFAULT_BG, DEFAULT_FG};
 use crate::copy::{
     BlockKind, CopyBlock, LineView, RawLine, TranscriptBlock, detect_blocks, smart_unwrap,
@@ -12,9 +12,19 @@ use crate::copy::{
 use crate::graphics::{decode_job, DecodeJob, Graphics, Image, Parser, Placement, Prepared, Update};
 
 const MAX_SCROLLBACK: usize = 10_000;
+const MAX_SEARCH_MATCHES: usize = 10_000;
 const MAX_LINK_WRAP_LINES: usize = 64;
 const MAX_OSC8_URI_LEN: usize = 8192;
 const MAX_OSC52_BYTES: usize = 2 * 1024 * 1024;
+
+/// A single match returned by `Term::search` using inclusive cell coordinates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SearchMatch {
+    /// Inclusive `(col, abs_line)` of the first cell in the match.
+    pub start: (u16, u64),
+    /// Inclusive `(col, abs_line)` of the last cell in the match.
+    pub end: (u16, u64),
+}
 
 #[derive(Clone, Copy)]
 struct Pen {
@@ -324,6 +334,8 @@ pub struct Snapshot {
     pub scroll_h: f32,
     /// Absolute line shown in the first visible row. See [`Term::view_top`].
     pub view_top: u64,
+    /// True when the viewport is scrolled up into scrollback history (`view_offset > 0`).
+    pub scrolled_up: bool,
     /// Spare row buffers for the next partial upload.
     row_pool: Vec<Vec<Cell>>,
 }
@@ -432,6 +444,8 @@ pub struct Term {
     cwd_pending: Option<std::path::PathBuf>,
     transcript_blocks: Arc<Vec<TranscriptBlock>>,
     copy_blocks_enabled: bool,
+    search_highlights: Vec<SearchMatch>,
+    search_active: Option<usize>,
     output_seen: bool,
     osc99_draft: Option<Osc99Draft>,
     /// Bumps whenever visible cells change. Idle polls compare it and skip the screen read.
@@ -497,6 +511,8 @@ impl Term {
             cwd_pending: None,
             transcript_blocks: Arc::new(Vec::new()),
             copy_blocks_enabled: true,
+            search_highlights: Vec::new(),
+            search_active: None,
             output_seen: false,
             osc99_draft: None,
             content_stamp: 0,
@@ -954,6 +970,169 @@ impl Term {
         self.set_view(offset.min(self.scrollback.len()));
     }
 
+    /// Scrolls the viewport so `abs_line` is comfortably visible, centering it when off-screen.
+    pub fn scroll_to_line(&mut self, abs_line: u64) {
+        if self.alt_on {
+            return;
+        }
+        let history = self.scrollback.len();
+        let rows = usize::from(self.rows).max(1);
+        let idx = abs_line.saturating_sub(self.dropped) as usize;
+        let start = history.saturating_sub(self.view_offset);
+        let margin = usize::from(rows > 4);
+        if idx >= start + margin && idx < start + rows - margin {
+            return;
+        }
+        let desired_start = idx.saturating_sub(rows / 2).min(history);
+        self.set_view(history.saturating_sub(desired_start));
+    }
+
+    /// Updates visible search highlights; only marks the frame dirty when highlights actually change.
+    pub fn set_search_highlights(&mut self, matches: Vec<SearchMatch>, active: Option<usize>) {
+        if self.search_highlights == matches && self.search_active == active {
+            return;
+        }
+        self.search_highlights = matches;
+        self.search_active = active;
+        self.damage_all = true;
+    }
+
+    pub fn clear_search_highlights(&mut self) {
+        if !self.search_highlights.is_empty() || self.search_active.is_some() {
+            self.search_highlights.clear();
+            self.search_active = None;
+            self.damage_all = true;
+        }
+    }
+
+    /// Searches scrollback and visible screen for `query`, joining soft-wrapped logical lines.
+    pub fn search(&mut self, query: &str, case_sensitive: bool) -> Vec<SearchMatch> {
+        self.materialize_screen();
+        if query.is_empty() || self.cols == 0 || self.rows == 0 {
+            return Vec::new();
+        }
+        let needle = if case_sensitive {
+            query.to_owned()
+        } else {
+            query.to_lowercase()
+        };
+        if needle.is_empty() {
+            return Vec::new();
+        }
+
+        let history = self.scrollback.len();
+        let mut results = Vec::new();
+        let mut haystack = String::new();
+        let mut byte_pos: Vec<((u16, u64), (u16, u64))> = Vec::new();
+        let mut group: Vec<(u64, &[Cell], bool)> = Vec::new();
+
+        let flush_group = |group: &mut Vec<(u64, &[Cell], bool)>,
+                           haystack: &mut String,
+                           byte_pos: &mut Vec<((u16, u64), (u16, u64))>,
+                           results: &mut Vec<SearchMatch>| {
+            if group.is_empty() || results.len() >= MAX_SEARCH_MATCHES {
+                group.clear();
+                return;
+            }
+            haystack.clear();
+            byte_pos.clear();
+            let last_idx = group.len() - 1;
+            for (gi, &(abs_line, cells, _)) in group.iter().enumerate() {
+                let mut end = cells.len();
+                if gi == last_idx {
+                    while end > 0 && is_blank_cell(cells[end - 1]) {
+                        end -= 1;
+                    }
+                }
+                for (col_idx, cell) in cells[..end].iter().enumerate() {
+                    if cell.flags & SPACER != 0 {
+                        continue;
+                    }
+                    let start_cell = (col_idx as u16, abs_line);
+                    let end_col = if cell.flags & WIDE != 0 {
+                        (col_idx + 1).min(cells.len().saturating_sub(1)) as u16
+                    } else {
+                        col_idx as u16
+                    };
+                    let end_cell = (end_col, abs_line);
+                    let ch = if is_blank_cell(*cell) {
+                        ' '
+                    } else if let Some(c) = char::from_u32(cell.cp) {
+                        c
+                    } else {
+                        continue;
+                    };
+                    let mut push_ch = |out_ch: char| {
+                        let before = haystack.len();
+                        haystack.push(out_ch);
+                        let added = haystack.len() - before;
+                        byte_pos.resize(byte_pos.len() + added, (start_cell, end_cell));
+                    };
+                    if case_sensitive {
+                        push_ch(ch);
+                    } else {
+                        for lc in ch.to_lowercase() {
+                            push_ch(lc);
+                        }
+                    }
+                }
+            }
+            if !haystack.is_empty() {
+                for (byte_start, matched) in haystack.match_indices(&needle) {
+                    if results.len() >= MAX_SEARCH_MATCHES {
+                        break;
+                    }
+                    let last_byte = byte_start + matched.len() - 1;
+                    results.push(SearchMatch {
+                        start: byte_pos[byte_start].0,
+                        end: byte_pos[last_byte].1,
+                    });
+                }
+            }
+            group.clear();
+        };
+
+        if self.alt_on {
+            let base = self.dropped + history as u64;
+            for (row, line) in self.alt.lines.iter().enumerate() {
+                let abs_line = base + row as u64;
+                let wrapped = line.wrapped && row + 1 < self.alt.lines.len();
+                group.push((abs_line, &line.cells, wrapped));
+                if !wrapped {
+                    flush_group(&mut group, &mut haystack, &mut byte_pos, &mut results);
+                    if results.len() >= MAX_SEARCH_MATCHES {
+                        return results;
+                    }
+                }
+            }
+        } else {
+            for (idx, line) in self.scrollback.iter().enumerate() {
+                let abs_line = self.dropped + idx as u64;
+                group.push((abs_line, &line.cells, line.wrapped));
+                if !line.wrapped {
+                    flush_group(&mut group, &mut haystack, &mut byte_pos, &mut results);
+                    if results.len() >= MAX_SEARCH_MATCHES {
+                        return results;
+                    }
+                }
+            }
+            let base = self.dropped + history as u64;
+            for (row, line) in self.primary.lines.iter().enumerate() {
+                let abs_line = base + row as u64;
+                let wrapped = line.wrapped && row + 1 < self.primary.lines.len();
+                group.push((abs_line, &line.cells, wrapped));
+                if !wrapped {
+                    flush_group(&mut group, &mut haystack, &mut byte_pos, &mut results);
+                    if results.len() >= MAX_SEARCH_MATCHES {
+                        return results;
+                    }
+                }
+            }
+        }
+        flush_group(&mut group, &mut haystack, &mut byte_pos, &mut results);
+        results
+    }
+
     /// Thumb top and height, as fractions of the track. With no history the thumb
     /// fills the track, so the bar stays on screen.
     pub fn scroll_metrics(&self) -> (f32, f32) {
@@ -1043,6 +1222,7 @@ impl Term {
             out.scroll_top = 0.0;
             out.scroll_h = 0.0;
             out.view_top = self.view_top();
+            out.scrolled_up = false;
             return;
         }
 
@@ -1122,6 +1302,7 @@ impl Term {
         out.scroll_top = scroll_top;
         out.scroll_h = scroll_h;
         out.view_top = self.view_top();
+        out.scrolled_up = show_history;
     }
 
     /// Address or file path covering this cell of the visible screen.
@@ -1946,23 +2127,48 @@ impl Term {
 
     fn append_visible(&self, row: u16, dst: &mut Vec<Cell>) {
         let cols = usize::from(self.cols);
+        let row_start = dst.len();
         if self.view_offset == 0 {
             dst.extend_from_slice(&self.screen().lines[usize::from(row)].cells);
-            return;
-        }
-        let blank = Cell::blank(self.default_fg.pack(), self.default_bg.pack());
-        let history = self.scrollback.len();
-        let total = history + usize::from(self.rows);
-        let start = total - self.view_offset - usize::from(self.rows);
-        let index = start + usize::from(row);
-        if index < history {
-            let src = &self.scrollback[index].cells;
-            let n = src.len().min(cols);
-            dst.extend_from_slice(&src[..n]);
-            dst.resize(dst.len() + (cols - n), blank);
         } else {
-            let live = (index - history) as u16;
-            dst.extend_from_slice(&self.screen().lines[usize::from(live)].cells);
+            let blank = Cell::blank(self.default_fg.pack(), self.default_bg.pack());
+            let history = self.scrollback.len();
+            let total = history + usize::from(self.rows);
+            let start = total - self.view_offset - usize::from(self.rows);
+            let index = start + usize::from(row);
+            if index < history {
+                let src = &self.scrollback[index].cells;
+                let n = src.len().min(cols);
+                dst.extend_from_slice(&src[..n]);
+                dst.resize(dst.len() + (cols - n), blank);
+            } else {
+                let live = (index - history) as u16;
+                dst.extend_from_slice(&self.screen().lines[usize::from(live)].cells);
+            }
+        }
+        if !self.search_highlights.is_empty() && cols > 0 {
+            let abs_line = if self.alt_on {
+                self.dropped + self.scrollback.len() as u64 + u64::from(row)
+            } else {
+                self.view_top() + u64::from(row)
+            };
+            let max_col = self.cols.saturating_sub(1);
+            let first = self.search_highlights.partition_point(|m| m.end.1 < abs_line);
+            for (idx, m) in self.search_highlights.iter().enumerate().skip(first) {
+                if m.start.1 > abs_line {
+                    break;
+                }
+                let c0 = if m.start.1 == abs_line { m.start.0 } else { 0 };
+                let c1 = if m.end.1 == abs_line { m.end.0.min(max_col) } else { max_col };
+                let flag = if self.search_active == Some(idx) {
+                    SEARCH_ACTIVE
+                } else {
+                    SEARCH_MATCH
+                };
+                for c in c0..=c1 {
+                    dst[row_start + usize::from(c)].flags |= flag;
+                }
+            }
         }
     }
 
@@ -5159,6 +5365,59 @@ mod tests {
         let mut plain = Term::new(40, 8);
         plain.advance(b"just normal output");
         assert_eq!(plain.composer_prompt_text(), None);
+    }
+
+    #[test]
+    fn search_finds_scrollback_accents_and_soft_wraps_and_stamps_highlights() {
+        let mut term = Term::new(16, 4);
+        // Push lines into scrollback including accented Portuguese text and a soft-wrapped match.
+        term.advance(b"primeira acao\r\n");
+        term.advance(b"segunda A\xc3\x87\xc3\x83O\r\n");
+        term.advance(b"zzzzzzzzzzzzWORD_SPLIT_HERE\r\n");
+        term.advance(b"quarta linha\r\n");
+        term.advance(b"quinta linha\r\n");
+        term.advance(b"sexta acao");
+
+        // Case-insensitive matches across scrollback and live screen.
+        let ci = term.search("acao", false);
+        assert_eq!(ci.len(), 2);
+        assert_eq!(ci[0].start.1, 0);
+        assert_eq!(ci[1].start.1, term.dropped + term.scrollback.len() as u64 + 3);
+
+        // Case-sensitive distinguishes uppercase accented match.
+        let cs = term.search("AÇÃO", true);
+        assert_eq!(cs.len(), 1);
+        assert_eq!(cs[0].start.1, 1);
+
+        // Soft-wrapped match spanning two rows.
+        let wrapped = term.search("WORD_SPLIT_HERE", false);
+        assert_eq!(wrapped.len(), 1);
+        assert!(wrapped[0].end.1 > wrapped[0].start.1);
+
+        // scroll_to_line centers an off-screen scrollback line.
+        term.scroll_to_line(0);
+        assert_eq!(term.view_top(), 0);
+        // Calling again for an already-visible line keeps viewport unchanged.
+        term.scroll_to_line(1);
+        assert_eq!(term.view_top(), 0);
+
+        // Highlights stamp SEARCH_ACTIVE and SEARCH_MATCH onto snapshot cells and clear cleanly.
+        term.set_search_highlights(ci.clone(), Some(0));
+        let snap = term.snapshot();
+        let row0 = &snap.cells[..16];
+        assert!(row0[9].flags & SEARCH_ACTIVE != 0);
+        assert!(row0[12].flags & SEARCH_ACTIVE != 0);
+        assert!(row0[0].flags & (SEARCH_ACTIVE | SEARCH_MATCH) == 0);
+
+        // Highlighting the second match while scrolled up leaves inactive bit on row 0.
+        term.set_search_highlights(ci, Some(1));
+        let snap2 = term.snapshot();
+        assert!(snap2.cells[9].flags & SEARCH_MATCH != 0);
+        assert!(snap2.cells[9].flags & SEARCH_ACTIVE == 0);
+
+        term.clear_search_highlights();
+        let snap3 = term.snapshot();
+        assert!(snap3.cells[9].flags & (SEARCH_MATCH | SEARCH_ACTIVE) == 0);
     }
 
     #[test]

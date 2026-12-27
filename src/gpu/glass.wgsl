@@ -613,6 +613,20 @@ fn fs(in: VsOut) -> @location(0) vec4<f32> {
             let a_col = mark * 0.96;
             return over(vec4<f32>(ok_col * a_col, a_col), out);
         }
+        if (icon == 13u) {
+            let stroke = max(0.072 * side, 1.4 * s);
+            let top = center + vec2<f32>(0.0, -0.20 * side);
+            let tip = center + vec2<f32>(0.0, 0.20 * side);
+            let left_w = center + vec2<f32>(-0.17 * side, 0.03 * side);
+            let right_w = center + vec2<f32>(0.17 * side, 0.03 * side);
+            let d_stem = segment_distance(p, top, tip);
+            let d_wings = min(segment_distance(p, left_w, tip), segment_distance(p, right_w, tip));
+            let d_arr = min(d_stem, d_wings) - 0.5 * stroke;
+            let mark = clamp(0.5 - d_arr, 0.0, 1.0);
+            let ink_col = select(vec3<f32>(0.94), vec3<f32>(0.12), light);
+            let ink_a = mark * mix(0.76, 0.98, shape.lit);
+            return over(vec4<f32>(ink_col * ink_a, ink_a), out);
+        }
 
         // Vector Copy icon: two overlapping rounded sheets (matches modern chat UI copy buttons).
         let stroke = max(0.068 * side, 1.25 * s);

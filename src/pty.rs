@@ -223,8 +223,19 @@ impl Pty {
         }
     }
 
+    pub fn wake(&self) {
+        let _ = write(&self.wake_write, &[1]);
+    }
+
     pub fn hangup(&self) {
+        if let Some(fg) = self.foreground_group()
+            && fg != self.child.as_raw()
+        {
+            let _ = kill(Pid::from_raw(-fg), Signal::SIGHUP);
+        }
+        let _ = kill(Pid::from_raw(-self.child.as_raw()), Signal::SIGHUP);
         let _ = kill(self.child, Signal::SIGHUP);
+        self.wake();
     }
 
     pub fn resize(&self, cols: u16, rows: u16) -> io::Result<()> {
@@ -251,6 +262,7 @@ impl AsFd for Pty {
 
 impl Drop for Pty {
     fn drop(&mut self) {
+        let _ = kill(Pid::from_raw(-self.child.as_raw()), Signal::SIGHUP);
         let _ = kill(self.child, Signal::SIGHUP);
         // Do not reuse the PID while the scope request still references it.
         if let Some(setup) = self.scope_setup.take() {
@@ -459,5 +471,63 @@ mod tests {
         for dropped in ["KITTY_", "TERMINFO=", "ENV=", "BASH_ENV=", "PROMPT_COMMAND=", "PS1=", "POSH_", "POWERLINE_COMMAND="] {
             assert!(!text.contains(dropped), "{dropped} leaked into {text}");
         }
+    }
+
+    #[test]
+    fn hangup_wakes_poll_even_when_child_ignores_sighup() {
+        use std::sync::atomic::AtomicBool;
+        use std::sync::Arc;
+
+        let serial = NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!("rustty-hangup-{}-{serial}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let script = root.join("ignore_hup.sh");
+        std::fs::write(&script, b"#!/bin/sh\ntrap '' HUP\nsleep 10\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let pty = Arc::new(
+            Pty::spawn_shell(80, 24, script.to_string_lossy().into_owned(), None, None).unwrap(),
+        );
+        let reader_fd = pty.reader_fd().unwrap();
+        let child = pty.child;
+        let closing = Arc::new(AtomicBool::new(false));
+
+        let pty_thread = Arc::clone(&pty);
+        let closing_thread = Arc::clone(&closing);
+        let handle = std::thread::spawn(move || {
+            loop {
+                if closing_thread.load(Ordering::Acquire) {
+                    break;
+                }
+                let mut fds = [
+                    nix::poll::PollFd::new(reader_fd.as_fd(), nix::poll::PollFlags::POLLIN | nix::poll::PollFlags::POLLHUP),
+                    nix::poll::PollFd::new(pty_thread.wake_fd(), nix::poll::PollFlags::POLLIN),
+                ];
+                match nix::poll::poll(&mut fds, nix::poll::PollTimeout::NONE) {
+                    Ok(_) => {}
+                    Err(Errno::EINTR) => continue,
+                    Err(_) => break,
+                }
+                if closing_thread.load(Ordering::Acquire) {
+                    break;
+                }
+            }
+        });
+
+        // Give the shell a brief moment to install its SIGHUP trap and enter sleep.
+        std::thread::sleep(Duration::from_millis(80));
+        let start = Instant::now();
+        closing.store(true, Ordering::Release);
+        pty.hangup();
+        handle.join().unwrap();
+        let elapsed = start.elapsed();
+
+        let _ = kill(Pid::from_raw(-child.as_raw()), Signal::SIGKILL);
+        let _ = kill(child, Signal::SIGKILL);
+        let _ = waitpid(child, None);
+        drop(pty);
+        let _ = std::fs::remove_dir_all(root);
+
+        assert!(elapsed < Duration::from_millis(500), "reader join took {elapsed:?}");
     }
 }

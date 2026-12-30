@@ -257,6 +257,8 @@ struct Session {
     frame_pending: Arc<AtomicBool>,
     /// The window thread only draws this tab while it is in front.
     visible: Arc<AtomicBool>,
+    /// Set right before hangup so `pty_loop` exits immediately instead of waiting on child EOF.
+    closing: Arc<AtomicBool>,
     /// Latest grid + recycled buffer, swapped in without the parser waiting on the GPU.
     frames: Arc<Mutex<FrameSlot>>,
 }
@@ -283,11 +285,13 @@ impl Session {
         let pending = Arc::clone(&frame_pending);
         let visible = Arc::new(AtomicBool::new(false));
         let shown = Arc::clone(&visible);
+        let closing = Arc::new(AtomicBool::new(false));
+        let stopping = Arc::clone(&closing);
         let frames = Arc::new(Mutex::new(FrameSlot::default()));
         let published = Arc::clone(&frames);
         let reader = std::thread::Builder::new()
             .name("rustty-pty".into())
-            .spawn(move || pty_loop(id, reader_fd, term_reader, pty_writer, indexer, remote, proxy, pending, shown, published))
+            .spawn(move || pty_loop(id, reader_fd, term_reader, pty_writer, indexer, remote, proxy, pending, shown, stopping, published))
             .map_err(std::io::Error::other)?;
         Ok(Self {
             pty,
@@ -295,6 +299,7 @@ impl Session {
             reader: Some(reader),
             frame_pending,
             visible,
+            closing,
             frames,
         })
     }
@@ -390,6 +395,7 @@ fn publish_frame(term: &mut Term, frames: &Mutex<FrameSlot>) -> bool {
 
 impl Drop for Session {
     fn drop(&mut self) {
+        self.closing.store(true, Ordering::Release);
         self.pty.hangup();
         if let Some(reader) = self.reader.take() {
             let _ = reader.join();
@@ -407,12 +413,16 @@ fn pty_loop(
     proxy: EventLoopProxy<Wake>,
     frame_pending: Arc<AtomicBool>,
     visible: Arc<AtomicBool>,
+    closing: Arc<AtomicBool>,
     frames: Arc<Mutex<FrameSlot>>,
 ) {
     let mut buf = [0u8; 64 * 1024];
     let mut pending = Vec::new();
     let mut last_output_wake: Option<Instant> = None;
     loop {
+        if closing.load(Ordering::Acquire) {
+            break;
+        }
         let mut master_flags = PollFlags::POLLIN | PollFlags::POLLHUP;
         if pty.has_writes() {
             master_flags |= PollFlags::POLLOUT;
@@ -427,7 +437,9 @@ fn pty_loop(
                 Err(Errno::EINTR) => continue,
                 Err(err) => {
                     tracing::debug!(%err, id, "pty poll ended");
-                    let _ = proxy.send_event(Wake::Closed(id));
+                    if !closing.load(Ordering::Acquire) {
+                        let _ = proxy.send_event(Wake::Closed(id));
+                    }
                     break;
                 }
             }
@@ -436,6 +448,9 @@ fn pty_loop(
                 fds[1].revents().unwrap_or(PollFlags::empty()),
             )
         };
+        if closing.load(Ordering::Acquire) {
+            break;
+        }
         if wake_ready.contains(PollFlags::POLLIN) {
             pty.drain_wake();
         }
@@ -446,7 +461,9 @@ fn pty_loop(
         if master_ready.intersects(PollFlags::POLLIN | PollFlags::POLLHUP | PollFlags::POLLERR) {
             match nix::unistd::read(&fd, &mut buf) {
                 Ok(0) => {
-                    let _ = proxy.send_event(Wake::Closed(id));
+                    if !closing.load(Ordering::Acquire) {
+                        let _ = proxy.send_event(Wake::Closed(id));
+                    }
                     break;
                 }
                 Ok(n) => {
@@ -473,7 +490,9 @@ fn pty_loop(
                 Err(Errno::EAGAIN) | Err(Errno::EINTR) => {}
                 Err(err) => {
                     tracing::debug!(%err, id, "pty read ended");
-                    let _ = proxy.send_event(Wake::Closed(id));
+                    if !closing.load(Ordering::Acquire) {
+                        let _ = proxy.send_event(Wake::Closed(id));
+                    }
                     break;
                 }
             }
@@ -1117,6 +1136,37 @@ impl App {
         self.session_store.save_session(&snap);
     }
 
+    /// Captures final window geometry and immediately hides/drops the window & GPU surface
+    /// so closing feels instantaneous while session persistence and teardown finish invisibly.
+    fn dismiss_window_for_exit(&mut self) {
+        if let Some(window) = &self.window {
+            let scale = window.scale_factor().max(0.5);
+            let size = window.inner_size();
+            let w = (f64::from(size.width) / scale).round() as u32;
+            let h = (f64::from(size.height) / scale).round() as u32;
+            self.initial_win_size = Some((w, h));
+            self.initial_maximized = window.is_maximized();
+            window.set_visible(false);
+        }
+        #[cfg(target_os = "linux")]
+        {
+            self.blur = None;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            self.title_drag = None;
+            self.backdrop = None;
+        }
+        self.gpu = None;
+        self.window = None;
+    }
+
+    fn begin_exit(&mut self, keep_open_tabs: bool, event_loop: &ActiveEventLoop) {
+        self.dismiss_window_for_exit();
+        self.flush_clean_exit(keep_open_tabs);
+        event_loop.exit();
+    }
+
     fn flush_clean_exit(&mut self, keep_open_tabs: bool) {
         if self.session_flushed_clean {
             return;
@@ -1363,6 +1413,7 @@ impl App {
         self.tooltip_at = None;
         self.confirm_dirty |= self.confirm_close;
         if self.tabs.is_empty() {
+            self.dismiss_window_for_exit();
             self.flush_clean_exit(false);
             return;
         }
@@ -6677,8 +6728,7 @@ impl ApplicationHandler<Wake> for App {
                 if self.tabs.len() > 1 {
                     self.ask_close();
                 } else {
-                    self.flush_clean_exit(true);
-                    event_loop.exit();
+                    self.begin_exit(true, event_loop);
                 }
             }
             WindowEvent::RedrawRequested => self.draw(),
@@ -6776,11 +6826,9 @@ impl ApplicationHandler<Wake> for App {
             WindowEvent::KeyboardInput { event, .. } => {
                 self.on_key(&event);
                 if self.exit_confirmed {
-                    self.flush_clean_exit(true);
-                    event_loop.exit();
+                    self.begin_exit(true, event_loop);
                 } else if self.tabs.is_empty() {
-                    self.flush_clean_exit(false);
-                    event_loop.exit();
+                    self.begin_exit(false, event_loop);
                 }
             }
             WindowEvent::MouseWheel { delta, .. } => {
@@ -7126,11 +7174,9 @@ impl ApplicationHandler<Wake> for App {
                     _ => {}
                 }
                 if self.exit_confirmed {
-                    self.flush_clean_exit(true);
-                    event_loop.exit();
+                    self.begin_exit(true, event_loop);
                 } else if self.tabs.is_empty() {
-                    self.flush_clean_exit(false);
-                    event_loop.exit();
+                    self.begin_exit(false, event_loop);
                 }
             }
             _ => {}
@@ -7139,18 +7185,17 @@ impl ApplicationHandler<Wake> for App {
 
     #[cfg(target_os = "linux")]
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        self.dismiss_window_for_exit();
         self.flush_clean_exit(!self.tabs.is_empty());
         // The Wayland objects ride on winit's wl_display, which closes when the loop ends.
-        self.blur = None;
         self.activator = None;
         self.dnd = None;
     }
 
     #[cfg(target_os = "macos")]
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        self.dismiss_window_for_exit();
         self.flush_clean_exit(!self.tabs.is_empty());
-        self.title_drag = None;
-        self.backdrop = None;
     }
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: Wake) {
@@ -7178,7 +7223,7 @@ impl ApplicationHandler<Wake> for App {
                     self.close_tab(index);
                 }
                 if self.tabs.is_empty() {
-                    event_loop.exit();
+                    self.begin_exit(false, event_loop);
                 }
             }
             Wake::Limits(snap) => {

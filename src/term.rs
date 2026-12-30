@@ -357,12 +357,24 @@ pub enum TermProgress {
     Paused(u8),
 }
 
+/// Explicit tab status reported via `OSC 777;rustty-status;<state>`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExplicitTabStatus {
+    Idle,
+    Working,
+    NeedsAction,
+    Done,
+    Error,
+}
+
 /// Out-of-band terminal activity and notification signals drained by the PTY reader.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TermSignals {
     pub bell: bool,
     pub notifications: Vec<TermNotification>,
     pub progress: Option<TermProgress>,
+    pub command_exit: Option<i32>,
+    pub explicit_status: Option<ExplicitTabStatus>,
     pub title: Option<String>,
     pub clipboard: Option<String>,
     pub cwd: Option<std::path::PathBuf>,
@@ -374,6 +386,8 @@ impl TermSignals {
         self.bell
             || !self.notifications.is_empty()
             || self.progress.is_some()
+            || self.command_exit.is_some()
+            || self.explicit_status.is_some()
             || self.title.is_some()
             || self.clipboard.is_some()
             || self.cwd.is_some()
@@ -439,6 +453,8 @@ pub struct Term {
     bell_pending: bool,
     notifications: Vec<TermNotification>,
     progress_pending: Option<TermProgress>,
+    command_exit_pending: Option<i32>,
+    explicit_status_pending: Option<ExplicitTabStatus>,
     signal_title: Option<String>,
     clipboard_pending: Option<String>,
     cwd_pending: Option<std::path::PathBuf>,
@@ -506,6 +522,8 @@ impl Term {
             bell_pending: false,
             notifications: Vec::new(),
             progress_pending: None,
+            command_exit_pending: None,
+            explicit_status_pending: None,
             signal_title: None,
             clipboard_pending: None,
             cwd_pending: None,
@@ -826,6 +844,8 @@ impl Term {
             bell: std::mem::replace(&mut self.bell_pending, false),
             notifications: std::mem::take(&mut self.notifications),
             progress: self.progress_pending.take(),
+            command_exit: self.command_exit_pending.take(),
+            explicit_status: self.explicit_status_pending.take(),
             title: self.signal_title.take(),
             clipboard: self.clipboard_pending.take(),
             cwd: self.cwd_pending.take(),
@@ -3167,6 +3187,10 @@ impl Perform for Term {
             self.handle_osc52(params);
             return;
         }
+        if params[0] == b"133" {
+            self.handle_osc133(params);
+            return;
+        }
         if params[0] == b"777" {
             self.handle_osc777(params);
         }
@@ -3232,7 +3256,38 @@ impl Term {
         }
     }
 
+    fn handle_osc133(&mut self, params: &[&[u8]]) {
+        // FinalTerm / iTerm2 / Ghostty shell integration: OSC 133;D[;<exit_code>]
+        if params.get(1) != Some(&b"D".as_slice()) {
+            return;
+        }
+        let code = params
+            .get(2)
+            .and_then(|b| std::str::from_utf8(b).ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|s| s.parse::<i32>().ok())
+            .unwrap_or(0);
+        self.command_exit_pending = Some(code);
+    }
+
     fn handle_osc777(&mut self, params: &[&[u8]]) {
+        // Explicit Rustty tab status: OSC 777;rustty-status;<state>
+        if params.len() >= 3 && params[1] == b"rustty-status" {
+            let state = String::from_utf8_lossy(params[2]).trim().to_ascii_lowercase();
+            let parsed = match state.as_str() {
+                "working" => Some(ExplicitTabStatus::Working),
+                "needs-action" | "action" | "attention" => Some(ExplicitTabStatus::NeedsAction),
+                "done" => Some(ExplicitTabStatus::Done),
+                "error" => Some(ExplicitTabStatus::Error),
+                "idle" | "clear" => Some(ExplicitTabStatus::Idle),
+                _ => None,
+            };
+            if let Some(status) = parsed {
+                self.explicit_status_pending = Some(status);
+            }
+            return;
+        }
         // rxvt / VTE / Ghostty notification: OSC 777;notify;<title>;<body>
         if params.len() < 3 || params[1] != b"notify" {
             return;
@@ -4664,6 +4719,26 @@ mod tests {
             sig.notifications,
             vec![TermNotification { title: Some("Claude".into()), body: "Done".into() }]
         );
+
+        // OSC 133;D shell command completion
+        term.advance(b"\x1b]133;D;0\x07");
+        assert_eq!(term.take_signals().command_exit, Some(0));
+        term.advance(b"\x1b]133;D;1\x1b\\");
+        assert_eq!(term.take_signals().command_exit, Some(1));
+        term.advance(b"\x1b]133;D\x07");
+        assert_eq!(term.take_signals().command_exit, Some(0));
+
+        // OSC 777;rustty-status explicit state
+        for (seq, expected) in [
+            (b"\x1b]777;rustty-status;working\x07".as_slice(), ExplicitTabStatus::Working),
+            (b"\x1b]777;rustty-status;needs-action\x07".as_slice(), ExplicitTabStatus::NeedsAction),
+            (b"\x1b]777;rustty-status;done\x07".as_slice(), ExplicitTabStatus::Done),
+            (b"\x1b]777;rustty-status;error\x07".as_slice(), ExplicitTabStatus::Error),
+            (b"\x1b]777;rustty-status;idle\x07".as_slice(), ExplicitTabStatus::Idle),
+        ] {
+            term.advance(seq);
+            assert_eq!(term.take_signals().explicit_status, Some(expected));
+        }
     }
 
     #[test]

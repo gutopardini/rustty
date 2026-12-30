@@ -6,7 +6,7 @@
 use std::time::{Duration, Instant};
 
 use crate::agent::Agent;
-use crate::term::{TermProgress, TermSignals};
+use crate::term::{ExplicitTabStatus, TermProgress, TermSignals};
 
 /// Ignore PTY output right after a keystroke so local shell echo is never mistaken for work.
 const INPUT_ECHO_GRACE: Duration = Duration::from_millis(350);
@@ -23,8 +23,93 @@ pub enum TabStatus {
     Idle,
     /// Actively working; `progress` is `Some(0..=100)` when reported via OSC `9;4`.
     Working { progress: Option<u8> },
-    /// Finished a task or requested attention while out of focus.
-    Attention,
+    /// Waiting for user input, approval, or confirmation (persists until input or renewed work).
+    NeedsAction,
+    /// Finished a task or command while out of focus.
+    Done,
+    /// Finished a task or command with an error.
+    Error,
+}
+
+impl TabStatus {
+    pub const fn is_attention(self) -> bool {
+        matches!(self, Self::NeedsAction | Self::Done | Self::Error)
+    }
+}
+
+/// Classifies an OSC notification into a semantic tab status.
+pub fn classify_notification(title: Option<&str>, body: &str) -> TabStatus {
+    let mut combined = String::with_capacity(body.len() + title.map_or(0, str::len) + 1);
+    if let Some(title) = title {
+        combined.push_str(title);
+        combined.push(' ');
+    }
+    combined.push_str(body);
+    let lower = combined.to_ascii_lowercase();
+    const ERROR_TERMS: &[&str] = &["error", "failed", "erro", "falhou", "crashed"];
+    if ERROR_TERMS.iter().any(|term| lower.contains(term)) {
+        return TabStatus::Error;
+    }
+    const ACTION_TERMS: &[&str] = &[
+        "permission",
+        "approve",
+        "approval",
+        "allow",
+        "confirm",
+        "input",
+        "question",
+        "waiting",
+        "action",
+        "consent",
+        "prompt",
+        "permiss",
+        "aprova",
+        "aguardando",
+        "atenção",
+        "atencao",
+        "resposta",
+    ];
+    if ACTION_TERMS.iter().any(|term| lower.contains(term)) {
+        return TabStatus::NeedsAction;
+    }
+    TabStatus::Done
+}
+
+/// Checks the last 12 non-empty lines of terminal output for interactive approval or choice cues.
+pub fn detect_needs_action_prompt(recent_text: &str) -> bool {
+    const PROMPT_CUES: &[&str] = &[
+        "do you want to proceed",
+        "do you want to run",
+        "do you want to",
+        "would you like to",
+        "allow once",
+        "allow always",
+        "allow for this session",
+        "yes, allow",
+        "yes, proceed",
+        "esc to cancel",
+        "[y/n]",
+        "(y/n)",
+        "press enter to continue",
+        "waiting for your",
+        "needs your",
+        "choose an option",
+        "select an option",
+        "enter to select",
+        "needs you",
+        "enter select",
+    ];
+    let tail: Vec<&str> = recent_text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .rev()
+        .take(12)
+        .collect();
+    tail.into_iter().any(|line| {
+        let lower = line.to_ascii_lowercase();
+        PROMPT_CUES.iter().any(|cue| lower.contains(cue))
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -87,18 +172,28 @@ impl TabActivity {
     }
 
     pub fn is_attention(&self) -> bool {
-        self.status == TabStatus::Attention
+        self.status.is_attention()
     }
 
-    /// Records user input sent to this tab's PTY and clears any unread attention state.
+    /// Records user input sent to this tab's PTY and clears any attention badge including `NeedsAction`.
     pub fn on_input(&mut self, now: Instant) -> bool {
         self.last_input = Some(now);
-        self.clear_attention()
+        if self.status.is_attention() {
+            self.status = if self.active_work_signal() {
+                TabStatus::Working { progress: self.osc_progress.flatten() }
+            } else {
+                TabStatus::Idle
+            };
+            true
+        } else {
+            false
+        }
     }
 
-    /// Clears the unread attention badge when the user views this tab in a focused window.
+    /// Clears `Done`/`Error` badges when the user views this tab in a focused window.
+    /// `NeedsAction` is preserved until the user actually sends input or renewed work begins.
     pub fn clear_attention(&mut self) -> bool {
-        if self.status == TabStatus::Attention {
+        if matches!(self.status, TabStatus::Done | TabStatus::Error) {
             self.status = if self.active_work_signal() {
                 TabStatus::Working { progress: self.osc_progress.flatten() }
             } else {
@@ -112,22 +207,98 @@ impl TabActivity {
 
     /// Applies terminal signals drained from the PTY reader.
     /// `focused` is true only when this tab is the active tab AND the window has desktop focus.
+    /// `recent_text` is evaluated lazily only when work settles or standalone BEL arrives.
     /// Returns `(visual_changed, optional_alert_to_notify)`.
-    pub fn on_signals(
+    pub fn on_signals<F>(
         &mut self,
         signals: &TermSignals,
         title_activity: Option<TitleActivity>,
         focused: bool,
         now: Instant,
-    ) -> (bool, Option<Alert>) {
+        mut recent_text: F,
+    ) -> (bool, Option<Alert>)
+    where
+        F: FnMut() -> Option<String>,
+    {
         let prev = self.status;
         let mut alert: Option<Alert> = None;
+
+        // 0. Explicit Rustty status protocol (OSC 777;rustty-status;<state>)
+        if let Some(explicit) = signals.explicit_status {
+            match explicit {
+                ExplicitTabStatus::Working => {
+                    self.begin_work(now);
+                    self.status = TabStatus::Working { progress: self.osc_progress.flatten() };
+                }
+                ExplicitTabStatus::NeedsAction => {
+                    self.finish_work_tracking();
+                    self.status = TabStatus::NeedsAction;
+                    if !focused {
+                        alert = self.maybe_emit_alert(
+                            now,
+                            None,
+                            "Aguardando sua ação".into(),
+                            true,
+                        );
+                    }
+                }
+                ExplicitTabStatus::Done => {
+                    self.osc_progress = None;
+                    self.title_working = false;
+                    self.finish_work_tracking();
+                    if !focused {
+                        self.status = TabStatus::Done;
+                        alert = self.maybe_emit_alert(
+                            now,
+                            None,
+                            "Tarefa finalizada".into(),
+                            true,
+                        );
+                    } else {
+                        self.status = TabStatus::Idle;
+                    }
+                }
+                ExplicitTabStatus::Error => {
+                    self.osc_progress = None;
+                    self.title_working = false;
+                    self.finish_work_tracking();
+                    if !focused {
+                        self.status = TabStatus::Error;
+                        alert = self.maybe_emit_alert(
+                            now,
+                            None,
+                            "Tarefa finalizada com erro".into(),
+                            true,
+                        );
+                    } else {
+                        self.status = TabStatus::Idle;
+                    }
+                }
+                ExplicitTabStatus::Idle => {
+                    self.osc_progress = None;
+                    self.title_working = false;
+                    self.finish_work_tracking();
+                    self.status = TabStatus::Idle;
+                }
+            }
+        }
 
         // 1. Explicit desktop notifications (OSC 9 / 99 / 777)
         if let Some(last) = signals.notifications.last() {
             self.finish_work_tracking();
-            if !focused {
-                self.status = TabStatus::Attention;
+            let classified = classify_notification(last.title.as_deref(), &last.body);
+            if classified == TabStatus::NeedsAction {
+                self.status = TabStatus::NeedsAction;
+                if !focused {
+                    alert = self.maybe_emit_alert(
+                        now,
+                        last.title.clone(),
+                        last.body.clone(),
+                        true,
+                    );
+                }
+            } else if !focused {
+                self.status = classified;
                 alert = self.maybe_emit_alert(
                     now,
                     last.title.clone(),
@@ -142,10 +313,23 @@ impl TabActivity {
         // 2. Explicit OSC 9;4 progress
         if let Some(progress) = signals.progress {
             match progress {
-                TermProgress::Normal(pct) | TermProgress::Paused(pct) => {
+                TermProgress::Normal(pct) => {
                     self.osc_progress = Some(Some(pct));
                     self.begin_work(now);
                     self.status = TabStatus::Working { progress: Some(pct) };
+                }
+                TermProgress::Paused(_) => {
+                    self.osc_progress = None;
+                    self.finish_work_tracking();
+                    self.status = TabStatus::NeedsAction;
+                    if !focused && alert.is_none() {
+                        alert = self.maybe_emit_alert(
+                            now,
+                            None,
+                            "Aguardando sua ação".into(),
+                            false,
+                        );
+                    }
                 }
                 TermProgress::Indeterminate => {
                     self.osc_progress = Some(None);
@@ -156,7 +340,7 @@ impl TabActivity {
                     self.osc_progress = None;
                     self.finish_work_tracking();
                     if !focused {
-                        self.status = TabStatus::Attention;
+                        self.status = TabStatus::Error;
                         if alert.is_none() {
                             alert = self.maybe_emit_alert(
                                 now,
@@ -174,8 +358,21 @@ impl TabActivity {
                     if was_working && !self.title_working {
                         let long_enough = self.burst_long_enough(now);
                         self.finish_work_tracking();
-                        if !focused && long_enough {
-                            self.status = TabStatus::Attention;
+                        let needs_action = recent_text()
+                            .as_deref()
+                            .is_some_and(detect_needs_action_prompt);
+                        if needs_action {
+                            self.status = TabStatus::NeedsAction;
+                            if !focused && alert.is_none() {
+                                alert = self.maybe_emit_alert(
+                                    now,
+                                    None,
+                                    "Aguardando sua ação".into(),
+                                    false,
+                                );
+                            }
+                        } else if !focused && long_enough {
+                            self.status = TabStatus::Done;
                             if alert.is_none() {
                                 alert = self.maybe_emit_alert(
                                     now,
@@ -205,8 +402,21 @@ impl TabActivity {
                     if was_title_working && self.osc_progress.is_none() {
                         let long_enough = self.burst_long_enough(now);
                         self.finish_work_tracking();
-                        if !focused && (long_enough || activity == TitleActivity::Done) {
-                            self.status = TabStatus::Attention;
+                        let needs_action = recent_text()
+                            .as_deref()
+                            .is_some_and(detect_needs_action_prompt);
+                        if needs_action {
+                            self.status = TabStatus::NeedsAction;
+                            if !focused && alert.is_none() {
+                                alert = self.maybe_emit_alert(
+                                    now,
+                                    None,
+                                    "Aguardando sua ação".into(),
+                                    false,
+                                );
+                            }
+                        } else if !focused && (long_enough || activity == TitleActivity::Done) {
+                            self.status = TabStatus::Done;
                             if alert.is_none() {
                                 alert = self.maybe_emit_alert(
                                     now,
@@ -223,21 +433,68 @@ impl TabActivity {
             }
         }
 
+        // 3.5. OSC 133;D shell command completion
+        if let Some(code) = signals.command_exit {
+            let was_working = self.is_working();
+            let long_enough = self.burst_long_enough(now);
+            if was_working && self.osc_progress.is_none() && !self.title_working {
+                self.finish_work_tracking();
+            }
+            if code != 0 {
+                if !focused {
+                    self.status = TabStatus::Error;
+                    if alert.is_none() {
+                        alert = self.maybe_emit_alert(
+                            now,
+                            None,
+                            "Comando falhou".into(),
+                            false,
+                        );
+                    }
+                } else {
+                    self.status = TabStatus::Idle;
+                }
+            } else if was_working {
+                if !focused && long_enough {
+                    self.status = TabStatus::Done;
+                    if alert.is_none() {
+                        alert = self.maybe_emit_alert(
+                            now,
+                            None,
+                            "Comando finalizado".into(),
+                            false,
+                        );
+                    }
+                } else if !self.is_attention() {
+                    self.status = TabStatus::Idle;
+                }
+            }
+        }
+
         // 4. Standalone BEL (0x07)
         if signals.bell {
             let was_working = self.is_working();
             if was_working && self.osc_progress.is_none() && !self.title_working {
                 self.finish_work_tracking();
             }
-            if !focused {
-                self.status = TabStatus::Attention;
+            let needs_action = !was_working
+                || recent_text()
+                    .as_deref()
+                    .is_some_and(detect_needs_action_prompt);
+            if needs_action {
+                self.status = TabStatus::NeedsAction;
+                if !focused && alert.is_none() {
+                    alert = self.maybe_emit_alert(
+                        now,
+                        None,
+                        "Aguardando sua ação".into(),
+                        false,
+                    );
+                }
+            } else if !focused {
+                self.status = TabStatus::Done;
                 if alert.is_none() {
-                    let body = if was_working {
-                        "Tarefa finalizada"
-                    } else {
-                        "Aguardando atenção"
-                    };
-                    alert = self.maybe_emit_alert(now, None, body.into(), false);
+                    alert = self.maybe_emit_alert(now, None, "Tarefa finalizada".into(), false);
                 }
             } else if was_working && !self.active_work_signal() {
                 self.status = TabStatus::Idle;
@@ -249,7 +506,7 @@ impl TabActivity {
             let within_echo = self
                 .last_input
                 .is_some_and(|at| now.saturating_duration_since(at) < INPUT_ECHO_GRACE);
-            if !within_echo && self.has_fg_job && alert.is_none() {
+            if !within_echo && self.has_fg_job && alert.is_none() && signals.explicit_status.is_none() {
                 self.last_output = Some(now);
                 self.begin_work(now);
                 if !self.is_attention() || focused {
@@ -262,12 +519,16 @@ impl TabActivity {
     }
 
     /// Updates foreground job status (from `/proc` / `tcgetpgrp`) and settles quiet heuristic work.
-    pub fn on_poll(
+    pub fn on_poll<F>(
         &mut self,
         has_fg_job: bool,
         focused: bool,
         now: Instant,
-    ) -> (bool, Option<Alert>) {
+        mut recent_text: F,
+    ) -> (bool, Option<Alert>)
+    where
+        F: FnMut() -> Option<String>,
+    {
         let prev = self.status;
         let prev_fg = self.has_fg_job;
         self.has_fg_job = has_fg_job;
@@ -282,7 +543,7 @@ impl TabActivity {
             self.finish_work_tracking();
             if was_working {
                 if !focused && long_enough {
-                    self.status = TabStatus::Attention;
+                    self.status = TabStatus::Done;
                     alert = self.maybe_emit_alert(now, None, "Comando finalizado".into(), false);
                 } else if !self.is_attention() {
                     self.status = TabStatus::Idle;
@@ -299,8 +560,16 @@ impl TabActivity {
         {
             let long_enough = self.burst_long_enough(last_out);
             self.finish_work_tracking();
-            if !focused && long_enough {
-                self.status = TabStatus::Attention;
+            let needs_action = recent_text()
+                .as_deref()
+                .is_some_and(detect_needs_action_prompt);
+            if needs_action {
+                self.status = TabStatus::NeedsAction;
+                if !focused {
+                    alert = self.maybe_emit_alert(now, None, "Aguardando sua ação".into(), false);
+                }
+            } else if !focused && long_enough {
+                self.status = TabStatus::Done;
                 alert = self.maybe_emit_alert(now, None, "Tarefa finalizada".into(), false);
             } else if !self.is_attention() {
                 self.status = TabStatus::Idle;
@@ -399,35 +668,35 @@ mod tests {
     use crate::term::TermNotification;
 
     #[test]
-    fn spinner_title_transitions_to_attention_and_notifies_when_unfocused() {
+    fn spinner_title_transitions_to_done_and_notifies_when_unfocused() {
         let mut act = TabActivity::new();
         let t0 = Instant::now();
 
-        let (changed, alert) = act.on_signals(&TermSignals::default(), Some(TitleActivity::Working), false, t0);
+        let (changed, alert) = act.on_signals(&TermSignals::default(), Some(TitleActivity::Working), false, t0, || None);
         assert!(changed);
         assert!(alert.is_none());
         assert_eq!(act.status(), TabStatus::Working { progress: None });
 
         let t1 = t0 + Duration::from_secs(4);
-        let (changed, alert) = act.on_signals(&TermSignals::default(), Some(TitleActivity::Done), false, t1);
+        let (changed, alert) = act.on_signals(&TermSignals::default(), Some(TitleActivity::Done), false, t1, || None);
         assert!(changed);
-        assert_eq!(act.status(), TabStatus::Attention);
+        assert_eq!(act.status(), TabStatus::Done);
         assert!(alert.is_some());
 
-        // Focusing the tab clears attention.
+        // Focusing the tab clears Done.
         assert!(act.clear_attention());
         assert_eq!(act.status(), TabStatus::Idle);
     }
 
     #[test]
-    fn focused_tab_never_emits_notification_or_attention() {
+    fn focused_tab_never_emits_notification_or_done() {
         let mut act = TabActivity::new();
         let t0 = Instant::now();
         let sig = TermSignals {
             notifications: vec![TermNotification { title: None, body: "Finished".into() }],
             ..Default::default()
         };
-        let (_, alert) = act.on_signals(&sig, None, true, t0);
+        let (_, alert) = act.on_signals(&sig, None, true, t0, || None);
         assert!(alert.is_none());
         assert_eq!(act.status(), TabStatus::Idle);
     }
@@ -436,16 +705,16 @@ mod tests {
     fn keystroke_echo_does_not_trigger_working_state() {
         let mut act = TabActivity::new();
         let t0 = Instant::now();
-        act.on_poll(true, true, t0);
+        act.on_poll(true, true, t0, || None);
         act.on_input(t0);
 
         let sig = TermSignals { output: true, ..Default::default() };
-        let (changed, _) = act.on_signals(&sig, None, true, t0 + Duration::from_millis(100));
+        let (changed, _) = act.on_signals(&sig, None, true, t0 + Duration::from_millis(100), || None);
         assert!(!changed);
         assert_eq!(act.status(), TabStatus::Idle);
 
         // Output after the echo grace window starts Working.
-        let (changed, _) = act.on_signals(&sig, None, true, t0 + Duration::from_millis(500));
+        let (changed, _) = act.on_signals(&sig, None, true, t0 + Duration::from_millis(500), || None);
         assert!(changed);
         assert_eq!(act.status(), TabStatus::Working { progress: None });
     }
@@ -454,21 +723,84 @@ mod tests {
     fn heuristic_output_settles_and_notifies_after_long_burst() {
         let mut act = TabActivity::new();
         let t0 = Instant::now();
-        act.on_poll(true, false, t0);
+        act.on_poll(true, false, t0, || None);
 
         let out = TermSignals { output: true, ..Default::default() };
-        act.on_signals(&out, None, false, t0);
+        act.on_signals(&out, None, false, t0, || None);
         assert_eq!(act.status(), TabStatus::Working { progress: None });
 
         // Keeps outputting for 4 seconds
-        act.on_signals(&out, None, false, t0 + Duration::from_secs(4));
+        act.on_signals(&out, None, false, t0 + Duration::from_secs(4), || None);
         assert_eq!(act.status(), TabStatus::Working { progress: None });
 
-        // Quiet for 3 seconds -> settles into Attention + Alert
-        let (changed, alert) = act.on_poll(true, false, t0 + Duration::from_secs(7));
+        // Quiet for 3 seconds -> settles into Done + Alert
+        let (changed, alert) = act.on_poll(true, false, t0 + Duration::from_secs(7), || None);
         assert!(changed);
-        assert_eq!(act.status(), TabStatus::Attention);
+        assert_eq!(act.status(), TabStatus::Done);
         assert!(alert.is_some());
+    }
+
+    #[test]
+    fn needs_action_persists_on_focus_and_clears_on_input() {
+        let mut act = TabActivity::new();
+        let t0 = Instant::now();
+        let sig = TermSignals {
+            notifications: vec![TermNotification {
+                title: Some("Claude".into()),
+                body: "Permission needed to run command".into(),
+            }],
+            ..Default::default()
+        };
+        let (changed, alert) = act.on_signals(&sig, None, false, t0, || None);
+        assert!(changed);
+        assert!(alert.is_some());
+        assert_eq!(act.status(), TabStatus::NeedsAction);
+
+        // Glancing at the tab does NOT clear NeedsAction.
+        assert!(!act.clear_attention());
+        assert_eq!(act.status(), TabStatus::NeedsAction);
+
+        // Sending input clears NeedsAction.
+        assert!(act.on_input(t0 + Duration::from_secs(2)));
+        assert_eq!(act.status(), TabStatus::Idle);
+    }
+
+    #[test]
+    fn semantic_signals_map_paused_error_exit_and_explicit_states() {
+        let mut act = TabActivity::new();
+        let t0 = Instant::now();
+
+        let paused = TermSignals { progress: Some(TermProgress::Paused(50)), ..Default::default() };
+        act.on_signals(&paused, None, false, t0, || None);
+        assert_eq!(act.status(), TabStatus::NeedsAction);
+
+        let err = TermSignals { progress: Some(TermProgress::Error(0)), ..Default::default() };
+        act.on_signals(&err, None, false, t0 + Duration::from_secs(6), || None);
+        assert_eq!(act.status(), TabStatus::Error);
+        assert!(act.clear_attention());
+        assert_eq!(act.status(), TabStatus::Idle);
+
+        let fail_exit = TermSignals { command_exit: Some(1), ..Default::default() };
+        act.on_signals(&fail_exit, None, false, t0 + Duration::from_secs(12), || None);
+        assert_eq!(act.status(), TabStatus::Error);
+
+        let explicit = TermSignals {
+            explicit_status: Some(ExplicitTabStatus::NeedsAction),
+            ..Default::default()
+        };
+        act.on_signals(&explicit, None, true, t0 + Duration::from_secs(18), || None);
+        assert_eq!(act.status(), TabStatus::NeedsAction);
+    }
+
+    #[test]
+    fn prompt_detection_and_notification_classification() {
+        assert_eq!(classify_notification(None, "Build failed"), TabStatus::Error);
+        assert_eq!(classify_notification(Some("Claude"), "Waiting for approval"), TabStatus::NeedsAction);
+        assert_eq!(classify_notification(Some("Codex"), "Tests passed"), TabStatus::Done);
+
+        assert!(detect_needs_action_prompt("Running...\nDo you want to proceed?\n> Yes, allow once"));
+        assert!(detect_needs_action_prompt("Continue? [y/N]"));
+        assert!(!detect_needs_action_prompt("All 42 tests passed.\nReady for next task."));
     }
 
     #[test]

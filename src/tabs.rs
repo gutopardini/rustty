@@ -5,7 +5,7 @@ use std::ops::Range;
 
 use unicode_width::UnicodeWidthChar;
 
-use crate::activity::TitleActivity;
+use crate::activity::{TabStatus, TitleActivity};
 use crate::agent::Agent;
 use crate::cell::{
     AGENT_ICON, BOLD, Cell, DIM, FADE_END, FADE_SINGLE, FADE_START, REVERSE, SPACER, WIDE,
@@ -25,6 +25,8 @@ pub struct TabSpan {
     pub close: Option<u16>,
     /// Column where the close button sits when shown, used for hover detection.
     pub(crate) close_slot: Option<u16>,
+    /// First column of the 2-column left icon slot when room allows.
+    pub icon_at: Option<u16>,
     /// First column of the title text, and how many columns that text may use.
     pub label_at: u16,
     pub label_cols: u16,
@@ -93,7 +95,7 @@ pub fn render_bar(
     theme: Theme,
     glass: bool,
 ) -> Bar {
-    render_bar_in(titles, agents, active, cols, theme, glass, None, None, &[], &[], None)
+    render_bar_in(titles, agents, active, cols, theme, glass, None, None, &[], &[], &[], None)
 }
 
 /// `track` optionally constrains the usable column range inside the bar.
@@ -108,7 +110,8 @@ pub(crate) fn render_bar_in(
     track: Option<(u16, u16)>,
     edit: Option<LabelEdit<'_>>,
     custom: &[bool],
-    attention: &[bool],
+    statuses: &[TabStatus],
+    robot_icons: &[bool],
     hover: Option<BarHover>,
 ) -> Bar {
     let cols = usize::from(cols);
@@ -157,7 +160,9 @@ pub(crate) fn render_bar_in(
         }
         let active_tab = index == active;
         let hovered_tab = matches!(hover, Some(BarHover::Tab { tab, .. }) if tab == index);
-        let attention_tab = !active_tab && attention.get(index).copied().unwrap_or(false);
+        let status = statuses.get(index).copied().unwrap_or(TabStatus::Idle);
+        let has_status_icon = status != TabStatus::Idle;
+        let attention_tab = !active_tab && status.is_attention();
         let fg = if active_tab || hovered_tab || attention_tab {
             theme.fg.pack()
         } else if glass {
@@ -181,7 +186,8 @@ pub(crate) fn render_bar_in(
         // Wide tabs show a subtle close mark like Chrome; narrow inactive tabs reveal it on hover.
         let show_close = active_tab || hovered_tab || span >= 12;
         let close = close_slot.filter(|_| show_close);
-        let reserve = if close_slot.is_some() && (span >= 12 || show_close) {
+        let paint_close = show_close && (hovered_tab || !has_status_icon);
+        let reserve = if close_slot.is_some() && (span >= 12 || show_close || has_status_icon) {
             tail + 2
         } else {
             tail
@@ -189,10 +195,15 @@ pub(crate) fn render_bar_in(
         let label_end = end.saturating_sub(reserve);
         let editing = edit.as_ref().copied().filter(|item| item.index == index);
         let custom_label = custom.get(index).copied().unwrap_or(false);
+        let is_robot = robot_icons.get(index).copied().unwrap_or(false);
 
         let mut text_start = (start + lead).min(label_end);
+        let mut icon_at = None;
         if text_start + 2 <= label_end {
-            paint_icon(&mut cells[text_start..label_end], agents.get(index).copied().flatten(), fg, bg);
+            icon_at = Some(text_start as u16);
+            if !is_robot {
+                paint_icon(&mut cells[text_start..label_end], agents.get(index).copied().flatten(), fg, bg);
+            }
             text_start += 2;
             if text_start < label_end {
                 text_start = (text_start + icon_gap).min(label_end);
@@ -215,7 +226,7 @@ pub(crate) fn render_bar_in(
         if let Some(cursor_col) = cursor_col {
             paint_caret(&mut cells[text_start..label_end], cursor_col, fg, bg, flags);
         }
-        if let Some(col) = close {
+        if paint_close && let Some(col) = close {
             let close_hot = matches!(hover, Some(BarHover::Tab { tab, close: true }) if tab == index);
             let (close_fg, close_flags) = if close_hot {
                 (theme.fg.pack(), BOLD)
@@ -236,6 +247,7 @@ pub(crate) fn render_bar_in(
             end: end as u16,
             close,
             close_slot,
+            icon_at,
             label_at: text_start as u16,
             label_cols: label_room as u16,
             truncated,
@@ -934,7 +946,7 @@ mod tests {
     fn narrow_inactive_tab_reveals_close_on_hover_and_wide_tabs_keep_close_aligned() {
         let theme = crate::color::theme(0);
         let titles: Vec<String> = (0..8).map(|i| format!("session {i}")).collect();
-        let bar = render_bar_in(&titles, &[], 0, 82, theme, false, Some((1, 81)), None, &[], &[], None);
+        let bar = render_bar_in(&titles, &[], 0, 82, theme, false, Some((1, 81)), None, &[], &[], &[], None);
         // Narrow inactive tabs (< 12 cols) hide close until hovered.
         assert!(bar.spans[1].end - bar.spans[1].start < 12);
         assert!(bar.spans[1].close.is_none());
@@ -949,6 +961,7 @@ mod tests {
             false,
             Some((1, 81)),
             None,
+            &[],
             &[],
             &[],
             Some(BarHover::Tab { tab: 1, close: true }),
@@ -1001,6 +1014,7 @@ mod tests {
             Some(edit),
             &[],
             &[],
+            &[],
             None,
         );
         let span = bar.spans[1];
@@ -1013,7 +1027,7 @@ mod tests {
         let caret = bar.cells.iter().find(|cell| cell.flags & REVERSE != 0).expect("caret");
         assert_eq!(caret.cp, u32::from(' '));
         let middle = LabelEdit { index: 0, text: "beta", cursor: 1, cursor_on: true };
-        let bar = render_bar_in(&["beta".into(), "old".into()], &[], 0, 80, theme, false, None, Some(middle), &[], &[], None);
+        let bar = render_bar_in(&["beta".into(), "old".into()], &[], 0, 80, theme, false, None, Some(middle), &[], &[], &[], None);
         let span = bar.spans[0];
         let caret = bar.cells[span.label_at as usize..]
             .iter()
@@ -1025,9 +1039,39 @@ mod tests {
     #[test]
     fn a_custom_label_keeps_a_leading_mark() {
         let theme = crate::color::theme(0);
-        let bar = render_bar_in(&["* notes".into()], &[], 0, 40, theme, false, None, None, &[true], &[], None);
+        let bar = render_bar_in(&["* notes".into()], &[], 0, 40, theme, false, None, None, &[true], &[], &[], None);
         let text: String = bar.cells.iter().filter_map(|cell| char::from_u32(cell.cp)).collect();
         assert!(text.contains('*'), "{text}");
+    }
+
+    #[test]
+    fn status_badge_hides_close_glyph_until_hover_and_robot_blanks_icon_slot() {
+        let theme = crate::color::theme(0);
+        let titles = vec!["auth".into(), "shell".into()];
+        let agents = vec![Some(Agent::Claude), None];
+        let statuses = vec![TabStatus::NeedsAction, TabStatus::Idle];
+        let robots = vec![true, false];
+        let bar = render_bar_in(&titles, &agents, 1, 60, theme, false, None, None, &[], &statuses, &robots, None);
+        let icon_at = bar.spans[0].icon_at.expect("icon slot") as usize;
+        assert_eq!(bar.cells[icon_at].flags & AGENT_ICON, 0, "robot mode leaves icon cells blank for GPU SDF");
+        let close_slot = bar.spans[0].close_slot.expect("close slot") as usize;
+        assert_eq!(bar.cells[close_slot].cp, 0, "status icon occupies right slot when unhovered");
+
+        let hovered = render_bar_in(
+            &titles,
+            &agents,
+            1,
+            60,
+            theme,
+            false,
+            None,
+            None,
+            &[],
+            &statuses,
+            &robots,
+            Some(BarHover::Tab { tab: 0, close: false }),
+        );
+        assert_eq!(hovered.cells[close_slot].cp, u32::from('×'), "hover restores close glyph");
     }
 
     #[test]

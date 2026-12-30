@@ -7,6 +7,45 @@ use crate::color::{self, Theme, THEMES};
 use crate::font::{self, FontChoice};
 use crate::session::RestoreMode;
 
+/// Icon style displayed on tabs that have a running AI agent.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TabIconsMode {
+    #[default]
+    Agents,
+    Robots,
+}
+
+impl TabIconsMode {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "agents" | "agent" | "logos" => Some(Self::Agents),
+            "robots" | "robot" => Some(Self::Robots),
+            _ => None,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Agents => "agents",
+            Self::Robots => "robots",
+        }
+    }
+
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Agents => Self::Robots,
+            Self::Robots => Self::Agents,
+        }
+    }
+
+    pub const fn panel_badge(self) -> &'static str {
+        match self {
+            Self::Agents => "[agents]",
+            Self::Robots => "[robots]",
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Ui {
     pub open: bool,
@@ -22,6 +61,8 @@ pub struct Ui {
     pub limits: bool,
     /// Tab/session restoration policy (`crash`, `always`, `off`).
     pub restore: RestoreMode,
+    /// Icon style on tabs with a running AI agent (`agents` or `robots`).
+    pub tab_icons: TabIconsMode,
     /// Enables the embedded Mobile PWA server (Tailscale HTTPS + Web Push).
     pub remote: bool,
     /// Local loopback port for the Mobile PWA HTTP/WebSocket server.
@@ -52,6 +93,7 @@ impl Ui {
             glass: false,
             limits: true,
             restore: RestoreMode::default(),
+            tab_icons: TabIconsMode::default(),
             remote: false,
             remote_port: crate::remote::DEFAULT_PORT,
             limits_cmd: None,
@@ -86,6 +128,11 @@ impl Ui {
                 "restore" => {
                     if let Some(mode) = RestoreMode::parse(value) {
                         self.restore = mode;
+                    }
+                }
+                "tab_icons" => {
+                    if let Some(mode) = TabIconsMode::parse(value) {
+                        self.tab_icons = mode;
                     }
                 }
                 "remote" => self.remote = matches!(value, "on" | "true" | "1" | "yes"),
@@ -129,10 +176,11 @@ impl Ui {
         let glass = if self.glass { "on" } else { "off" };
         let limits = if self.limits { "on" } else { "off" };
         let restore = self.restore.as_str();
+        let tab_icons = self.tab_icons.as_str();
         let remote = if self.remote { "on" } else { "off" };
         let remote_port = self.remote_port;
         let text = format!(
-            "size={}\nstyle={}\nfont={}\nglass={glass}\nlimits={limits}\nrestore={restore}\nremote={remote}\nremote_port={remote_port}\n{}{limits_cmd}{cwd}",
+            "size={}\nstyle={}\nfont={}\nglass={glass}\nlimits={limits}\nrestore={restore}\ntab_icons={tab_icons}\nremote={remote}\nremote_port={remote_port}\n{}{limits_cmd}{cwd}",
             self.size,
             color::theme(self.style).id,
             font,
@@ -818,6 +866,7 @@ pub enum PanelHit {
     Glass,
     Limits,
     Restore,
+    TabIcons,
     Remote,
     RemotePage,
     RemoteBack,
@@ -983,8 +1032,9 @@ impl Panel {
 const GLASS_ROW: u16 = 6;
 const LIMITS_ROW: u16 = 8;
 const RESTORE_ROW: u16 = 9;
-const REMOTE_ROW: u16 = 10;
-const STYLE_LIST: u16 = 14;
+const TAB_ICONS_ROW: u16 = 10;
+const REMOTE_ROW: u16 = 11;
+const STYLE_LIST: u16 = 15;
 
 #[allow(clippy::too_many_arguments)]
 pub fn render_panel(
@@ -997,6 +1047,7 @@ pub fn render_panel(
     glass: bool,
     limits: bool,
     restore: RestoreMode,
+    tab_icons: TabIconsMode,
     remote: bool,
     page: Option<GlassPage>,
     keys: Option<u16>,
@@ -1068,6 +1119,13 @@ pub fn render_panel(
     let res_col = cols.saturating_sub(res_badge.chars().count() as u16 + 1);
     paint(&mut cells, width, RESTORE_ROW, res_col, res_badge, res_fg, theme.panel.pack(), 0);
     zones.push(Zone { col: 0, end: cols, row: RESTORE_ROW, action: PanelHit::Restore });
+
+    paint(&mut cells, width, TAB_ICONS_ROW, 1, "Tab icons", theme.fg.pack(), theme.panel.pack(), 0);
+    let icon_badge = tab_icons.panel_badge();
+    let icon_fg = if tab_icons == TabIconsMode::Robots { theme.accent.pack() } else { theme.muted.pack() };
+    let icon_col = cols.saturating_sub(icon_badge.chars().count() as u16 + 1);
+    paint(&mut cells, width, TAB_ICONS_ROW, icon_col, icon_badge, icon_fg, theme.panel.pack(), 0);
+    zones.push(Zone { col: 0, end: cols, row: TAB_ICONS_ROW, action: PanelHit::TabIcons });
 
     paint(&mut cells, width, REMOTE_ROW, 1, "Mobile PWA", theme.fg.pack(), theme.panel.pack(), 0);
     let rem_switch = if remote { "[ on]" } else { "[off]" };
@@ -1882,6 +1940,7 @@ mod tests {
             false,
             true,
             RestoreMode::Crash,
+            TabIconsMode::Agents,
             false,
             None,
             None,
@@ -1899,6 +1958,7 @@ mod tests {
         assert_eq!(panel.hit(panel.origin_col + 2, panel.origin_row + GLASS_ROW), Some(PanelHit::Glass));
         assert_eq!(panel.hit(panel.origin_col + 2, panel.origin_row + LIMITS_ROW), Some(PanelHit::Limits));
         assert_eq!(panel.hit(panel.origin_col + 2, panel.origin_row + RESTORE_ROW), Some(PanelHit::Restore));
+        assert_eq!(panel.hit(panel.origin_col + 2, panel.origin_row + TAB_ICONS_ROW), Some(PanelHit::TabIcons));
         assert_eq!(panel.hit(panel.origin_col + 2, panel.origin_row + REMOTE_ROW), Some(PanelHit::Remote));
         let glass_row = &panel.cells[usize::from(panel.cols) * 6..usize::from(panel.cols) * 7];
         let glass_text: String = glass_row.iter().filter_map(|cell| char::from_u32(cell.cp)).collect();
@@ -1907,6 +1967,32 @@ mod tests {
         assert_eq!(panel.hit(panel.origin_col + panel.cols - 4, panel.origin_row), Some(PanelHit::Keys));
         assert!(panel.contains(panel.origin_col, panel.origin_row));
         assert!(!panel.contains(0, panel.origin_row) || panel.origin_col == 0);
+    }
+
+    #[test]
+    fn tab_icons_key_roundtrips_in_ui_conf() {
+        let mut ui = Ui {
+            open: false,
+            size: 15.0,
+            style: 0,
+            fonts: Vec::new(),
+            font: 0,
+            cwd: None,
+            glass: false,
+            limits: true,
+            restore: RestoreMode::default(),
+            tab_icons: TabIconsMode::default(),
+            remote: false,
+            remote_port: crate::remote::DEFAULT_PORT,
+            limits_cmd: None,
+            glass_tune: GlassTune::default(),
+        };
+        assert_eq!(ui.tab_icons, TabIconsMode::Agents);
+        ui.apply_text("tab_icons=robots\n");
+        assert_eq!(ui.tab_icons, TabIconsMode::Robots);
+        assert_eq!(ui.tab_icons.next(), TabIconsMode::Agents);
+        ui.apply_text("tab_icons=agents\n");
+        assert_eq!(ui.tab_icons, TabIconsMode::Agents);
     }
 
     #[test]
@@ -1938,14 +2024,14 @@ mod tests {
     #[test]
     fn look_row_opens_the_glass_controls_for_the_style_on_screen() {
         let theme = color::theme(0);
-        let off = render_panel(80, 24, theme, "JetBrains Mono", 15.0, 0, false, true, RestoreMode::Crash, false, None, None, None).expect("panel");
+        let off = render_panel(80, 24, theme, "JetBrains Mono", 15.0, 0, false, true, RestoreMode::Crash, TabIconsMode::Agents, false, None, None, None).expect("panel");
         assert_eq!(off.hit(off.origin_col + 2, off.origin_row + GLASS_ROW + 1), None);
-        let on = render_panel(80, 24, theme, "JetBrains Mono", 15.0, 0, true, true, RestoreMode::Crash, true, None, None, None).expect("panel");
+        let on = render_panel(80, 24, theme, "JetBrains Mono", 15.0, 0, true, true, RestoreMode::Crash, TabIconsMode::Robots, true, None, None, None).expect("panel");
         assert_eq!(on.hit(on.origin_col + 2, on.origin_row + GLASS_ROW + 1), Some(PanelHit::GlassLook));
         assert_eq!(on.hit(on.origin_col + 2, on.origin_row + REMOTE_ROW + 1), Some(PanelHit::RemotePage));
 
         let page = GlassPage { tune: GlassTune::default(), light: false, scroll: 0 };
-        let glass = render_panel(80, 24, theme, "JetBrains Mono", 15.0, 0, true, true, RestoreMode::Crash, false, Some(page), None, None).expect("glass");
+        let glass = render_panel(80, 24, theme, "JetBrains Mono", 15.0, 0, true, true, RestoreMode::Crash, TabIconsMode::Agents, false, Some(page), None, None).expect("glass");
         assert_eq!(glass.hit(glass.origin_col + 1, glass.origin_row), Some(PanelHit::GlassBack));
         assert_eq!(
             glass.hit(glass.origin_col + 1, glass.origin_row + 2),
@@ -1974,14 +2060,14 @@ mod tests {
         tune.nudge(GlassControl::Opacity, 1, false);
         tune.nudge(GlassControl::BodyTop, 1, false);
         tune.nudge(GlassControl::BodyTop, -1, true);
-        let keys = render_panel(80, 24, theme, "JetBrains Mono", 15.0, 0, false, true, RestoreMode::Crash, false, None, Some(0), None).expect("keys");
+        let keys = render_panel(80, 24, theme, "JetBrains Mono", 15.0, 0, false, true, RestoreMode::Crash, TabIconsMode::Agents, false, None, Some(0), None).expect("keys");
         assert_eq!(keys.hit(keys.origin_col + 1, keys.origin_row), Some(PanelHit::KeysBack));
         use crate::remote::{MobileQrMode, WizardStep};
         let qr = crate::remote::qr::render_qr_halfblocks("https://host.ts.net:8443/#t=abc1234567890123456789").unwrap();
 
         // Step 0: Off
         let step0 = render_panel(
-            80, 24, theme, "JetBrains Mono", 15.0, 0, false, true, RestoreMode::Crash, false, None, None,
+            80, 24, theme, "JetBrains Mono", 15.0, 0, false, true, RestoreMode::Crash, TabIconsMode::Agents, false, None, None,
             Some(MobilePage {
                 step: &WizardStep::Off,
                 show_back: false,
@@ -2003,7 +2089,7 @@ mod tests {
 
         // Step 1/3: ConnectTailscale
         let step1 = render_panel(
-            80, 24, theme, "JetBrains Mono", 15.0, 0, false, true, RestoreMode::Crash, true, None, None,
+            80, 24, theme, "JetBrains Mono", 15.0, 0, false, true, RestoreMode::Crash, TabIconsMode::Agents, true, None, None,
             Some(MobilePage {
                 step: &WizardStep::ConnectTailscale,
                 show_back: true,
@@ -2025,7 +2111,7 @@ mod tests {
 
         // Step 2/3: NeedsOperator
         let step_op = render_panel(
-            80, 24, theme, "JetBrains Mono", 15.0, 0, false, true, RestoreMode::Crash, true, None, None,
+            80, 24, theme, "JetBrains Mono", 15.0, 0, false, true, RestoreMode::Crash, TabIconsMode::Agents, true, None, None,
             Some(MobilePage {
                 step: &WizardStep::NeedsOperator { command: "sudo tailscale set --operator=$USER".into() },
                 show_back: false,
@@ -2052,7 +2138,7 @@ mod tests {
 
         // Step 2/3: EnableServe
         let step2 = render_panel(
-            80, 24, theme, "JetBrains Mono", 15.0, 0, false, true, RestoreMode::Crash, true, None, None,
+            80, 24, theme, "JetBrains Mono", 15.0, 0, false, true, RestoreMode::Crash, TabIconsMode::Agents, true, None, None,
             Some(MobilePage {
                 step: &WizardStep::EnableServe { url: "https://login.tailscale.com/f/serve?node=abc".into() },
                 show_back: true,
@@ -2085,6 +2171,7 @@ mod tests {
             false,
             true,
             RestoreMode::Crash,
+            TabIconsMode::Agents,
             true,
             None,
             None,
@@ -2127,6 +2214,7 @@ mod tests {
             false,
             true,
             RestoreMode::Crash,
+            TabIconsMode::Agents,
             true,
             None,
             None,
@@ -2159,6 +2247,7 @@ mod tests {
             false,
             true,
             RestoreMode::Crash,
+            TabIconsMode::Agents,
             true,
             None,
             None,

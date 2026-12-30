@@ -13,6 +13,26 @@ pub const SETTINGS_ICON: u32 = ICON_BASE + 6;
 pub const RUSTTY_ICON: u32 = ICON_BASE + 7;
 pub const ICON_COUNT: u32 = 8;
 
+/// Distinct colors assigned sequentially to tabs with running agents in robot icon mode.
+pub const ROBOT_PALETTE: [Rgb; 12] = [
+    Rgb::new(0xEA, 0x7D, 0x4B), // Coral Orange
+    Rgb::new(0x7B, 0x9B, 0xFF), // Periwinkle Blue
+    Rgb::new(0x38, 0xBD, 0xF8), // Sky Blue
+    Rgb::new(0xA8, 0x6B, 0xFF), // Vivid Violet
+    Rgb::new(0x34, 0xD3, 0x99), // Mint Emerald
+    Rgb::new(0xFB, 0xBF, 0x24), // Warm Amber
+    Rgb::new(0xF4, 0x72, 0xB6), // Rose Pink
+    Rgb::new(0x22, 0xD3, 0xEE), // Bright Cyan
+    Rgb::new(0xA3, 0xE6, 0x35), // Lime
+    Rgb::new(0xFB, 0x71, 0x85), // Coral Red
+    Rgb::new(0x81, 0x8C, 0xF8), // Indigo
+    Rgb::new(0x2D, 0xD4, 0xBF), // Teal
+];
+
+pub const fn robot_color(index: u8) -> Rgb {
+    ROBOT_PALETTE[(index as usize) % ROBOT_PALETTE.len()]
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Agent {
     Claude,

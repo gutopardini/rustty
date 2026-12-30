@@ -70,6 +70,8 @@ const VOICE_BUTTON: u32 = 15u;
 const VOICE_PILL: u32 = 16u;
 const VOICE_BAR: u32 = 17u;
 const KEYCAP: u32 = 18u;
+const TAB_BADGE: u32 = 19u;
+const TAB_ROBOT: u32 = 20u;
 
 struct VsOut {
     @builtin(position) pos: vec4<f32>,
@@ -501,6 +503,117 @@ fn fs(in: VsOut) -> @location(0) vec4<f32> {
         let rim_a = mix(select(0.55, 0.38, light), select(0.82, 0.55, light), along_bottom);
         let rim = (1.0 - smoothstep(0.0, rim_w, abs(d))) * rim_a;
         return vec4<f32>(rim_rgb * rim, rim);
+    }
+
+    if (shape.kind == TAB_BADGE) {
+        let icon = u32(shape.icon + 0.5);
+        let side = 2.0 * min(half.x, half.y);
+        let col = shape.tint.rgb;
+        if (icon == 0u) {
+            // Working: rotating ~240° circular spinner arc with faint ring track.
+            let ring_r = 0.34 * side;
+            let stroke = max(0.11 * side, 1.45 * s);
+            let rel = p - center;
+            let dist_ring = abs(length(rel) - ring_r) - 0.5 * stroke;
+            let track_a = clamp(0.5 - dist_ring, 0.0, 1.0) * select(0.22, 0.25, light);
+            var out = vec4<f32>(col * track_a, track_a);
+
+            let angle = atan2(rel.y, rel.x);
+            let head = shape.lit * 6.2831853;
+            let arc_len = 4.1887902; // 240 deg
+            var diff = head - angle;
+            diff = diff - floor(diff / 6.2831853) * 6.2831853;
+            let tail = head - arc_len;
+            let cap_head = length(rel - vec2<f32>(cos(head), sin(head)) * ring_r) - 0.5 * stroke;
+            let cap_tail = length(rel - vec2<f32>(cos(tail), sin(tail)) * ring_r) - 0.5 * stroke;
+            let d_arc = select(min(cap_head, cap_tail), dist_ring, diff <= arc_len);
+            let arc_a = clamp(0.5 - d_arc, 0.0, 1.0) * 0.96;
+            return over(vec4<f32>(col * arc_a, arc_a), out);
+        }
+        if (icon == 2u) {
+            // Done: crisp green checkmark.
+            let stroke = max(0.125 * side, 1.65 * s);
+            let a = center + vec2<f32>(-0.30 * side, 0.03 * side);
+            let b = center + vec2<f32>(-0.07 * side, 0.26 * side);
+            let c = center + vec2<f32>(0.32 * side, -0.22 * side);
+            let d_chk = min(segment_distance(p, a, b), segment_distance(p, b, c)) - 0.5 * stroke;
+            let alpha = clamp(0.5 - d_chk, 0.0, 1.0) * 0.98;
+            return vec4<f32>(col * alpha, alpha);
+        }
+        // NeedsAction (1u): amber circle + dark `!`; Error (3u): red circle + white `!`.
+        let disc_r = 0.43 * side;
+        let d_disc = length(p - center) - disc_r;
+        let disc_a = clamp(0.5 - d_disc, 0.0, 1.0);
+        let stem_w = max(0.12 * side, 1.5 * s);
+        let d_stem = segment_distance(
+            p,
+            center + vec2<f32>(0.0, -0.21 * side),
+            center + vec2<f32>(0.0, 0.05 * side),
+        ) - 0.5 * stem_w;
+        let d_dot = length(p - (center + vec2<f32>(0.0, 0.21 * side))) - max(0.068 * side, 0.95 * s);
+        let glyph_a = clamp(0.5 - min(d_stem, d_dot), 0.0, 1.0);
+        let glyph_col = select(vec3<f32>(0.10, 0.08, 0.05), vec3<f32>(0.99, 0.99, 1.0), icon == 3u);
+        var out = vec4<f32>(col * disc_a, disc_a);
+        let ga = glyph_a * disc_a;
+        return over(vec4<f32>(glyph_col * ga, ga), out);
+    }
+
+    if (shape.kind == TAB_ROBOT) {
+        let side = 2.0 * min(half.x, half.y);
+        let col = shape.tint.rgb;
+        let head_c = center + vec2<f32>(0.0, 0.11 * side);
+
+        // 1. Ears / headphones (protruding rounded rects, shaded darker for separation)
+        let ear_h = vec2<f32>(0.055 * side, 0.115 * side);
+        let d_ear_l = sd_round(p, head_c + vec2<f32>(-0.365 * side, 0.01 * side), ear_h, 0.038 * side);
+        let d_ear_r = sd_round(p, head_c + vec2<f32>(0.365 * side, 0.01 * side), ear_h, 0.038 * side);
+        let ear_a = clamp(0.5 - min(d_ear_l, d_ear_r), 0.0, 1.0);
+        let ear_col = col * 0.74;
+        var out = vec4<f32>(ear_col * ear_a, ear_a);
+
+        // 2. Antenna stem
+        let d_stem = segment_distance(
+            p,
+            center + vec2<f32>(0.0, -0.165 * side),
+            center + vec2<f32>(0.0, -0.33 * side),
+        ) - max(0.034 * side, 0.65 * s);
+        let stem_a = clamp(0.5 - d_stem, 0.0, 1.0);
+        let stem_col = col * 0.85;
+        out = over(vec4<f32>(stem_col * stem_a, stem_a), out);
+
+        // 3. Antenna ball (brighter orb highlight)
+        let d_ball = length(p - (center + vec2<f32>(0.0, -0.375 * side))) - max(0.075 * side, 1.30 * s);
+        let ball_a = clamp(0.5 - d_ball, 0.0, 1.0);
+        let ball_col = min(col * 1.16 + vec3<f32>(0.08), vec3<f32>(1.0));
+        out = over(vec4<f32>(ball_col * ball_a, ball_a), out);
+
+        // 4. Head (taller, balanced rounded rect with vertical gradient + subtle top rim sheen)
+        let head_h = vec2<f32>(0.33 * side, 0.285 * side);
+        let d_head = sd_round(p, head_c, head_h, 0.095 * side);
+        let head_a = clamp(0.5 - d_head, 0.0, 1.0);
+        let v = clamp((p.y - (head_c.y - head_h.y)) / max(2.0 * head_h.y, 1.0), 0.0, 1.0);
+        let top_col = min(col * 1.12 + vec3<f32>(0.05), vec3<f32>(1.0));
+        let bot_col = col * 0.86;
+        let rim_top = (1.0 - smoothstep(0.0, 1.4 * s, abs(d_head)))
+            * (1.0 - smoothstep(0.0, 0.35, v))
+            * 0.14;
+        let head_col = min(mix(top_col, bot_col, v) + vec3<f32>(rim_top), vec3<f32>(1.0));
+        out = over(vec4<f32>(head_col * head_a, head_a), out);
+
+        // 5. Face features (bold dark eyes + horizontal mouth pill)
+        let eye_r = max(0.068 * side, 1.20 * s);
+        let d_eye_l = length(p - (head_c + vec2<f32>(-0.125 * side, -0.045 * side))) - eye_r;
+        let d_eye_r = length(p - (head_c + vec2<f32>(0.125 * side, -0.045 * side))) - eye_r;
+        let mouth_r = max(0.032 * side, 0.60 * s);
+        let d_mouth = sd_round(
+            p,
+            head_c + vec2<f32>(0.0, 0.125 * side),
+            vec2<f32>(0.112 * side, mouth_r),
+            mouth_r,
+        );
+        let face_a = clamp(0.5 - min(min(d_eye_l, d_eye_r), d_mouth), 0.0, 1.0) * head_a;
+        let face_col = vec3<f32>(0.09, 0.11, 0.16);
+        return over(vec4<f32>(face_col * face_a, face_a), out);
     }
 
     if (shape.kind == TAB_HOVER) {

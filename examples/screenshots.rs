@@ -373,6 +373,7 @@ fn render_shot(
                 true,
                 true,
                 rustty::session::RestoreMode::Crash,
+                rustty::settings::TabIconsMode::Agents,
                 false,
                 None,
                 None,

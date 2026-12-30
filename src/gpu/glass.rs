@@ -42,6 +42,11 @@ pub const VOICE_PILL: u32 = 16;
 pub const VOICE_BAR: u32 = 17;
 /// Transparent keycap around a shortcut token. Fill stays clear so glass (or the panel) shows through.
 pub const KEYCAP: u32 = 18;
+/// Semantic tab status badge drawn in the tab's right slot when not hovered
+/// (`icon`: 0 = spinner, 1 = needs action `!`, 2 = done `✓`, 3 = error `!`).
+pub const TAB_BADGE: u32 = 19;
+/// Cute vector robot head icon drawn in the tab's left icon slot in robot mode.
+pub const TAB_ROBOT: u32 = 20;
 
 pub const ICON_NONE: f32 = 0.0;
 pub const ICON_GEAR: f32 = 1.0;

@@ -38,7 +38,8 @@ use crate::font::{Atlas, Face};
 use crate::gpu::{
     GlassShape, Renderer, GLASS_BAR, GLASS_BLOCK_CARD, GLASS_BUTTON, GLASS_COPY_BUTTON,
     GLASS_DIVIDER, GLASS_DOT, GLASS_KEYCAP, GLASS_LIMITS_ICON, GLASS_SHEET,
-    GLASS_TAB_HOVER, GLASS_TAB_STATUS, GLASS_TAB_STRIP, GLASS_VOICE_BAR,
+    GLASS_TAB_BADGE, GLASS_TAB_HOVER, GLASS_TAB_ROBOT, GLASS_TAB_STATUS, GLASS_TAB_STRIP,
+    GLASS_VOICE_BAR,
     GLASS_VOICE_BUTTON,
     GLASS_VOICE_PILL, ICON_CHECK, ICON_CLOSE, ICON_COPY, ICON_LIMITS_CRIT, ICON_LIMITS_OK,
     ICON_LIMITS_WARN, ICON_MAXIMIZE, ICON_MINIMIZE, ICON_PHONE, ICON_PLUS, ICON_RESTORE,
@@ -523,6 +524,8 @@ struct Tab {
     /// Latest known working directory (from spawn, OSC 7, or background poll).
     cwd: Option<PathBuf>,
     agent: Option<Agent>,
+    /// Persistent palette index assigned the first time an AI agent runs in this tab.
+    robot_color: Option<u8>,
     /// Active session/conversation ID for the currently running foreground agent.
     agent_session: Option<String>,
     /// External title for agents that do not emit OSC 0/2 titles (e.g. Antigravity `agy`).
@@ -765,6 +768,8 @@ struct App {
     scratch_shapes: Vec<GlassShape>,
     scratch_tab_statuses: Vec<TabStatus>,
     scratch_tab_agents: Vec<Option<Agent>>,
+    scratch_tab_robot_colors: Vec<Option<u8>>,
+    next_robot_color: usize,
     /// Level-A copyable blocks currently visible on the active tab, plus cached pixel rects.
     copy_blocks: Vec<CopyBlock>,
     copy_block_rects: Vec<([f32; 4], [f32; 4])>,
@@ -1001,6 +1006,7 @@ impl App {
                 label,
                 cwd: initial_cwd,
                 agent: None,
+                robot_color: None,
                 agent_session,
                 agent_title: None,
                 last_agent,
@@ -1399,7 +1405,7 @@ impl App {
                 let (status, progress) = match tab.activity.status() {
                     TabStatus::Idle => ("idle", None),
                     TabStatus::Working { progress } => ("working", progress),
-                    TabStatus::Attention => ("attention", None),
+                    TabStatus::NeedsAction | TabStatus::Done | TabStatus::Error => ("attention", None),
                 };
                 let agent_color = tab.agent.map(|a| {
                     let c = a.color();
@@ -1457,9 +1463,7 @@ impl App {
     }
 
     fn has_ping_pong_tab(&self) -> bool {
-        self.tabs
-            .iter()
-            .any(|tab| matches!(tab.activity.status(), TabStatus::Working { progress: None }))
+        self.tabs.iter().any(|tab| tab.activity.is_working())
     }
 
     fn settle_tabs(&mut self, now: Instant) {
@@ -1472,7 +1476,13 @@ impl App {
             let fg_group = pty.foreground_group();
             let has_fg_job = fg_group.is_some_and(|group| group > 0 && group != pty.shell_pid());
             let focused = window_focused && index == active;
-            let (status_changed, alert) = tab.activity.on_poll(has_fg_job, focused, now);
+            let has_agent = tab.agent.is_some();
+            let term = &tab.session.term;
+            let (status_changed, alert) = tab.activity.on_poll(has_fg_job, focused, now, || {
+                has_agent
+                    .then(|| term.try_lock().ok().map(|t| t.recent_text(14)))
+                    .flatten()
+            });
             if status_changed {
                 changed = true;
             }
@@ -1543,6 +1553,10 @@ impl App {
                 tab.agent = agent;
                 if agent.is_some() {
                     tab.last_agent = agent;
+                    if tab.robot_color.is_none() {
+                        tab.robot_color = Some((self.next_robot_color % agent::ROBOT_PALETTE.len()) as u8);
+                        self.next_robot_color = self.next_robot_color.wrapping_add(1);
+                    }
                 } else {
                     tab.agent_session = None;
                 }
@@ -1613,7 +1627,13 @@ impl App {
                 active_blocks_updated = true;
             }
             let focused = window_focused && index == active;
-            let (status_changed, alert) = tab.activity.on_poll(has_fg_job, focused, now);
+            let has_agent = tab.agent.is_some();
+            let term = &tab.session.term;
+            let (status_changed, alert) = tab.activity.on_poll(has_fg_job, focused, now, || {
+                has_agent
+                    .then(|| term.try_lock().ok().map(|t| t.recent_text(14)))
+                    .flatten()
+            });
             if status_changed {
                 changed = true;
             }
@@ -1823,7 +1843,13 @@ impl App {
                 .map(|tab| tab.label.clone().unwrap_or_else(|| tab_subject(tab).to_owned()))
                 .collect();
             let custom: Vec<bool> = self.tabs.iter().map(|tab| tab.label.is_some()).collect();
-            let attention: Vec<bool> = self.tabs.iter().map(|tab| tab.activity.is_attention()).collect();
+            let statuses: Vec<TabStatus> = self.tabs.iter().map(|tab| tab.activity.status()).collect();
+            let robot_mode = self.ui.tab_icons == settings::TabIconsMode::Robots;
+            let robot_icons: Vec<bool> = self
+                .tabs
+                .iter()
+                .map(|tab| robot_mode && tab.agent.is_some())
+                .collect();
             let agents: Vec<Option<Agent>> = self.tabs.iter().map(|tab| tab.agent).collect();
             let edited = self.tab_edit.as_ref().map(|edit| {
                 (edit.index, edit.draft.text.clone(), edit.draft.cursor, self.label_blink_on)
@@ -1853,7 +1879,8 @@ impl App {
                     track,
                     edit,
                     &custom,
-                    &attention,
+                    &statuses,
+                    &robot_icons,
                     self.bar_hover,
                 )
             };
@@ -1961,6 +1988,7 @@ impl App {
                 self.ui.glass,
                 self.ui.limits,
                 self.ui.restore,
+                self.ui.tab_icons,
                 self.ui.remote,
                 page,
                 keys,
@@ -2360,8 +2388,12 @@ impl App {
         self.scratch_tab_statuses.extend(self.tabs.iter().map(|tab| tab.activity.status()));
         self.scratch_tab_agents.clear();
         self.scratch_tab_agents.extend(self.tabs.iter().map(|tab| tab.agent));
+        self.scratch_tab_robot_colors.clear();
+        self.scratch_tab_robot_colors.extend(self.tabs.iter().map(|tab| tab.robot_color));
+        let robot_mode = self.ui.tab_icons == settings::TabIconsMode::Robots;
         let secs = self.status_anim_origin.elapsed().as_secs_f32();
         let ping_pong = 0.5 - 0.5 * (secs * std::f32::consts::PI / STATUS_SWEEP_SECS).cos();
+        let spinner_phase = (secs * 1.1).fract();
         let shapes = &mut self.scratch_shapes;
         shapes.clear();
         push_tab_bar_shapes(
@@ -2369,6 +2401,8 @@ impl App {
             &self.bar,
             &self.scratch_tab_statuses,
             &self.scratch_tab_agents,
+            &self.scratch_tab_robot_colors,
+            robot_mode,
             ping_pong,
             self.bar_hover,
             size,
@@ -2432,6 +2466,20 @@ impl App {
             shapes.push(modal_card([x, y, w, h], tune.radius, scale, theme, true, tune.dialog));
         }
         let overlay = shapes.len();
+        push_tab_bar_overlay_icons(
+            shapes,
+            &self.bar,
+            &self.scratch_tab_statuses,
+            &self.scratch_tab_agents,
+            &self.scratch_tab_robot_colors,
+            robot_mode,
+            spinner_phase,
+            self.bar_hover,
+            size,
+            tab_bar_px,
+            self.face.cell_w().max(1),
+            scale,
+        );
         if let Some(panel) = &self.panel {
             push_keycaps(shapes, panel, origin, cell, scale);
             push_panel_decorations(
@@ -3223,6 +3271,15 @@ impl App {
         self.redraw();
     }
 
+    fn toggle_tab_icons(&mut self) {
+        self.ui.tab_icons = self.ui.tab_icons.next();
+        self.ui.save();
+        self.bar_dirty = true;
+        self.panel_dirty = true;
+        self.status_anim_dirty = true;
+        self.redraw();
+    }
+
     fn ask_close(&mut self) {
         self.close_open_with();
         self.close_tab_menu();
@@ -3395,6 +3452,7 @@ impl App {
             PanelHit::Glass => self.toggle_glass(),
             PanelHit::Limits => self.toggle_limits_addon(),
             PanelHit::Restore => self.cycle_restore_mode(),
+            PanelHit::TabIcons => self.toggle_tab_icons(),
             PanelHit::Remote => self.toggle_remote(),
             PanelHit::RemotePage => {
                 if !self.remote.is_running() {
@@ -5957,6 +6015,8 @@ fn push_tab_bar_shapes(
     bar: &Bar,
     statuses: &[TabStatus],
     agents: &[Option<Agent>],
+    robot_colors: &[Option<u8>],
+    robot_mode: bool,
     ping_pong: f32,
     hover: Option<tabs::BarHover>,
     size: PhysicalSize<u32>,
@@ -6017,27 +6077,34 @@ fn push_tab_bar_shapes(
         }
     }
 
-    // Bottom-edge activity & attention bars, tinted with each agent's AI Limits color.
-    let status_alpha = if glass { 1.0 } else { 0.4 };
+    // Bottom-edge activity & completion bars, semantically tinted for action/done/error.
+    let status_alpha = if glass { 1.0 } else { 0.45 };
     for (index, span) in bar.spans.iter().enumerate() {
         let status = statuses.get(index).copied().unwrap_or(TabStatus::Idle);
-        let (mode, amount) = match status {
+        let (mode, amount, semantic_color) = match status {
             TabStatus::Idle => continue,
-            TabStatus::Attention => (0.0, 1.0),
-            TabStatus::Working { progress: None } => (1.0, ping_pong),
-            TabStatus::Working { progress: Some(pct) } => (2.0, f32::from(pct) / 100.0),
+            TabStatus::NeedsAction => (0.0, 1.0, Some(crate::color::Rgb::new(0xF5, 0x9E, 0x0B))),
+            TabStatus::Done => (0.0, 1.0, Some(crate::color::Rgb::new(0x22, 0xC5, 0x5E))),
+            TabStatus::Error => (0.0, 1.0, Some(crate::color::Rgb::new(0xEF, 0x44, 0x44))),
+            TabStatus::Working { progress: None } => (1.0, ping_pong, None),
+            TabStatus::Working { progress: Some(pct) } => (2.0, f32::from(pct) / 100.0, None),
         };
         let sx0 = f32::from(span.start) * cw + 4.0 * s;
         let sx1 = f32::from(span.end) * cw - 4.0 * s;
         let sy0 = bar_y + 2.0 * s;
         let sh = (tab_h - 2.0 * s).max(4.0);
         if sx1 - sx0 >= 8.0 {
-            let color = agents
-                .get(index)
-                .copied()
-                .flatten()
-                .map(Agent::color)
-                .unwrap_or(theme.accent);
+            let color = semantic_color.unwrap_or_else(|| {
+                let agent = agents.get(index).copied().flatten();
+                if robot_mode
+                    && agent.is_some()
+                    && let Some(idx) = robot_colors.get(index).copied().flatten()
+                {
+                    agent::robot_color(idx)
+                } else {
+                    agent.map(Agent::color).unwrap_or(theme.accent)
+                }
+            });
             shapes.push(
                 GlassShape::new(sx0, sy0, sx1 - sx0, sh, GLASS_TAB_STATUS)
                     .with_icon(mode)
@@ -6093,6 +6160,91 @@ fn push_tab_bar_shapes(
                 .with_icon(ICON_PLUS)
                 .with_lit(if new_tab_hot { if light { 0.10 } else { 0.13 } } else { 0.0 })
                 .with_tint(plus_color, if new_tab_hot { 0.96 } else { 0.82 }),
+        );
+    }
+}
+
+/// Overlay vector icons rendered above tab bar cells in both Glass and Opaque modes:
+/// colorful SDF robot heads (only on tabs with a running agent in `Robots` mode)
+/// and semantic status badges (`Working` spinner, `NeedsAction` `!`, `Done` `✓`, `Error` `!`)
+/// placed inside `close_slot` when the tab is not hovered.
+#[allow(clippy::too_many_arguments)]
+fn push_tab_bar_overlay_icons(
+    shapes: &mut Vec<GlassShape>,
+    bar: &Bar,
+    statuses: &[TabStatus],
+    agents: &[Option<Agent>],
+    robot_colors: &[Option<u8>],
+    robot_mode: bool,
+    spinner_phase: f32,
+    hover: Option<tabs::BarHover>,
+    size: PhysicalSize<u32>,
+    chrome_h: u32,
+    cell_w: u32,
+    scale: f64,
+) {
+    if bar.spans.is_empty() || chrome_h == 0 {
+        return;
+    }
+    let cw = cell_w.max(1) as f32;
+    let s = scale as f32;
+    let chrome = chrome_h as f32;
+    let bottom_pad = (4.0 * s).round();
+    let bar_y = size.height as f32 - chrome;
+    let tab_h = (chrome - bottom_pad).max(1.0);
+    let cy = bar_y + tab_h * 0.5;
+    let hovered_tab = match hover {
+        Some(tabs::BarHover::Tab { tab, .. }) => Some(tab),
+        _ => None,
+    };
+
+    for (index, span) in bar.spans.iter().enumerate() {
+        let agent = agents.get(index).copied().flatten();
+        if robot_mode
+            && agent.is_some()
+            && let Some(icon_at) = span.icon_at
+        {
+            let color_idx = robot_colors.get(index).copied().flatten().unwrap_or(index as u8);
+            let color = agent::robot_color(color_idx);
+            let side = (tab_h * 0.84).min(cw * 2.35).clamp(17.0 * s, 28.0 * s);
+            let cx = (f32::from(icon_at) + 1.0) * cw;
+            shapes.push(
+                GlassShape::new(cx - side * 0.5, cy - side * 0.5, side, side, GLASS_TAB_ROBOT)
+                    .with_tint(color, 1.0),
+            );
+        }
+
+        if hovered_tab == Some(index) {
+            continue;
+        }
+        let Some(col) = span.close_slot else {
+            continue;
+        };
+        let status = statuses.get(index).copied().unwrap_or(TabStatus::Idle);
+        let (icon, color, lit) = match status {
+            TabStatus::Idle => continue,
+            TabStatus::Working { .. } => {
+                let col = if robot_mode
+                    && agent.is_some()
+                    && let Some(idx) = robot_colors.get(index).copied().flatten()
+                {
+                    agent::robot_color(idx)
+                } else {
+                    agent.map(Agent::color).unwrap_or(crate::color::Rgb::new(0x7A, 0x9D, 0xFF))
+                };
+                (0.0, col, spinner_phase)
+            }
+            TabStatus::NeedsAction => (1.0, crate::color::Rgb::new(0xF5, 0x9E, 0x0B), 1.0),
+            TabStatus::Done => (2.0, crate::color::Rgb::new(0x22, 0xC5, 0x5E), 1.0),
+            TabStatus::Error => (3.0, crate::color::Rgb::new(0xEF, 0x44, 0x44), 1.0),
+        };
+        let side = (tab_h * 0.56).clamp(13.0 * s, 19.0 * s);
+        let cx = (f32::from(col) + 0.5) * cw;
+        shapes.push(
+            GlassShape::new(cx - side * 0.5, cy - side * 0.5, side, side, GLASS_TAB_BADGE)
+                .with_icon(icon)
+                .with_lit(lit)
+                .with_tint(color, 1.0),
         );
     }
 }
@@ -7070,8 +7222,20 @@ impl ApplicationHandler<Wake> for App {
                     self.mark_session_dirty();
                 }
                 let focused = self.window_focused && index == self.active;
-                let (status_changed, alert) =
-                    self.tabs[index].activity.on_signals(&signals, title_activity, focused, now);
+                let tab = &mut self.tabs[index];
+                let has_agent = tab.agent.is_some();
+                let term = &tab.session.term;
+                let (status_changed, alert) = tab.activity.on_signals(
+                    &signals,
+                    title_activity,
+                    focused,
+                    now,
+                    || {
+                        has_agent
+                            .then(|| term.try_lock().ok().map(|t| t.recent_text(14)))
+                            .flatten()
+                    },
+                );
                 if let Some(alert) = alert {
                     self.emit_tab_alert(index, &alert);
                 }
@@ -7575,6 +7739,8 @@ pub fn run() -> anyhow::Result<()> {
         scratch_shapes: Vec::with_capacity(32),
         scratch_tab_statuses: Vec::with_capacity(8),
         scratch_tab_agents: Vec::with_capacity(8),
+        scratch_tab_robot_colors: Vec::with_capacity(8),
+        next_robot_color: 0,
         copy_blocks: Vec::new(),
         copy_block_rects: Vec::new(),
         copy_hover_card: None,
@@ -7671,7 +7837,7 @@ mod tests {
         let title = crate::titlebar::render("shell", None, 100, theme, false, &ButtonLayout::parse("appmenu:close"), true, false, false, true);
         let size = PhysicalSize::new(1000, 600);
         let mut shapes = Vec::new();
-        push_tab_bar_shapes(&mut shapes, &bar, &[], &[], 0.0, None, size, 40, 10, 1.0, theme, true, false);
+        push_tab_bar_shapes(&mut shapes, &bar, &[], &[], &[], false, 0.0, None, size, 40, 10, 1.0, theme, true, false);
         push_glass_title_shapes(
             &mut shapes,
             &title,
@@ -7712,20 +7878,20 @@ mod tests {
         // Active = 0 -> divider between 1 and 2, plus divider between 2 and '+' (2 total).
         let bar = crate::tabs::render_bar(&titles, &[], 0, 100, theme, false);
         let mut shapes = Vec::new();
-        push_tab_bar_shapes(&mut shapes, &bar, &[], &[], 0.0, None, size, 36, 10, 1.0, theme, false, false);
+        push_tab_bar_shapes(&mut shapes, &bar, &[], &[], &[], false, 0.0, None, size, 36, 10, 1.0, theme, false, false);
         let dividers: Vec<_> = shapes.iter().filter(|shape| shape.kind == GLASS_DIVIDER).collect();
         assert_eq!(dividers.len(), 2);
 
         // Active = 2 (last tab) -> divider only between 0 and 1 (no divider before '+').
         let bar_last = crate::tabs::render_bar(&titles, &[], 2, 100, theme, false);
         let mut shapes_last = Vec::new();
-        push_tab_bar_shapes(&mut shapes_last, &bar_last, &[], &[], 0.0, None, size, 36, 10, 1.0, theme, false, false);
+        push_tab_bar_shapes(&mut shapes_last, &bar_last, &[], &[], &[], false, 0.0, None, size, 36, 10, 1.0, theme, false, false);
         let dividers_last: Vec<_> = shapes_last.iter().filter(|shape| shape.kind == GLASS_DIVIDER).collect();
         assert_eq!(dividers_last.len(), 1);
 
-        // Tab status bars emit GLASS_TAB_STATUS tinted with each agent's color.
+        // Tab status bars emit GLASS_TAB_STATUS semantically tinted for Done/NeedsAction/Error/Working.
         let statuses = [
-            TabStatus::Attention,
+            TabStatus::Done,
             TabStatus::Working { progress: None },
             TabStatus::Idle,
         ];
@@ -7736,6 +7902,8 @@ mod tests {
             &bar_last,
             &statuses,
             &agents,
+            &[],
+            false,
             0.42,
             None,
             size,
@@ -7751,8 +7919,8 @@ mod tests {
             .filter(|shape| shape.kind == GLASS_TAB_STATUS)
             .collect();
         assert_eq!(status_shapes.len(), 2);
-        assert_eq!(status_shapes[0].icon, 0.0); // Attention (static full bar)
-        assert!((status_shapes[0].tint[0] - f32::from(Agent::Claude.color().r) / 255.0).abs() < 1e-4);
+        assert_eq!(status_shapes[0].icon, 0.0); // Done (static full bar, green)
+        assert!((status_shapes[0].tint[1] - (0xC5 as f32 / 255.0)).abs() < 1e-4);
         assert_eq!(status_shapes[1].icon, 1.0); // Working ping-pong
         assert!((status_shapes[1].lit - 0.42).abs() < 1e-4);
         assert!((status_shapes[1].tint[2] - f32::from(Agent::Codex.color().b) / 255.0).abs() < 1e-4);

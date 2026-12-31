@@ -611,6 +611,13 @@ struct TabLabelEdit {
 /// Pause between blinks of the caret in a tab label.
 const LABEL_BLINK: Duration = Duration::from_millis(530);
 
+/// Next status bar frame. Counts from the frame that was due, so late wakeups do not slow the
+/// cadence, and starts over from `now` after a stall instead of catching up in a burst.
+fn next_status_anim(due: Instant, now: Instant) -> Instant {
+    let next = due + STATUS_ANIM_TICK;
+    if next > now { next } else { now + STATUS_ANIM_TICK }
+}
+
 /// A cell as `(col, absolute line)`. The line survives scrolling, so a selection stays on its text.
 type Point = (u16, u64);
 
@@ -618,9 +625,9 @@ type Point = (u16, u64);
 const AUTOSCROLL_TICK: Duration = Duration::from_millis(35);
 
 /// Frame cadence for the sliding bottom edge bar while a tab is actively working.
-/// 50 ms (20 FPS) keeps the 1.35 s cosine sweep smooth on a 2 px bar while cutting
-/// full-surface Wayland/wgpu composites in half.
-const STATUS_ANIM_TICK: Duration = Duration::from_millis(50);
+/// 60 FPS. At 20 FPS the 1.35 s sweep visibly stepped on a 120 Hz display. 120 FPS doubled
+/// the compositor's work, too much for a 2 px bar.
+const STATUS_ANIM_TICK: Duration = Duration::from_micros(16_667);
 /// One-way sweep duration for the indeterminate ping-pong status bar.
 const STATUS_SWEEP_SECS: f32 = 1.35;
 /// Debounce window before coalesced session checkpoints are flushed to disk.
@@ -7559,7 +7566,7 @@ impl ApplicationHandler<Wake> for App {
         }
         // Drive the ping-pong bar ONLY while at least one tab is working, the tab bar is shown,
         // and the window is focused and visible. Wayland never delivers Occluded(true), so
-        // gating on window_focused prevents 20-40 FPS invisible full-surface redraws while the
+        // gating on window_focused prevents invisible full-surface redraws while the
         // user is in GNOME Overview, Alt+Tab, or another app.
         // While voice is recording, coalesce status bar animation into the pill's 15 FPS tick
         // to avoid extra blurred full-surface Wayland redraws.
@@ -7571,7 +7578,7 @@ impl ApplicationHandler<Wake> for App {
         {
             match self.status_anim_at {
                 Some(at) if now >= at => {
-                    let next = now + STATUS_ANIM_TICK;
+                    let next = next_status_anim(at, now);
                     self.status_anim_at = Some(next);
                     self.status_anim_dirty = true;
                     self.redraw();
@@ -7855,9 +7862,9 @@ pub fn run() -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        Agent, Mutex, PhysicalSize, ResizeDirection, Scrollbar, TabStatus, Term,
+        Agent, Mutex, PhysicalSize, ResizeDirection, STATUS_ANIM_TICK, Scrollbar, TabStatus, Term,
         autoscroll_velocity, bar_contains_y, bar_height, existing_file, glass_bar_height,
-        publish_frame, push_glass_title_shapes, push_tab_bar_shapes, resize_edge, strip_col,
+        next_status_anim, publish_frame, push_glass_title_shapes, push_tab_bar_shapes, resize_edge, strip_col,
         tooltip_layout,
     };
     use crate::desktop::ButtonLayout;
@@ -7865,6 +7872,16 @@ mod tests {
         GLASS_BUTTON, GLASS_DIVIDER, GLASS_SHEET, GLASS_TAB_HOVER, GLASS_TAB_STATUS,
         GLASS_TAB_STRIP, ICON_PLUS,
     };
+
+    #[test]
+    fn status_animation_keeps_its_cadence_after_late_wakeups() {
+        let due = std::time::Instant::now();
+        // A wakeup a little late does not push the following frames back.
+        assert_eq!(next_status_anim(due, due + STATUS_ANIM_TICK / 4), due + STATUS_ANIM_TICK);
+        // After a stall it starts over instead of firing the missed frames.
+        let late = due + STATUS_ANIM_TICK * 10;
+        assert_eq!(next_status_anim(due, late), late + STATUS_ANIM_TICK);
+    }
 
     #[test]
     fn glass_bars_are_taller_than_the_text() {

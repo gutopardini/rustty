@@ -47,6 +47,9 @@ pub const KEYCAP: u32 = 18;
 pub const TAB_BADGE: u32 = 19;
 /// Cute vector robot head icon drawn in the tab's left icon slot in robot mode.
 pub const TAB_ROBOT: u32 = 20;
+/// JetBrains-style pill toggle switch (`lit > 0.5` = ON with `tint.rgb` accent track,
+/// `lit <= 0.5` = OFF with neutral recessed track; `icon` = hover amount `0..=1`).
+pub const TOGGLE: u32 = 21;
 
 pub const ICON_NONE: f32 = 0.0;
 pub const ICON_GEAR: f32 = 1.0;
@@ -62,6 +65,7 @@ pub const ICON_COPY: f32 = 10.0;
 pub const ICON_CHECK: f32 = 11.0;
 pub const ICON_PHONE: f32 = 12.0;
 pub const ICON_SCROLL_DOWN: f32 = 13.0;
+pub const ICON_MENU: f32 = 14.0;
 
 const MAX_SHAPES: usize = 384;
 

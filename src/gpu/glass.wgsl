@@ -72,6 +72,7 @@ const VOICE_BAR: u32 = 17u;
 const KEYCAP: u32 = 18u;
 const TAB_BADGE: u32 = 19u;
 const TAB_ROBOT: u32 = 20u;
+const TOGGLE: u32 = 21u;
 
 struct VsOut {
     @builtin(position) pos: vec4<f32>,
@@ -271,6 +272,16 @@ fn phone_icon(
 }
 
 // The window controls as strokes, all with one weight, sized on the button.
+fn menu_icon_distance(p: vec2<f32>, c: vec2<f32>, side: f32) -> f32 {
+    let w = 0.075 * side;
+    let half_w = 0.21 * side;
+    let dy = 0.175 * side;
+    let top = segment_distance(p, c + vec2<f32>(-half_w, -dy), c + vec2<f32>(half_w, -dy));
+    let mid = segment_distance(p, c + vec2<f32>(-half_w, 0.0), c + vec2<f32>(half_w, 0.0));
+    let bot = segment_distance(p, c + vec2<f32>(-half_w, dy), c + vec2<f32>(half_w, dy));
+    return min(top, min(mid, bot)) - 0.5 * w;
+}
+
 fn control_distance(icon: u32, p: vec2<f32>, c: vec2<f32>, side: f32) -> f32 {
     let w = 0.085 * side;
     let a = 0.19 * side;
@@ -878,13 +889,36 @@ fn fs(in: VsOut) -> @location(0) vec4<f32> {
     }
 
     if (shape.kind == LIMITS_ICON) {
+        let icon = u32(shape.icon + 0.5);
         var out = vec4<f32>(0.0);
         if (shape.lit > 0.01) {
-            let hover_tint = select(vec3<f32>(1.0), vec3<f32>(0.0), light);
-            let ha = shape.lit * select(0.11, 0.09, light) * cover;
-            out = vec4<f32>(hover_tint * ha, ha);
+            if (icon == 2u) {
+                let close_rgb = vec3<f32>(0.86, 0.24, 0.27);
+                let ha = shape.lit * select(0.76, 0.84, light) * cover;
+                out = vec4<f32>(close_rgb * ha, ha);
+            } else {
+                let hover_tint = select(vec3<f32>(1.0), vec3<f32>(0.0), light);
+                let ha = shape.lit * select(0.11, 0.09, light) * cover;
+                out = vec4<f32>(hover_tint * ha, ha);
+            }
         }
-        let icon = u32(shape.icon + 0.5);
+        if (icon == 14u) {
+            let ink_col = select(vec3<f32>(look.ink), shape.tint.rgb, shape.tint.a > 0.0);
+            let base_a = select(look.ink_alpha, shape.tint.a, shape.tint.a > 0.0);
+            let side = 2.0 * min(half.x, half.y);
+            let mark = clamp(0.5 - menu_icon_distance(p, center, side * 0.92), 0.0, 1.0);
+            let a = mark * clamp(base_a + shape.lit * 0.12, 0.0, 1.0);
+            return over(vec4<f32>(ink_col * a, a), out);
+        }
+        if (icon >= 2u && icon <= 5u) {
+            let base_ink = select(vec3<f32>(look.ink), shape.tint.rgb, shape.tint.a > 0.0);
+            let ink_col = select(base_ink, vec3<f32>(1.0), icon == 2u && shape.lit > 0.01);
+            let base_a = select(look.ink_alpha, shape.tint.a, shape.tint.a > 0.0);
+            let side = 2.0 * min(half.x, half.y);
+            let mark = clamp(0.5 - control_distance(icon, p, center, side * 0.92), 0.0, 1.0);
+            let a = mark * clamp(base_a + shape.lit * 0.16, 0.0, 1.0);
+            return over(vec4<f32>(ink_col * a, a), out);
+        }
         if (icon == 1u) {
             let ink_col = select(vec3<f32>(look.ink), shape.tint.rgb, shape.tint.a > 0.0);
             let base_a = select(look.ink_alpha, shape.tint.a, shape.tint.a > 0.0);
@@ -992,6 +1026,37 @@ fn fs(in: VsOut) -> @location(0) vec4<f32> {
         return over(vec4<f32>(shape.tint.rgb * cover, cover), out);
     }
 
+    if (shape.kind == TOGGLE) {
+        let on = shape.lit > 0.5;
+        let hover = clamp(shape.icon, 0.0, 1.0);
+        var out = vec4<f32>(0.0);
+        if (on) {
+            let track_rgb = mix(shape.tint.rgb, vec3<f32>(1.0), hover * 0.12);
+            out = vec4<f32>(track_rgb * cover, cover);
+            let rim = (1.0 - smoothstep(0.0, 1.1 * s, abs(d))) * cover * mix(0.14, 0.24, hover);
+            out = over(vec4<f32>(vec3<f32>(1.0) * rim, rim), out);
+        } else {
+            let base_track = select(vec3<f32>(0.22, 0.24, 0.28), vec3<f32>(0.78, 0.80, 0.84), light);
+            let track_rgb = min(base_track + vec3<f32>(hover * 0.06), vec3<f32>(1.0));
+            out = vec4<f32>(track_rgb * cover, cover);
+            let border_rgb = select(vec3<f32>(0.42, 0.44, 0.49), vec3<f32>(0.54, 0.57, 0.62), light);
+            let border_a = (1.0 - smoothstep(0.0, 1.1 * s, abs(d))) * mix(0.75, 0.95, hover);
+            out = over(vec4<f32>(border_rgb * border_a, border_a), out);
+        }
+        let thumb_pad = max(2.2 * s, shape.rect.w * 0.14);
+        let thumb_r = max(half.y - thumb_pad, 2.0);
+        let thumb_x = select(shape.rect.x + half.y, shape.rect.x + shape.rect.z - half.y, on);
+        let thumb_c = vec2<f32>(thumb_x, center.y);
+        let d_shadow = length(p - (thumb_c + vec2<f32>(0.0, 0.8 * s))) - thumb_r;
+        let sh_a = clamp(0.5 - d_shadow, 0.0, 1.0) * 0.22;
+        out = over(vec4<f32>(0.0, 0.0, 0.0, sh_a), out);
+        let d_thumb = length(p - thumb_c) - thumb_r;
+        let thumb_a = clamp(0.5 - d_thumb, 0.0, 1.0);
+        let thumb_off = select(vec3<f32>(0.84, 0.86, 0.90), vec3<f32>(0.98), light);
+        let thumb_rgb = select(thumb_off, vec3<f32>(1.0), on);
+        return over(vec4<f32>(thumb_rgb * thumb_a, thumb_a), out);
+    }
+
     if (shape.kind == PILL) {
         // The selected tab is sunk into the glass: darker than the capsule, shaded at the
         // top where the rim casts on it, and a faint light along its lower edge.
@@ -1055,7 +1120,13 @@ fn fs(in: VsOut) -> @location(0) vec4<f32> {
     }
 
     let icon = u32(shape.icon + 0.5);
-    if (icon == 12u) {
+    if (icon == 14u) {
+        let side = 2.0 * min(half.x, half.y);
+        let mark = clamp(0.5 - menu_icon_distance(p, center, side), 0.0, 1.0);
+        let ink = look.ink + shape.lit * look.ink_lit;
+        let a = mark * look.ink_alpha;
+        color = over(vec4<f32>(vec3<f32>(ink) * a, a), color);
+    } else if (icon == 12u) {
         let side = 2.0 * min(half.x, half.y);
         let ink = look.ink + shape.lit * look.ink_lit;
         let mark = phone_icon(p, center, side, vec3<f32>(ink), look.ink_alpha, shape.tint, light);

@@ -1654,11 +1654,16 @@ fn render_horizontal(
     let max_cols = grid_cols.saturating_sub(2).min(58);
     let cols = max_cols.max(50).min(grid_cols);
 
-    let right_edge = anchor_right_col
-        .map(|col| col.min(grid_cols.saturating_sub(1)))
-        .unwrap_or_else(|| grid_cols.saturating_sub(1));
-    let origin_col = right_edge.saturating_sub(cols).min(grid_cols.saturating_sub(cols));
-    let origin_row = 0;
+    let (origin_col, origin_row) = match anchor_right_col {
+        Some(col) => {
+            let right_edge = col.min(grid_cols.saturating_sub(1));
+            (right_edge.saturating_sub(cols).min(grid_cols.saturating_sub(cols)), 0)
+        }
+        None => (
+            grid_cols.saturating_sub(cols) / 2,
+            grid_rows.saturating_sub(rows) / 2,
+        ),
+    };
 
     let mut cells = vec![Cell::blank(fg, bg); usize::from(cols) * usize::from(rows)];
     let width = usize::from(cols);
@@ -1831,11 +1836,16 @@ fn render_compact(
     let entries_shown = snap.entries.len().min(max_entries);
     let rows = (3 + entries_shown.max(1) as u16 + 1).min(grid_rows);
 
-    let right_edge = anchor_right_col
-        .map(|col| col.min(grid_cols.saturating_sub(1)))
-        .unwrap_or_else(|| grid_cols.saturating_sub(1));
-    let origin_col = right_edge.saturating_sub(cols).min(grid_cols.saturating_sub(cols));
-    let origin_row = 0;
+    let (origin_col, origin_row) = match anchor_right_col {
+        Some(col) => {
+            let right_edge = col.min(grid_cols.saturating_sub(1));
+            (right_edge.saturating_sub(cols).min(grid_cols.saturating_sub(cols)), 0)
+        }
+        None => (
+            grid_cols.saturating_sub(cols) / 2,
+            grid_rows.saturating_sub(rows) / 2,
+        ),
+    };
 
     let mut cells = vec![Cell::blank(fg, bg); usize::from(cols) * usize::from(rows)];
     let width = usize::from(cols);

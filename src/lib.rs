@@ -28,9 +28,11 @@ mod ft;
 pub mod gpu;
 mod graphics;
 pub mod input;
+pub mod keymap;
 pub mod limits;
 #[cfg(target_os = "macos")]
 mod macos;
+pub mod menu;
 #[cfg(target_os = "linux")]
 mod notify;
 pub mod npu;

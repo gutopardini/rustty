@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use crate::cell::Cell;
 use crate::color::{self, Theme, THEMES};
 use crate::font::{self, FontChoice};
+use crate::keymap::{KeyAction, Keymap};
 use crate::session::RestoreMode;
 
 /// Icon style displayed on tabs that have a running AI agent.
@@ -40,8 +41,8 @@ impl TabIconsMode {
 
     pub const fn panel_badge(self) -> &'static str {
         match self {
-            Self::Agents => "[agents]",
-            Self::Robots => "[robots]",
+            Self::Agents => "Agents",
+            Self::Robots => "Robots",
         }
     }
 }
@@ -57,8 +58,6 @@ pub struct Ui {
     pub cwd: Option<PathBuf>,
     /// Translucent window with the desktop blurred behind it, and glass controls in the bars.
     pub glass: bool,
-    /// Shows the AI Limits addon button in the top bar and enables its popover.
-    pub limits: bool,
     /// Tab/session restoration policy (`crash`, `always`, `off`).
     pub restore: RestoreMode,
     /// Icon style on tabs with a running AI agent (`agents` or `robots`).
@@ -69,6 +68,8 @@ pub struct Ui {
     pub remote_port: u16,
     /// Optional shell command that prints JSON quota entries on demand when refreshing AI Limits.
     pub limits_cmd: Option<String>,
+    /// Editable keyboard shortcuts persisted as `keymap_<id>=...` entries.
+    pub keymap: Keymap,
     /// Frost, shadow, pill, sheets and spacing of glass mode. Each field is a key in the file.
     pub glass_tune: GlassTune,
 }
@@ -91,12 +92,12 @@ impl Ui {
             font: 0,
             cwd: None,
             glass: false,
-            limits: true,
             restore: RestoreMode::default(),
             tab_icons: TabIconsMode::default(),
             remote: false,
             remote_port: crate::remote::DEFAULT_PORT,
             limits_cmd: None,
+            keymap: Keymap::default(),
             glass_tune: GlassTune::default(),
         };
         ui.apply_text(&text);
@@ -124,7 +125,8 @@ impl Ui {
                 "style" => self.style = color::theme_index(value),
                 "font" => self.select_path(PathBuf::from(value)),
                 "glass" => self.glass = matches!(value, "on" | "true" | "1" | "yes"),
-                "limits" => self.limits = matches!(value, "on" | "true" | "1" | "yes"),
+                // Legacy key kept accepted silently so older ui.conf files load cleanly.
+                "limits" => {}
                 "restore" => {
                     if let Some(mode) = RestoreMode::parse(value) {
                         self.restore = mode;
@@ -152,6 +154,11 @@ impl Ui {
                         self.cwd = Some(path);
                     }
                 }
+                _ if key.starts_with("keymap_") => {
+                    if let Some(id) = key.strip_prefix("keymap_") {
+                        self.keymap.apply_config(id, value);
+                    }
+                }
                 _ => self.glass_tune.apply(key, value),
             }
         }
@@ -174,17 +181,17 @@ impl Ui {
             .map(|cmd| format!("limits_cmd={cmd}\n"))
             .unwrap_or_default();
         let glass = if self.glass { "on" } else { "off" };
-        let limits = if self.limits { "on" } else { "off" };
         let restore = self.restore.as_str();
         let tab_icons = self.tab_icons.as_str();
         let remote = if self.remote { "on" } else { "off" };
         let remote_port = self.remote_port;
         let text = format!(
-            "size={}\nstyle={}\nfont={}\nglass={glass}\nlimits={limits}\nrestore={restore}\ntab_icons={tab_icons}\nremote={remote}\nremote_port={remote_port}\n{}{limits_cmd}{cwd}",
+            "size={}\nstyle={}\nfont={}\nglass={glass}\nrestore={restore}\ntab_icons={tab_icons}\nremote={remote}\nremote_port={remote_port}\n{}{}{limits_cmd}{cwd}",
             self.size,
             color::theme(self.style).id,
             font,
-            self.glass_tune.text()
+            self.glass_tune.text(),
+            self.keymap.config_lines()
         );
         if let Err(err) = std::fs::write(&path, text) {
             tracing::warn!(%err, path = %path.display(), "appearance was not saved");
@@ -856,17 +863,56 @@ pub fn read_glass_tune() -> Option<GlassTune> {
     Some(GlassTune::from_text(&text))
 }
 
+/// Top-level category in the centered JetBrains-style Settings modal sidebar.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SettingsSection {
+    #[default]
+    Appearance,
+    GlassLook,
+    Keymap,
+    MobilePwa,
+}
+
+impl SettingsSection {
+    pub const ALL: [SettingsSection; 4] = [
+        Self::Appearance,
+        Self::GlassLook,
+        Self::Keymap,
+        Self::MobilePwa,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Appearance => "Appearance",
+            Self::GlassLook => "Glass & Look",
+            Self::Keymap => "Keymap",
+            Self::MobilePwa => "Mobile PWA",
+        }
+    }
+
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            Self::Appearance => "Style",
+            Self::GlassLook => "Glass",
+            Self::Keymap => "Keys",
+            Self::MobilePwa => "Mobile",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PanelHit {
     Close,
+    Section(SettingsSection),
     Smaller,
     Larger,
     PrevFont,
     NextFont,
     Glass,
-    Limits,
     Restore,
+    SetRestore(RestoreMode),
     TabIcons,
+    SetTabIcons(TabIconsMode),
     Remote,
     RemotePage,
     RemoteBack,
@@ -899,26 +945,24 @@ pub enum PanelHit {
     KeysBack,
     /// Moves the shortcut map by this many rows.
     KeysScroll(i16),
+    /// Starts (or cancels) live key capture for an action.
+    KeymapEdit(KeyAction),
+    /// Restores a single action's shortcut back to default.
+    KeymapReset(KeyAction),
+    /// Restores all customizable shortcuts back to defaults.
+    KeymapResetAll,
 }
 
-/// Shortcuts Rustty handles itself. Anything else goes to the shell.
-const KEYS: &[(&str, &str)] = &[
-    ("Ctrl+Shift+T", "new tab"),
-    ("Alt+Shift+T", "reopen tab"),
-    ("Ctrl+Shift+W", "close tab"),
-    ("Ctrl+Shift+Q", "close tab"),
-    ("Ctrl+Tab", "next tab"),
-    ("Ctrl+Shift+Tab", "previous tab"),
-    ("Ctrl+Shift+←", "previous tab"),
-    ("Ctrl+Shift+→", "next tab"),
-    ("Ctrl+PageUp", "previous tab"),
-    ("Ctrl+PageDown", "next tab"),
+/// Non-remappable reference shortcuts shown below editable actions.
+const BUILTIN_KEYS: &[(&str, &str)] = &[
     ("Ctrl+Shift+1–9", "jump to a tab"),
-    ("Shift+PageUp", "scroll up"),
-    ("Shift+PageDown", "scroll down"),
-    ("Ctrl+Shift+C", "copy"),
-    ("Ctrl+Shift+V", "paste"),
-    ("Ctrl+F", "find in tab"),
+    ("Ctrl+PageUp", "previous tab (alt)"),
+    ("Ctrl+PageDown", "next tab (alt)"),
+    ("Ctrl+Shift+←", "previous tab (alt)"),
+    ("Ctrl+Shift+→", "next tab (alt)"),
+    ("Copilot / RCtrl", "voice (hold/tap)"),
+    ("Ctrl+Enter", "insert a newline"),
+    ("Shift+Enter", "insert a newline"),
     ("middle-click", "paste selection"),
     ("drag", "select text"),
     ("Shift+click", "extend selection"),
@@ -926,14 +970,12 @@ const KEYS: &[(&str, &str)] = &[
     ("triple-click", "select the line"),
     ("drag a tab", "move the tab"),
     ("click a link", "open it"),
-    ("Ctrl+,", "appearance"),
-    ("Ctrl+Shift+L", "AI limits"),
-    ("Ctrl+Shift+M", "mobile companion"),
-    ("Copilot / RCtrl", "voice (hold/tap)"),
-    ("Ctrl+Enter", "insert a newline"),
-    ("Shift+Enter", "insert a newline"),
     ("Esc", "back or close"),
 ];
+
+const fn keymap_row_count() -> u16 {
+    (KeyAction::ALL.len() + 1 + BUILTIN_KEYS.len()) as u16
+}
 
 /// Visual emphasis tier for a rounded GPU pill button inside a `Panel`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -951,6 +993,16 @@ pub struct PanelButton {
     pub end: u16,
     pub row: u16,
     pub kind: PanelButtonKind,
+    pub action: PanelHit,
+}
+
+/// JetBrains-style rounded pill toggle switch rendered by the GPU overlay shader on a `Panel`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PanelToggle {
+    pub col: u16,
+    pub end: u16,
+    pub row: u16,
+    pub on: bool,
     pub action: PanelHit,
 }
 
@@ -998,8 +1050,14 @@ pub struct Panel {
     pub keycaps: Vec<(u16, u16, u16)>,
     /// Rounded GPU pill buttons in panel-local cells.
     pub buttons: Vec<PanelButton>,
-    /// Panel-local rows where a horizontal GPU hairline divider should be drawn.
-    pub dividers: Vec<u16>,
+    /// JetBrains-style GPU pill toggle switches in panel-local cells.
+    pub toggles: Vec<PanelToggle>,
+    /// Subtle hover-highlight row strips `(col_start, col_end, row, action)`.
+    pub hover_rows: Vec<(u16, u16, u16, PanelHit)>,
+    /// Panel-local horizontal GPU hairline dividers: `(col_start, col_end, row)`.
+    pub dividers: Vec<(u16, u16, u16)>,
+    /// Panel-local vertical GPU hairline dividers: `(col, row_start, row_end)`.
+    pub v_dividers: Vec<(u16, u16, u16)>,
     /// Optional GPU status dot `(col, row, rgb)` in panel-local coordinates.
     pub status_dot: Option<(u16, u16, color::Rgb)>,
     /// Optional QR code cell region `(col, row, cols, rows)` in panel-local coordinates.
@@ -1028,238 +1086,579 @@ impl Panel {
     }
 }
 
-/// Row of the glass switch, AI limits switch, tab restore switch, mobile PWA switch, and the first row of the style list.
-const GLASS_ROW: u16 = 6;
-const LIMITS_ROW: u16 = 8;
-const RESTORE_ROW: u16 = 9;
-const TAB_ICONS_ROW: u16 = 10;
-const REMOTE_ROW: u16 = 11;
-const STYLE_LIST: u16 = 15;
+/// Minimum grid dimensions for the two-pane JetBrains Settings modal.
+const WIDE_MIN_COLS: u16 = 58;
+const WIDE_MIN_ROWS: u16 = 16;
+const SIDEBAR_DIV_COL: u16 = 18;
+const CONTENT_OFFSET_COL: u16 = 20;
+
+/// Inputs for the centered JetBrains-style Settings modal.
+#[derive(Clone, Copy)]
+pub struct SettingsRequest<'a> {
+    pub section: SettingsSection,
+    pub font_name: &'a str,
+    pub size: f32,
+    pub style: usize,
+    pub glass: bool,
+    pub restore: RestoreMode,
+    pub tab_icons: TabIconsMode,
+    pub remote: bool,
+    pub glass_page: GlassPage,
+    pub keys_scroll: u16,
+    pub keymap: &'a Keymap,
+    pub keymap_capture: Option<KeyAction>,
+    pub keymap_notice: Option<&'a str>,
+    pub mobile: Option<MobilePage<'a>>,
+}
+
+/// Helper to register a clickable row backed by a right-aligned GPU pill toggle switch.
+#[allow(clippy::too_many_arguments)]
+fn push_modal_toggle(
+    zones: &mut Vec<Zone>,
+    toggles: &mut Vec<PanelToggle>,
+    row: u16,
+    row_start: u16,
+    toggle_col: u16,
+    end: u16,
+    on: bool,
+    action: PanelHit,
+) {
+    zones.push(Zone { col: row_start, end, row, action });
+    toggles.push(PanelToggle { col: toggle_col, end, row, on, action });
+}
+
+/// Helper to push a rounded pill button into the modal cell grid.
+#[allow(clippy::too_many_arguments)]
+fn push_modal_btn(
+    cells: &mut [Cell],
+    zones: &mut Vec<Zone>,
+    buttons: &mut Vec<PanelButton>,
+    stride: u16,
+    max_col: u16,
+    row: u16,
+    col: u16,
+    label: &str,
+    text_fg: u32,
+    bg: u32,
+    kind: PanelButtonKind,
+    action: PanelHit,
+) -> u16 {
+    let len = label.chars().count() as u16;
+    if col + len > max_col {
+        return col;
+    }
+    paint(cells, usize::from(stride), row, col, label, text_fg, bg, 0);
+    let end = col + len;
+    zones.push(Zone { col, end, row, action });
+    buttons.push(PanelButton { col, end, row, kind, action });
+    end
+}
 
 #[allow(clippy::too_many_arguments)]
 pub fn render_panel(
     grid_cols: u16,
     grid_rows: u16,
     theme: Theme,
-    font_name: &str,
-    size: f32,
-    style: usize,
-    glass: bool,
-    limits: bool,
-    restore: RestoreMode,
-    tab_icons: TabIconsMode,
-    remote: bool,
-    page: Option<GlassPage>,
-    keys: Option<u16>,
-    mobile: Option<MobilePage<'_>>,
+    req: SettingsRequest<'_>,
 ) -> Option<Panel> {
-    if let Some(mobile) = mobile {
-        return render_mobile(grid_cols, grid_rows, theme, mobile);
-    }
-    if let Some(scroll) = keys {
-        return render_keys(grid_cols, grid_rows, theme, scroll);
-    }
-    if let Some(page) = page {
-        return render_glass(grid_cols, grid_rows, theme, page);
-    }
-    let cols = 34u16.min(grid_cols.saturating_sub(1)).max(0);
-    let rows = (STYLE_LIST + THEMES.len() as u16).min(grid_rows.saturating_sub(1));
-    if cols < 20 || rows < STYLE_LIST + 1 || grid_cols < 21 || grid_rows < STYLE_LIST + 2 {
+    if grid_cols < 24 || grid_rows < 10 {
         return None;
     }
-    let origin_col = grid_cols.saturating_sub(cols);
-    let origin_row = grid_rows.saturating_sub(rows);
-    let mut cells = vec![Cell::blank(theme.fg.pack(), theme.panel.pack()); usize::from(cols) * usize::from(rows)];
-    let mut zones = Vec::new();
-    let width = usize::from(cols);
-
-    paint(&mut cells, width, 0, 1, "Appearance", theme.fg.pack(), theme.panel.pack(), 0);
-    paint_info(&mut cells, &mut zones, width, cols, 0, theme);
-    let close_col = cols - 2;
-    put(&mut cells, width, close_col, 0, '×', theme.muted.pack(), theme.panel.pack(), 0);
-    zones.push(Zone { col: close_col, end: cols, row: 0, action: PanelHit::Close });
-
-    paint(&mut cells, width, 2, 1, "Font", theme.muted.pack(), theme.panel.pack(), 0);
-    paint(&mut cells, width, 3, 1, "[<]", theme.accent.pack(), theme.panel.pack(), 0);
-    paint(&mut cells, width, 3, cols - 4, "[>]", theme.accent.pack(), theme.panel.pack(), 0);
-    let fitted = fit(font_name, usize::from(cols).saturating_sub(10));
-    paint(&mut cells, width, 3, 5, &fitted, theme.fg.pack(), theme.panel.pack(), 0);
-    zones.push(Zone { col: 0, end: 5, row: 3, action: PanelHit::PrevFont });
-    zones.push(Zone { col: cols - 5, end: cols, row: 3, action: PanelHit::NextFont });
-
-    paint(&mut cells, width, 4, 1, "[-]", theme.accent.pack(), theme.panel.pack(), 0);
-    paint(&mut cells, width, 4, cols - 4, "[+]", theme.accent.pack(), theme.panel.pack(), 0);
-    let size_label = if cols >= 24 { format!("Size: {size:.0} px") } else { format!("{size:.0} px") };
-    let size_col = cols.saturating_sub(size_label.chars().count() as u16) / 2;
-    paint(&mut cells, width, 4, size_col, &size_label, theme.fg.pack(), theme.panel.pack(), 0);
-    zones.push(Zone { col: 0, end: 5, row: 4, action: PanelHit::Smaller });
-    zones.push(Zone { col: cols - 5, end: cols, row: 4, action: PanelHit::Larger });
-
-    paint(&mut cells, width, GLASS_ROW, 1, "Glass mode", theme.fg.pack(), theme.panel.pack(), 0);
-    let switch = if glass { "[ on]" } else { "[off]" };
-    let switch_fg = if glass { theme.accent.pack() } else { theme.muted.pack() };
-    paint(&mut cells, width, GLASS_ROW, cols - 6, switch, switch_fg, theme.panel.pack(), 0);
-    zones.push(Zone { col: 0, end: cols, row: GLASS_ROW, action: PanelHit::Glass });
-
-    if glass {
-        paint(&mut cells, width, GLASS_ROW + 1, 1, "Look", theme.fg.pack(), theme.panel.pack(), 0);
-        paint(&mut cells, width, GLASS_ROW + 1, cols - 4, "[>]", theme.accent.pack(), theme.panel.pack(), 0);
-        zones.push(Zone { col: 0, end: cols, row: GLASS_ROW + 1, action: PanelHit::GlassLook });
+    if grid_cols >= WIDE_MIN_COLS && grid_rows >= WIDE_MIN_ROWS {
+        render_wide(grid_cols, grid_rows, theme, req)
+    } else {
+        render_narrow(grid_cols, grid_rows, theme, req)
     }
+}
 
-    paint(&mut cells, width, LIMITS_ROW, 1, "AI Limits", theme.fg.pack(), theme.panel.pack(), 0);
-    let lim_switch = if limits { "[ on]" } else { "[off]" };
-    let lim_fg = if limits { theme.accent.pack() } else { theme.muted.pack() };
-    paint(&mut cells, width, LIMITS_ROW, cols - 6, lim_switch, lim_fg, theme.panel.pack(), 0);
-    zones.push(Zone { col: 0, end: cols, row: LIMITS_ROW, action: PanelHit::Limits });
+fn wide_modal_dims(grid_cols: u16, grid_rows: u16, section: SettingsSection, mobile: Option<&MobilePage<'_>>) -> (u16, u16) {
+    let max_cols = grid_cols.saturating_sub(4).max(WIDE_MIN_COLS).min(grid_cols);
+    let max_rows = grid_rows.saturating_sub(2).max(WIDE_MIN_ROWS).min(grid_rows);
+    let mut cols = max_cols.clamp(WIDE_MIN_COLS.min(max_cols), 80.min(max_cols));
+    let mut rows = max_rows.clamp(WIDE_MIN_ROWS.min(max_rows), 25.min(max_rows));
 
-    paint(&mut cells, width, RESTORE_ROW, 1, "Restore tabs", theme.fg.pack(), theme.panel.pack(), 0);
-    let res_badge = restore.panel_badge();
-    let res_fg = if restore == RestoreMode::Off { theme.muted.pack() } else { theme.accent.pack() };
-    let res_col = cols.saturating_sub(res_badge.chars().count() as u16 + 1);
-    paint(&mut cells, width, RESTORE_ROW, res_col, res_badge, res_fg, theme.panel.pack(), 0);
-    zones.push(Zone { col: 0, end: cols, row: RESTORE_ROW, action: PanelHit::Restore });
-
-    paint(&mut cells, width, TAB_ICONS_ROW, 1, "Tab icons", theme.fg.pack(), theme.panel.pack(), 0);
-    let icon_badge = tab_icons.panel_badge();
-    let icon_fg = if tab_icons == TabIconsMode::Robots { theme.accent.pack() } else { theme.muted.pack() };
-    let icon_col = cols.saturating_sub(icon_badge.chars().count() as u16 + 1);
-    paint(&mut cells, width, TAB_ICONS_ROW, icon_col, icon_badge, icon_fg, theme.panel.pack(), 0);
-    zones.push(Zone { col: 0, end: cols, row: TAB_ICONS_ROW, action: PanelHit::TabIcons });
-
-    paint(&mut cells, width, REMOTE_ROW, 1, "Mobile PWA", theme.fg.pack(), theme.panel.pack(), 0);
-    let rem_switch = if remote { "[ on]" } else { "[off]" };
-    let rem_fg = if remote { theme.accent.pack() } else { theme.muted.pack() };
-    paint(&mut cells, width, REMOTE_ROW, cols - 6, rem_switch, rem_fg, theme.panel.pack(), 0);
-    zones.push(Zone { col: 0, end: cols, row: REMOTE_ROW, action: PanelHit::Remote });
-
-    if remote {
-        paint(&mut cells, width, REMOTE_ROW + 1, 1, "Pair / QR", theme.fg.pack(), theme.panel.pack(), 0);
-        paint(&mut cells, width, REMOTE_ROW + 1, cols - 4, "[>]", theme.accent.pack(), theme.panel.pack(), 0);
-        zones.push(Zone { col: 0, end: cols, row: REMOTE_ROW + 1, action: PanelHit::RemotePage });
-    }
-
-    paint(&mut cells, width, STYLE_LIST - 1, 1, "Style", theme.muted.pack(), theme.panel.pack(), 0);
-    for (index, item) in THEMES.iter().enumerate() {
-        let row = STYLE_LIST + index as u16;
-        if row >= rows {
-            break;
+    if section == SettingsSection::MobilePwa
+        && let Some(mp) = mobile
+        && matches!(mp.step, crate::remote::WizardStep::Ready)
+    {
+        let slot_w = mp.qr_slot.0.max(mp.qr.map_or(0, |(w, _, _)| w)).max(35);
+        let slot_h = mp.qr_slot.1.max(mp.qr.map_or(0, |(_, h, _)| h)).max(18);
+        let need_vert_rows = 14 + slot_h;
+        let need_vert_cols = CONTENT_OFFSET_COL + slot_w + 6;
+        if need_vert_rows <= max_rows {
+            rows = rows.max(need_vert_rows);
+            cols = cols.max(need_vert_cols.min(max_cols));
+        } else {
+            let need_horiz_cols = CONTENT_OFFSET_COL + 28 + slot_w + 6;
+            cols = cols.max(need_horiz_cols.min(max_cols).min(96));
+            rows = rows.max((slot_h + 6).min(max_rows));
         }
-        let selected = index == style;
-        let mark = if selected { "●" } else { "○" };
-        let fg = if selected { theme.accent.pack() } else { theme.fg.pack() };
-        paint(
-            &mut cells,
-            width,
-            row,
-            1,
-            &format!("{mark} {}", item.name),
-            fg,
-            theme.panel.pack(),
-            0,
-        );
-        zones.push(Zone { col: 0, end: cols, row, action: PanelHit::Style(index) });
     }
+    (cols, rows)
+}
 
-    Some(Panel {
-        origin_col,
-        origin_row,
-        cols,
-        rows,
-        cells,
-        keycaps: Vec::new(),
-        buttons: Vec::new(),
-        dividers: Vec::new(),
-        status_dot: None,
-        qr_rect: None,
-        zones,
-    })
+fn pane_content_rows(rows: u16) -> (u16, u16) {
+    // Header row 0, divider row 1, content starts at row 2, footer divider row rows-2, footer row rows-1.
+    let body_top = 2u16;
+    let body_bot = rows.saturating_sub(2);
+    (body_top, body_bot)
+}
+
+fn wide_glass_visible(grid_rows: u16) -> u16 {
+    let (_, rows) = wide_modal_dims(80, grid_rows.max(WIDE_MIN_ROWS), SettingsSection::GlassLook, None);
+    let (body_top, body_bot) = pane_content_rows(rows);
+    let list_top = body_top + 3;
+    let avail = body_bot.saturating_sub(list_top);
+    let count = GlassControl::ALL.len() as u16;
+    if count <= avail {
+        count
+    } else {
+        avail.saturating_sub(1).max(1)
+    }
+}
+
+fn wide_keys_visible(grid_rows: u16) -> u16 {
+    let (_, rows) = wide_modal_dims(80, grid_rows.max(WIDE_MIN_ROWS), SettingsSection::Keymap, None);
+    let (body_top, body_bot) = pane_content_rows(rows);
+    let list_top = body_top + 2;
+    let avail = body_bot.saturating_sub(list_top);
+    let count = keymap_row_count();
+    if count <= avail {
+        count
+    } else {
+        avail.saturating_sub(1).max(1)
+    }
 }
 
 /// How far the glass list can scroll for a grid of `grid_rows`.
 pub fn glass_scroll_max(grid_rows: u16) -> u16 {
-    let (_, visible, _) = glass_body(grid_rows.saturating_sub(1));
+    let visible = wide_glass_visible(grid_rows);
     (GlassControl::ALL.len() as u16).saturating_sub(visible)
 }
 
-/// `(first control row, visible controls, footer row present)`.
-fn glass_body(rows: u16) -> (u16, u16, bool) {
-    let room = rows.saturating_sub(3);
-    let count = GlassControl::ALL.len() as u16;
-    if room == 0 {
-        return (3, 0, false);
-    }
-    if count <= room {
-        (3, count, false)
-    } else {
-        (3, room.saturating_sub(1).max(1), true)
-    }
+/// How far the shortcut list can scroll for a grid of `grid_rows`.
+pub fn keys_scroll_max(grid_rows: u16) -> u16 {
+    let visible = wide_keys_visible(grid_rows);
+    keymap_row_count().saturating_sub(visible)
 }
 
-fn render_glass(grid_cols: u16, grid_rows: u16, theme: Theme, page: GlassPage) -> Option<Panel> {
-    let cols = 34u16.min(grid_cols.saturating_sub(1)).max(0);
-    let rows = grid_rows.saturating_sub(1);
-    if cols < 20 || rows < 5 || grid_cols < 21 {
-        return None;
-    }
-    let (list_row, visible, footer) = glass_body(rows);
-    let max_scroll = (GlassControl::ALL.len() as u16).saturating_sub(visible);
-    let scroll = page.scroll.min(max_scroll);
-    let origin_col = grid_cols.saturating_sub(cols);
-    let origin_row = grid_rows.saturating_sub(rows);
-    let mut cells = vec![Cell::blank(theme.fg.pack(), theme.panel.pack()); usize::from(cols) * usize::from(rows)];
-    let mut zones = Vec::new();
+fn render_wide(
+    grid_cols: u16,
+    grid_rows: u16,
+    theme: Theme,
+    req: SettingsRequest<'_>,
+) -> Option<Panel> {
+    let (cols, rows) = wide_modal_dims(grid_cols, grid_rows, req.section, req.mobile.as_ref());
+    let origin_col = grid_cols.saturating_sub(cols) / 2;
+    let origin_row = grid_rows.saturating_sub(rows) / 2;
     let width = usize::from(cols);
     let bg = theme.panel.pack();
+    let fg = theme.fg.pack();
+    let muted = theme.muted.pack();
+    let accent = theme.accent.pack();
+    let bold = crate::cell::BOLD;
+    let dim = crate::cell::DIM;
 
-    paint(&mut cells, width, 0, 1, "[<]", theme.accent.pack(), bg, 0);
-    paint(&mut cells, width, 0, 5, "Glass", theme.fg.pack(), bg, 0);
-    zones.push(Zone { col: 0, end: 8, row: 0, action: PanelHit::GlassBack });
-    paint_info(&mut cells, &mut zones, width, cols, 0, theme);
-    let close_col = cols - 2;
-    put(&mut cells, width, close_col, 0, '×', theme.muted.pack(), bg, 0);
-    zones.push(Zone { col: close_col, end: cols, row: 0, action: PanelHit::Close });
-    paint(&mut cells, width, 1, 1, "For this style", theme.muted.pack(), bg, 0);
-    paint(&mut cells, width, 2, 1, "Restore default", theme.accent.pack(), bg, 0);
-    zones.push(Zone { col: 0, end: cols, row: 2, action: PanelHit::GlassReset });
+    let mut cells = vec![Cell::blank(fg, bg); width * usize::from(rows)];
+    let mut zones = Vec::new();
+    let mut keycaps = Vec::new();
+    let mut buttons = Vec::new();
+    let mut toggles = Vec::new();
+    let mut hover_rows = Vec::new();
+    let mut dividers = Vec::new();
+    let mut v_dividers = Vec::new();
+    let mut status_dot = None;
+    let mut qr_rect = None;
 
-    for slot in 0..visible {
-        let index = usize::from(scroll) + usize::from(slot);
-        let Some(control) = GlassControl::ALL.get(index).copied() else { break };
-        let row = list_row + slot;
-        let value = num(page.tune.get(control, page.light));
-        paint_knob(
-            &mut cells,
-            &mut zones,
-            width,
-            cols,
+    // ── Header (row 0 + divider row 1) ──────────────────────────────────
+    let title = "Settings";
+    let title_col = cols.saturating_sub(title.len() as u16) / 2;
+    paint(&mut cells, width, 0, title_col, title, fg, bg, bold);
+    let close_col = cols.saturating_sub(3);
+    put(&mut cells, width, close_col, 0, '×', muted, bg, 0);
+    zones.push(Zone { col: close_col.saturating_sub(1), end: cols, row: 0, action: PanelHit::Close });
+    dividers.push((0, cols, 1));
+
+    // ── Left Navigation Sidebar (cols 1..17) ────────────────────────────
+    let (body_top, body_bot) = pane_content_rows(rows);
+    for (idx, sec) in SettingsSection::ALL.iter().copied().enumerate() {
+        let row = body_top + 1 + idx as u16;
+        if row >= body_bot {
+            break;
+        }
+        let active = sec == req.section;
+        let label = format!(" {:<14}", sec.label());
+        paint(&mut cells, width, row, 1, &label, if active { fg } else { muted }, bg, if active { bold } else { 0 });
+        let action = PanelHit::Section(sec);
+        zones.push(Zone { col: 1, end: SIDEBAR_DIV_COL - 1, row, action });
+        buttons.push(PanelButton {
+            col: 1,
+            end: SIDEBAR_DIV_COL - 1,
             row,
-            control.label(),
-            &value,
-            PanelHit::GlassNudge(control, -1),
-            PanelHit::GlassNudge(control, 1),
-            theme,
-        );
+            kind: if active { PanelButtonKind::Primary } else { PanelButtonKind::Subtle },
+            action,
+        });
+    }
+    v_dividers.push((SIDEBAR_DIV_COL, body_top, body_bot));
+
+    // ── Right Content Pane ──────────────────────────────────────────────
+    let cx = CONTENT_OFFSET_COL;
+    let cr = cols.saturating_sub(2);
+    let cw = cr.saturating_sub(cx);
+
+    let mut footer_hint = "Esc to close";
+
+    match req.section {
+        SettingsSection::Appearance => {
+            paint(&mut cells, width, body_top, cx, "Appearance", fg, bg, bold);
+
+            // Font selector with rounded pill buttons
+            let font_row = body_top + 1;
+            paint(&mut cells, width, font_row, cx, "Font", muted, bg, 0);
+            let prev_col = cr.saturating_sub(32).max(cx + 6);
+            let next_col = cr.saturating_sub(3);
+            push_modal_btn(&mut cells, &mut zones, &mut buttons, cols, cr, font_row, prev_col, " ‹ ", fg, bg, PanelButtonKind::Secondary, PanelHit::PrevFont);
+            push_modal_btn(&mut cells, &mut zones, &mut buttons, cols, cr, font_row, next_col, " › ", fg, bg, PanelButtonKind::Secondary, PanelHit::NextFont);
+            let name_room = usize::from(next_col.saturating_sub(prev_col + 5));
+            let fitted = fit(req.font_name, name_room);
+            paint(&mut cells, width, font_row, prev_col + 4, &fitted, fg, bg, 0);
+
+            // Font size with rounded pill buttons
+            let size_row = body_top + 2;
+            paint(&mut cells, width, size_row, cx, "Size", muted, bg, 0);
+            push_modal_btn(&mut cells, &mut zones, &mut buttons, cols, cr, size_row, prev_col, " − ", fg, bg, PanelButtonKind::Secondary, PanelHit::Smaller);
+            push_modal_btn(&mut cells, &mut zones, &mut buttons, cols, cr, size_row, next_col, " + ", fg, bg, PanelButtonKind::Secondary, PanelHit::Larger);
+            let size_label = format!("{:.0} px", req.size);
+            let mid = prev_col + 4 + next_col.saturating_sub(prev_col + 4 + size_label.chars().count() as u16) / 2;
+            paint(&mut cells, width, size_row, mid, &size_label, fg, bg, 0);
+
+            dividers.push((cx, cr, body_top + 3));
+
+            // Tab icons segmented pills
+            let icons_row = body_top + 4;
+            paint(&mut cells, width, icons_row, cx, "Tab icons", fg, bg, 0);
+            let mut sx = cr.saturating_sub(17);
+            for (mode, label) in [
+                (TabIconsMode::Agents, " Agents "),
+                (TabIconsMode::Robots, " Robots "),
+            ] {
+                let active = req.tab_icons == mode;
+                let end = push_modal_btn(
+                    &mut cells,
+                    &mut zones,
+                    &mut buttons,
+                    cols,
+                    cr,
+                    icons_row,
+                    sx,
+                    label,
+                    if active { fg } else { muted },
+                    bg,
+                    if active { PanelButtonKind::Primary } else { PanelButtonKind::Secondary },
+                    PanelHit::SetTabIcons(mode),
+                );
+                sx = end + 1;
+            }
+
+            // Restore tabs segmented pills
+            let res_row = body_top + 5;
+            paint(&mut cells, width, res_row, cx, "Restore tabs", fg, bg, 0);
+            let mut rx = cr.saturating_sub(22);
+            for (mode, label) in [
+                (RestoreMode::Off, " Off "),
+                (RestoreMode::Crash, " Crash "),
+                (RestoreMode::Always, " Always "),
+            ] {
+                let active = req.restore == mode;
+                let end = push_modal_btn(
+                    &mut cells,
+                    &mut zones,
+                    &mut buttons,
+                    cols,
+                    cr,
+                    res_row,
+                    rx,
+                    label,
+                    if active { fg } else { muted },
+                    bg,
+                    if active { PanelButtonKind::Primary } else { PanelButtonKind::Secondary },
+                    PanelHit::SetRestore(mode),
+                );
+                rx = end + 1;
+            }
+
+            // Glass mode JetBrains toggle switch
+            let gl_row = body_top + 6;
+            paint(&mut cells, width, gl_row, cx, "Glass mode", fg, bg, 0);
+            push_modal_toggle(&mut zones, &mut toggles, gl_row, cx, cr.saturating_sub(4), cr, req.glass, PanelHit::Glass);
+
+            dividers.push((cx, cr, body_top + 7));
+
+            // Theme 3-column × 2-row grid so all 6 themes fit even in short high-font windows.
+            let theme_hdr = body_top + 8;
+            if theme_hdr < body_bot {
+                paint(&mut cells, width, theme_hdr, cx, "Theme", muted, bg, dim);
+            }
+            let col_w = cw / 3;
+            let pill_w = usize::from(col_w.saturating_sub(1).max(8));
+            for (index, item) in THEMES.iter().enumerate() {
+                let row = body_top + 9 + (index as u16 / 3);
+                if row >= body_bot {
+                    break;
+                }
+                let col_idx = (index as u16) % 3;
+                let tx = cx + col_idx * col_w;
+                let selected = index == req.style;
+                let raw = if selected {
+                    format!(" ✓ {}", item.name)
+                } else {
+                    format!("   {}", item.name)
+                };
+                let label = format!("{:<width$}", fit(&raw, pill_w), width = pill_w);
+                push_modal_btn(
+                    &mut cells,
+                    &mut zones,
+                    &mut buttons,
+                    cols,
+                    cr,
+                    row,
+                    tx,
+                    &label,
+                    if selected { accent } else { fg },
+                    bg,
+                    if selected { PanelButtonKind::Primary } else { PanelButtonKind::Secondary },
+                    PanelHit::Style(index),
+                );
+            }
+        }
+        SettingsSection::GlassLook => {
+            footer_hint = "Scroll ↑↓ · Esc to close";
+            paint(&mut cells, width, body_top, cx, "Glass & Look", fg, bg, bold);
+            let rst_label = " Restore default ";
+            let rst_col = cr.saturating_sub(rst_label.chars().count() as u16);
+            push_modal_btn(&mut cells, &mut zones, &mut buttons, cols, cr, body_top, rst_col, rst_label, accent, bg, PanelButtonKind::Secondary, PanelHit::GlassReset);
+
+            let gl_row = body_top + 1;
+            paint(&mut cells, width, gl_row, cx, "Glass mode", fg, bg, 0);
+            push_modal_toggle(&mut zones, &mut toggles, gl_row, cx, cr.saturating_sub(4), cr, req.glass, PanelHit::Glass);
+
+            dividers.push((cx, cr, body_top + 2));
+
+            let list_top = body_top + 3;
+            let avail = body_bot.saturating_sub(list_top);
+            let count = GlassControl::ALL.len() as u16;
+            let (visible, has_pager) = if count <= avail {
+                (count, false)
+            } else {
+                (avail.saturating_sub(1).max(1), true)
+            };
+            let max_scroll = count.saturating_sub(visible);
+            let scroll = req.glass_page.scroll.min(max_scroll);
+
+            for slot in 0..visible {
+                let index = usize::from(scroll) + usize::from(slot);
+                let Some(control) = GlassControl::ALL.get(index).copied() else { break };
+                let row = list_top + slot;
+                let value = num(req.glass_page.tune.get(control, req.glass_page.light));
+                let minus_col = cr.saturating_sub(15);
+                let val_col = cr.saturating_sub(10);
+                let plus_col = cr.saturating_sub(3);
+                paint(&mut cells, width, row, cx, &fit(control.label(), usize::from(minus_col.saturating_sub(cx + 1))), fg, bg, 0);
+                push_modal_btn(&mut cells, &mut zones, &mut buttons, cols, cr, row, minus_col, " − ", fg, bg, PanelButtonKind::Secondary, PanelHit::GlassNudge(control, -1));
+                paint(&mut cells, width, row, val_col, &value, fg, bg, 0);
+                push_modal_btn(&mut cells, &mut zones, &mut buttons, cols, cr, row, plus_col, " + ", fg, bg, PanelButtonKind::Secondary, PanelHit::GlassNudge(control, 1));
+            }
+
+            if has_pager {
+                let row = body_bot.saturating_sub(1);
+                let up = scroll > 0;
+                let down = scroll < max_scroll;
+                if up {
+                    push_modal_btn(&mut cells, &mut zones, &mut buttons, cols, cr, row, cx, " ↑ ", fg, bg, PanelButtonKind::Secondary, PanelHit::GlassScroll(-(visible as i16)));
+                } else {
+                    paint(&mut cells, width, row, cx, " ↑ ", muted, bg, dim);
+                }
+                if down {
+                    push_modal_btn(&mut cells, &mut zones, &mut buttons, cols, cr, row, cr.saturating_sub(3), " ↓ ", fg, bg, PanelButtonKind::Secondary, PanelHit::GlassScroll(visible as i16));
+                } else {
+                    paint(&mut cells, width, row, cr.saturating_sub(3), " ↓ ", muted, bg, dim);
+                }
+                let place = format!("{}–{} / {}", scroll + 1, scroll + visible, count);
+                let place_col = cx + cw.saturating_sub(place.chars().count() as u16) / 2;
+                paint(&mut cells, width, row, place_col, &place, muted, bg, dim);
+            }
+        }
+        SettingsSection::Keymap => {
+            footer_hint = if req.keymap_capture.is_some() {
+                "Press keys to bind · Backspace clear · Esc cancel"
+            } else {
+                "Click shortcut to edit · Scroll ↑↓ · Esc close"
+            };
+            paint(&mut cells, width, body_top, cx, "Keymap", fg, bg, bold);
+            let has_ov = req.keymap.has_overrides();
+            let rst_label = " Restore defaults ";
+            let rst_col = cr.saturating_sub(rst_label.chars().count() as u16);
+            push_modal_btn(
+                &mut cells,
+                &mut zones,
+                &mut buttons,
+                cols,
+                cr,
+                body_top,
+                rst_col,
+                rst_label,
+                if has_ov { accent } else { muted },
+                bg,
+                if has_ov { PanelButtonKind::Secondary } else { PanelButtonKind::Subtle },
+                PanelHit::KeymapResetAll,
+            );
+
+            let info_row = body_top + 1;
+            let (info_txt, info_fg, info_flags) = if req.keymap_capture.is_some() {
+                (
+                    req.keymap_notice
+                        .unwrap_or("Press shortcut · Backspace clear · Esc cancel"),
+                    accent,
+                    0,
+                )
+            } else if let Some(notice) = req.keymap_notice {
+                (notice, accent, 0)
+            } else {
+                ("Click any shortcut below to edit", muted, dim)
+            };
+            paint(&mut cells, width, info_row, cx, &fit(info_txt, usize::from(cw)), info_fg, bg, info_flags);
+
+            let list_top = body_top + 2;
+            let avail = body_bot.saturating_sub(list_top);
+            let count = keymap_row_count();
+            let (visible, has_pager) = if count <= avail {
+                (count, false)
+            } else {
+                (avail.saturating_sub(1).max(1), true)
+            };
+            let max_scroll = count.saturating_sub(visible);
+            let scroll = req.keys_scroll.min(max_scroll);
+
+            let title_width = KeyAction::ALL
+                .iter()
+                .map(|a| a.label().chars().count())
+                .chain(BUILTIN_KEYS.iter().map(|(_, action)| action.chars().count()))
+                .max()
+                .unwrap_or(0) as u16;
+            let shortcut_col = (cx + title_width + 2).min(cr.saturating_sub(18));
+            let title_room = usize::from(shortcut_col.saturating_sub(cx + 1));
+
+            for slot in 0..visible {
+                let index = usize::from(scroll) + usize::from(slot);
+                let row = list_top + slot;
+                if index < KeyAction::ALL.len() {
+                    let action = KeyAction::ALL[index];
+                    let capturing = req.keymap_capture == Some(action);
+                    let overridden = req.keymap.is_overridden(action);
+                    let label_fg = if capturing { accent } else { fg };
+                    let label_flags = if capturing { bold } else { 0 };
+                    paint(&mut cells, width, row, cx, &fit(action.label(), title_room), label_fg, bg, label_flags);
+
+                    let row_end = if overridden && !capturing {
+                        cr.saturating_sub(4)
+                    } else {
+                        cr
+                    };
+                    if capturing {
+                        push_modal_btn(
+                            &mut cells,
+                            &mut zones,
+                            &mut buttons,
+                            cols,
+                            cr,
+                            row,
+                            shortcut_col,
+                            " Press keys… ",
+                            fg,
+                            bg,
+                            PanelButtonKind::Primary,
+                            PanelHit::KeymapEdit(action),
+                        );
+                        zones.push(Zone { col: cx, end: cr, row, action: PanelHit::KeymapEdit(action) });
+                    } else {
+                        if let Some(label) = req.keymap.keycap_label(action) {
+                            paint_shortcut(&mut cells, &mut keycaps, width, row_end.saturating_add(1), row, shortcut_col, &label, accent, bg);
+                        } else {
+                            paint(&mut cells, width, row, shortcut_col, "Unassigned", muted, bg, dim);
+                        }
+                        zones.push(Zone { col: cx, end: row_end, row, action: PanelHit::KeymapEdit(action) });
+                        hover_rows.push((cx, row_end, row, PanelHit::KeymapEdit(action)));
+                        if overridden {
+                            push_modal_btn(
+                                &mut cells,
+                                &mut zones,
+                                &mut buttons,
+                                cols,
+                                cr,
+                                row,
+                                cr.saturating_sub(3),
+                                " ↺ ",
+                                accent,
+                                bg,
+                                PanelButtonKind::Secondary,
+                                PanelHit::KeymapReset(action),
+                            );
+                        }
+                    }
+                } else if index == KeyAction::ALL.len() {
+                    paint(&mut cells, width, row, cx, "Built-in", muted, bg, dim);
+                } else if let Some((shortcut, action)) = BUILTIN_KEYS.get(index - KeyAction::ALL.len() - 1) {
+                    paint(&mut cells, width, row, cx, &fit(action, title_room), muted, bg, 0);
+                    paint_shortcut(&mut cells, &mut keycaps, width, cr.saturating_add(1), row, shortcut_col, shortcut, muted, bg);
+                }
+            }
+
+            if has_pager {
+                let row = body_bot.saturating_sub(1);
+                let up = scroll > 0;
+                let down = scroll < max_scroll;
+                if up {
+                    push_modal_btn(&mut cells, &mut zones, &mut buttons, cols, cr, row, cx, " ↑ ", fg, bg, PanelButtonKind::Secondary, PanelHit::KeysScroll(-(visible as i16)));
+                } else {
+                    paint(&mut cells, width, row, cx, " ↑ ", muted, bg, dim);
+                }
+                if down {
+                    push_modal_btn(&mut cells, &mut zones, &mut buttons, cols, cr, row, cr.saturating_sub(3), " ↓ ", fg, bg, PanelButtonKind::Secondary, PanelHit::KeysScroll(visible as i16));
+                } else {
+                    paint(&mut cells, width, row, cr.saturating_sub(3), " ↓ ", muted, bg, dim);
+                }
+                let place = format!("{}–{} / {}", scroll + 1, scroll + visible, count);
+                let place_col = cx + cw.saturating_sub(place.chars().count() as u16) / 2;
+                paint(&mut cells, width, row, place_col, &place, muted, bg, dim);
+            }
+        }
+        SettingsSection::MobilePwa => {
+            render_mobile_pane(
+                &mut cells,
+                &mut zones,
+                &mut buttons,
+                &mut dividers,
+                &mut status_dot,
+                &mut qr_rect,
+                cols,
+                cx,
+                cr,
+                body_top,
+                body_bot,
+                theme,
+                req.mobile,
+            );
+        }
     }
 
-    if footer {
-        let row = rows - 1;
-        let up = scroll > 0;
-        let down = scroll < max_scroll;
-        let up_fg = if up { theme.accent.pack() } else { theme.muted.pack() };
-        let down_fg = if down { theme.accent.pack() } else { theme.muted.pack() };
-        paint(&mut cells, width, row, 1, "[↑]", up_fg, bg, 0);
-        paint(&mut cells, width, row, cols - 4, "[↓]", down_fg, bg, 0);
-        let place = format!("{}–{}", scroll + 1, scroll + visible);
-        let place_col = cols.saturating_sub(place.chars().count() as u16) / 2;
-        paint(&mut cells, width, row, place_col, &place, theme.muted.pack(), bg, 0);
-        if up {
-            zones.push(Zone { col: 0, end: 5, row, action: PanelHit::GlassScroll(-(visible as i16)) });
-        }
-        if down {
-            zones.push(Zone { col: cols - 5, end: cols, row, action: PanelHit::GlassScroll(visible as i16) });
-        }
-    }
+    // ── Footer (divider row rows-2 + hint + OK button row rows-1) ───────
+    let foot_div = rows.saturating_sub(2);
+    let foot_row = rows.saturating_sub(1);
+    dividers.push((0, cols, foot_div));
+    paint(&mut cells, width, foot_row, 2, footer_hint, muted, bg, dim);
+    let ok_label = "  OK  ";
+    let ok_col = cols.saturating_sub(ok_label.chars().count() as u16 + 2);
+    push_modal_btn(&mut cells, &mut zones, &mut buttons, cols, cols.saturating_sub(1), foot_row, ok_col, ok_label, fg, bg, PanelButtonKind::Primary, PanelHit::Close);
 
     Some(Panel {
         origin_col,
@@ -1267,215 +1666,152 @@ fn render_glass(grid_cols: u16, grid_rows: u16, theme: Theme, page: GlassPage) -
         cols,
         rows,
         cells,
-        keycaps: Vec::new(),
-        buttons: Vec::new(),
-        dividers: Vec::new(),
-        status_dot: None,
-        qr_rect: None,
+        keycaps,
+        buttons,
+        toggles,
+        hover_rows,
+        dividers,
+        v_dividers,
+        status_dot,
+        qr_rect,
         zones,
     })
 }
 
-fn render_mobile(grid_cols: u16, grid_rows: u16, theme: Theme, page: MobilePage<'_>) -> Option<Panel> {
+#[allow(clippy::too_many_arguments)]
+fn render_mobile_pane(
+    cells: &mut [Cell],
+    zones: &mut Vec<Zone>,
+    buttons: &mut Vec<PanelButton>,
+    dividers: &mut Vec<(u16, u16, u16)>,
+    status_dot: &mut Option<(u16, u16, color::Rgb)>,
+    qr_rect: &mut Option<(u16, u16, u16, u16)>,
+    cols: u16,
+    cx: u16,
+    cr: u16,
+    body_top: u16,
+    body_bot: u16,
+    theme: Theme,
+    mobile: Option<MobilePage<'_>>,
+) {
     use crate::remote::{MobileQrMode, WizardStep};
 
-    let max_cols = grid_cols.saturating_sub(1);
-    let max_rows = grid_rows.saturating_sub(1);
-    if max_cols < 28 || max_rows < 6 {
-        return None;
-    }
+    let width = usize::from(cols);
+    let cw = cr.saturating_sub(cx);
+    let room = usize::from(cw);
     let bg = theme.panel.pack();
     let fg = theme.fg.pack();
     let muted = theme.muted.pack();
     let accent = theme.accent.pack();
+    let bold = crate::cell::BOLD;
     let ok_rgb = color::Rgb::new(0x34, 0xD3, 0x99);
     let warn_rgb = color::Rgb::new(0xF0, 0xA7, 0x7D);
     let ok = ok_rgb.pack();
 
-    let push_btn = |cells: &mut [Cell],
-                    zones: &mut Vec<Zone>,
-                    buttons: &mut Vec<PanelButton>,
-                    stride: u16,
-                    max_col: u16,
-                    row: u16,
-                    col: u16,
-                    label: &str,
-                    text_fg: u32,
-                    kind: PanelButtonKind,
-                    action: PanelHit|
-     -> u16 {
-        let len = label.chars().count() as u16;
-        if col + len > max_col {
-            return col;
+    let Some(page) = mobile else {
+        paint(cells, width, body_top + 1, cx, "Mobile Companion", fg, bg, bold);
+        paint(cells, width, body_top + 3, cx, &fit("Access your CLIs from Android/iOS", room), fg, bg, 0);
+        paint(cells, width, body_top + 4, cx, &fit("with Push alerts over Tailscale.", room), muted, bg, 0);
+        if body_top + 7 < body_bot {
+            dividers.push((cx, cr, body_top + 6));
+            push_modal_btn(cells, zones, buttons, cols, cr, body_top + 7, cx, " Start Setup ", accent, bg, PanelButtonKind::Primary, PanelHit::RemoteStart);
         }
-        paint(cells, usize::from(stride), row, col, label, text_fg, bg, 0);
-        let end = col + len;
-        zones.push(Zone { col, end, row, action });
-        buttons.push(PanelButton { col, end, row, kind, action });
-        end
+        return;
     };
 
-    let paint_header = |cells: &mut [Cell],
-                        zones: &mut Vec<Zone>,
-                        buttons: &mut Vec<PanelButton>,
-                        cols: u16,
-                        title: &str,
-                        badge: Option<&str>| {
-        let width = usize::from(cols);
-        let title_col = if page.show_back {
-            let end = push_btn(
-                cells,
-                zones,
-                buttons,
-                cols,
-                cols.saturating_sub(1),
-                0,
-                1,
-                " < ",
-                accent,
-                PanelButtonKind::Subtle,
-                PanelHit::RemoteBack,
-            );
-            end + 1
-        } else {
-            2
-        };
-        paint(cells, width, 0, title_col, title, fg, bg, 0);
-        let close_col = cols.saturating_sub(3);
+    let paint_pane_title = |cells: &mut [Cell], title: &str, badge: Option<&str>| {
+        paint(cells, width, body_top + 1, cx, title, fg, bg, bold);
         if let Some(b) = badge {
-            let bx = close_col.saturating_sub(b.chars().count() as u16 + 2);
-            paint(cells, width, 0, bx, b, muted, bg, 0);
+            let bx = cr.saturating_sub(b.chars().count() as u16);
+            paint(cells, width, body_top + 1, bx, b, muted, bg, 0);
         }
-        put(cells, width, close_col, 0, '×', muted, bg, 0);
-        zones.push(Zone { col: close_col.saturating_sub(1), end: cols, row: 0, action: PanelHit::Close });
     };
 
-    // Non-QR wizard steps (Off, Checking, 1/3 Tailscale, 2/3 HTTPS / Serve).
     if !matches!(page.step, WizardStep::Ready) {
-        let cols = 44u16.min(max_cols);
-        let width = usize::from(cols);
-        let room = width.saturating_sub(4);
-        let rows = match page.step {
-            WizardStep::Off => 8u16,
-            WizardStep::Checking => 5u16,
-            WizardStep::InstallTailscale => 8u16,
-            WizardStep::ConnectTailscale => 9u16,
-            WizardStep::NeedsOperator { .. } => 10u16,
-            WizardStep::EnableServe { .. } => 11u16,
-            WizardStep::ServeError { .. } => 8u16,
-            WizardStep::Ready => unreachable!(),
-        }
-        .min(max_rows);
-        let origin_col = grid_cols.saturating_sub(cols);
-        let origin_row = 0;
-        let mut cells = vec![Cell::blank(fg, bg); usize::from(cols) * usize::from(rows)];
-        let mut zones = Vec::new();
-        let mut buttons = Vec::new();
-        let mut dividers = Vec::new();
-
         match page.step {
             WizardStep::Off => {
-                paint_header(&mut cells, &mut zones, &mut buttons, cols, "Mobile Companion", None);
-                paint(&mut cells, width, 2, 2, &fit("Access your CLIs from Android/iOS", room), fg, bg, 0);
-                paint(&mut cells, width, 3, 2, &fit("with Push alerts over Tailscale.", room), muted, bg, 0);
-                if rows > 6 {
-                    let lim = cols.saturating_sub(1);
-                    dividers.push(4);
-                    push_btn(&mut cells, &mut zones, &mut buttons, cols, lim, 6, 2, " Start Setup ", accent, PanelButtonKind::Primary, PanelHit::RemoteStart);
+                paint_pane_title(cells, "Mobile Companion", None);
+                paint(cells, width, body_top + 3, cx, &fit("Access your CLIs from Android/iOS", room), fg, bg, 0);
+                paint(cells, width, body_top + 4, cx, &fit("with Push alerts over Tailscale.", room), muted, bg, 0);
+                if body_top + 7 < body_bot {
+                    dividers.push((cx, cr, body_top + 6));
+                    push_modal_btn(cells, zones, buttons, cols, cr, body_top + 7, cx, " Start Setup ", accent, bg, PanelButtonKind::Primary, PanelHit::RemoteStart);
                 }
             }
             WizardStep::Checking => {
-                paint_header(&mut cells, &mut zones, &mut buttons, cols, "Mobile Setup", None);
-                paint(&mut cells, width, 2, 2, &fit("Checking Tailscale...", room), muted, bg, 0);
+                paint_pane_title(cells, "Mobile Setup", None);
+                paint(cells, width, body_top + 3, cx, &fit("Checking Tailscale...", room), muted, bg, 0);
             }
             WizardStep::InstallTailscale => {
-                paint_header(&mut cells, &mut zones, &mut buttons, cols, "Mobile Setup", Some("1/3"));
-                paint(&mut cells, width, 2, 2, &fit("Install Tailscale", room), fg, bg, 0);
-                paint(&mut cells, width, 3, 2, &fit("Private access without open ports.", room), muted, bg, 0);
-                if rows > 6 {
-                    let lim = cols.saturating_sub(1);
-                    dividers.push(4);
-                    let end = push_btn(&mut cells, &mut zones, &mut buttons, cols, lim, 6, 2, " Open tailscale.com ", accent, PanelButtonKind::Primary, PanelHit::RemoteOpenInstall);
-                    push_btn(&mut cells, &mut zones, &mut buttons, cols, lim, 6, end + 1, " Check ", fg, PanelButtonKind::Secondary, PanelHit::RemoteRetryServe);
+                paint_pane_title(cells, "Mobile Setup", Some("1/3"));
+                paint(cells, width, body_top + 3, cx, &fit("Install Tailscale", room), fg, bg, 0);
+                paint(cells, width, body_top + 4, cx, &fit("Private access without open ports.", room), muted, bg, 0);
+                if body_top + 7 < body_bot {
+                    dividers.push((cx, cr, body_top + 6));
+                    let end = push_modal_btn(cells, zones, buttons, cols, cr, body_top + 7, cx, " Open tailscale.com ", accent, bg, PanelButtonKind::Primary, PanelHit::RemoteOpenInstall);
+                    push_modal_btn(cells, zones, buttons, cols, cr, body_top + 7, end + 1, " Check ", fg, bg, PanelButtonKind::Secondary, PanelHit::RemoteRetryServe);
                 }
             }
             WizardStep::ConnectTailscale => {
-                paint_header(&mut cells, &mut zones, &mut buttons, cols, "Mobile Setup", Some("1/3"));
-                paint(&mut cells, width, 2, 2, &fit("Connect Tailscale", room), fg, bg, 0);
-                paint(&mut cells, width, 3, 2, &fit("Run: tailscale up", room), accent, bg, 0);
-                paint(&mut cells, width, 4, 2, &fit("Sign in on desktop and phone.", room), muted, bg, 0);
-                if rows > 7 {
-                    let lim = cols.saturating_sub(1);
-                    dividers.push(5);
-                    push_btn(&mut cells, &mut zones, &mut buttons, cols, lim, 7, 2, " Check again ", accent, PanelButtonKind::Primary, PanelHit::RemoteRetryServe);
+                paint_pane_title(cells, "Mobile Setup", Some("1/3"));
+                paint(cells, width, body_top + 3, cx, &fit("Connect Tailscale", room), fg, bg, 0);
+                paint(cells, width, body_top + 4, cx, &fit("Run: tailscale up", room), accent, bg, 0);
+                paint(cells, width, body_top + 5, cx, &fit("Sign in on desktop and phone.", room), muted, bg, 0);
+                if body_top + 8 < body_bot {
+                    dividers.push((cx, cr, body_top + 7));
+                    push_modal_btn(cells, zones, buttons, cols, cr, body_top + 8, cx, " Check again ", accent, bg, PanelButtonKind::Primary, PanelHit::RemoteRetryServe);
                 }
             }
             WizardStep::NeedsOperator { command } => {
-                paint_header(&mut cells, &mut zones, &mut buttons, cols, "Mobile Setup", Some("2/3"));
-                paint(&mut cells, width, 2, 2, &fit("Allow Tailscale HTTPS", room), fg, bg, 0);
-                paint(&mut cells, width, 3, 2, &fit(command, room), accent, bg, 0);
-                if rows > 8 {
-                    let lim = cols.saturating_sub(1);
-                    dividers.push(4);
-                    let mut ax = 2u16;
+                paint_pane_title(cells, "Mobile Setup", Some("2/3"));
+                paint(cells, width, body_top + 3, cx, &fit("Allow Tailscale HTTPS", room), fg, bg, 0);
+                paint(cells, width, body_top + 4, cx, &fit(command, room), accent, bg, 0);
+                if body_top + 9 < body_bot {
+                    dividers.push((cx, cr, body_top + 6));
+                    let mut ax = cx;
                     if crate::remote::tailscale::supports_pkexec() {
-                        ax = push_btn(&mut cells, &mut zones, &mut buttons, cols, lim, 6, ax, " Authorize ", accent, PanelButtonKind::Primary, PanelHit::RemoteAuthorizeOperator) + 1;
+                        ax = push_modal_btn(cells, zones, buttons, cols, cr, body_top + 7, ax, " Authorize ", accent, bg, PanelButtonKind::Primary, PanelHit::RemoteAuthorizeOperator) + 1;
                     }
                     let copy = if page.copied { " Copied ✓ " } else { " Copy cmd " };
                     let copy_fg = if page.copied { ok } else { fg };
-                    ax = push_btn(&mut cells, &mut zones, &mut buttons, cols, lim, 6, ax, copy, copy_fg, PanelButtonKind::Secondary, PanelHit::RemoteCopyOperator) + 1;
-                    push_btn(&mut cells, &mut zones, &mut buttons, cols, lim, 6, ax, " Check ", fg, PanelButtonKind::Secondary, PanelHit::RemoteRetryServe);
-                    push_btn(&mut cells, &mut zones, &mut buttons, cols, lim, 8, 2, " Skip (HTTP, no Push) ", muted, PanelButtonKind::Subtle, PanelHit::RemoteSkipHttps);
+                    ax = push_modal_btn(cells, zones, buttons, cols, cr, body_top + 7, ax, copy, copy_fg, bg, PanelButtonKind::Secondary, PanelHit::RemoteCopyOperator) + 1;
+                    push_modal_btn(cells, zones, buttons, cols, cr, body_top + 7, ax, " Check ", fg, bg, PanelButtonKind::Secondary, PanelHit::RemoteRetryServe);
+                    push_modal_btn(cells, zones, buttons, cols, cr, body_top + 9, cx, " Skip (HTTP, no Push) ", muted, bg, PanelButtonKind::Subtle, PanelHit::RemoteSkipHttps);
                 }
             }
             WizardStep::EnableServe { .. } => {
-                paint_header(&mut cells, &mut zones, &mut buttons, cols, "Mobile Setup", Some("2/3"));
-                paint(&mut cells, width, 2, 2, &fit("Enable Tailscale HTTPS", room), fg, bg, 0);
-                paint(&mut cells, width, 3, 2, &fit("Required for PWA install & Push.", room), muted, bg, 0);
+                paint_pane_title(cells, "Mobile Setup", Some("2/3"));
+                paint(cells, width, body_top + 3, cx, &fit("Enable Tailscale HTTPS", room), fg, bg, 0);
+                paint(cells, width, body_top + 4, cx, &fit("Required for PWA install & Push.", room), muted, bg, 0);
                 let status_line = if page.polling_enable {
                     "Waiting for approval in browser..."
                 } else {
                     "Approve once, then return here."
                 };
-                paint(&mut cells, width, 4, 2, &fit(status_line, room), muted, bg, 0);
-                if rows > 9 {
-                    let lim = cols.saturating_sub(1);
-                    dividers.push(5);
-                    let end = push_btn(&mut cells, &mut zones, &mut buttons, cols, lim, 7, 2, " Open Tailscale ", accent, PanelButtonKind::Primary, PanelHit::RemoteEnableServe);
-                    push_btn(&mut cells, &mut zones, &mut buttons, cols, lim, 7, end + 1, " Check now ", fg, PanelButtonKind::Secondary, PanelHit::RemoteRetryServe);
-                    push_btn(&mut cells, &mut zones, &mut buttons, cols, lim, 9, 2, " Skip (HTTP, no Push) ", muted, PanelButtonKind::Subtle, PanelHit::RemoteSkipHttps);
+                paint(cells, width, body_top + 5, cx, &fit(status_line, room), muted, bg, 0);
+                if body_top + 10 < body_bot {
+                    dividers.push((cx, cr, body_top + 7));
+                    let end = push_modal_btn(cells, zones, buttons, cols, cr, body_top + 8, cx, " Open Tailscale ", accent, bg, PanelButtonKind::Primary, PanelHit::RemoteEnableServe);
+                    push_modal_btn(cells, zones, buttons, cols, cr, body_top + 8, end + 1, " Check now ", fg, bg, PanelButtonKind::Secondary, PanelHit::RemoteRetryServe);
+                    push_modal_btn(cells, zones, buttons, cols, cr, body_top + 10, cx, " Skip (HTTP, no Push) ", muted, bg, PanelButtonKind::Subtle, PanelHit::RemoteSkipHttps);
                 }
             }
             WizardStep::ServeError { message } => {
-                paint_header(&mut cells, &mut zones, &mut buttons, cols, "Mobile Setup", Some("2/3"));
-                paint(&mut cells, width, 2, 2, &fit("Tailscale HTTPS issue", room), fg, bg, 0);
-                paint(&mut cells, width, 3, 2, &fit(message, room), muted, bg, 0);
-                if rows > 6 {
-                    let lim = cols.saturating_sub(1);
-                    dividers.push(4);
-                    let end = push_btn(&mut cells, &mut zones, &mut buttons, cols, lim, 6, 2, " Retry ", accent, PanelButtonKind::Primary, PanelHit::RemoteRetryServe);
-                    push_btn(&mut cells, &mut zones, &mut buttons, cols, lim, 6, end + 1, " Skip (HTTP) ", muted, PanelButtonKind::Secondary, PanelHit::RemoteSkipHttps);
+                paint_pane_title(cells, "Mobile Setup", Some("2/3"));
+                paint(cells, width, body_top + 3, cx, &fit("Tailscale HTTPS issue", room), fg, bg, 0);
+                paint(cells, width, body_top + 4, cx, &fit(message, room), muted, bg, 0);
+                if body_top + 7 < body_bot {
+                    dividers.push((cx, cr, body_top + 6));
+                    let end = push_modal_btn(cells, zones, buttons, cols, cr, body_top + 7, cx, " Retry ", accent, bg, PanelButtonKind::Primary, PanelHit::RemoteRetryServe);
+                    push_modal_btn(cells, zones, buttons, cols, cr, body_top + 7, end + 1, " Skip (HTTP) ", muted, bg, PanelButtonKind::Secondary, PanelHit::RemoteSkipHttps);
                 }
             }
             WizardStep::Ready => unreachable!(),
         }
-
-        return Some(Panel {
-            origin_col,
-            origin_row,
-            cols,
-            rows,
-            cells,
-            keycaps: Vec::new(),
-            buttons,
-            dividers,
-            status_dot: None,
-            qr_rect: None,
-            zones,
-        });
+        return;
     }
 
-    // Step 3/3: Ready — fixed QR slot across Pair / Android / iOS so switching never resizes the popover.
+    // Step 3/3: Ready
     let qr_w = page.qr.map_or(0, |(w, _, _)| w);
     let qr_h = page.qr.map_or(0, |(_, h, _)| h);
     let slot_w = page.qr_slot.0.max(qr_w).max(35);
@@ -1486,12 +1822,7 @@ fn render_mobile(grid_cols: u16, grid_rows: u16, theme: Theme, page: MobilePage<
     } else {
         page.base_url
     };
-
-    let dot_rgb = if is_https && page.mobile_peers_online > 0 {
-        ok_rgb
-    } else {
-        warn_rgb
-    };
+    let dot_rgb = if is_https && page.mobile_peers_online > 0 { ok_rgb } else { warn_rgb };
     let peer_suffix = if page.mobile_peers_online > 0 {
         "Phone online"
     } else if page.mobile_peers_total > 0 {
@@ -1507,7 +1838,6 @@ fn render_mobile(grid_cols: u16, grid_rows: u16, theme: Theme, page: MobilePage<
     if page.push_subscribers > 0 {
         status_text.push_str(&format!(" · {} push", page.push_subscribers));
     }
-
     let hint_text = match page.qr_mode {
         MobileQrMode::Pair => {
             if page.mobile_peers_online > 0 {
@@ -1520,191 +1850,205 @@ fn render_mobile(grid_cols: u16, grid_rows: u16, theme: Theme, page: MobilePage<
         MobileQrMode::IosStore => "App Store · Install Tailscale",
     };
 
-    let vertical_rows = 11 + slot_h;
-    let fits_vertical = slot_w + 6 <= max_cols && vertical_rows <= max_rows;
-    let info_cols = 38u16;
-    let fits_horizontal = !fits_vertical && info_cols + slot_w + 6 <= max_cols && slot_h + 2 <= max_rows;
+    paint_pane_title(cells, "Mobile Companion", Some("3/3"));
+    let avail_h = body_bot.saturating_sub(body_top);
+    let fits_vert = slot_w + 2 <= cw && 10 + slot_h <= avail_h;
+    let info_w = 27u16;
+    let fits_horiz = !fits_vert && info_w + slot_w + 2 <= cw && slot_h + 2 <= avail_h;
 
-    let mut buttons = Vec::new();
-    let mut dividers = Vec::new();
-    let mut zones = Vec::new();
-    let status_dot;
     let qr_pos;
-    let cols;
-    let rows;
-    let mut cells;
+    if fits_vert {
+        *status_dot = Some((cx, body_top + 2, dot_rgb));
+        paint(cells, width, body_top + 2, cx + 2, &fit(&status_text, room.saturating_sub(2)), if is_https { fg } else { warn_rgb.pack() }, bg, 0);
+        paint(cells, width, body_top + 3, cx + 2, &fit(display_addr, room.saturating_sub(2)), muted, bg, 0);
 
-    if fits_vertical {
-        cols = (slot_w + 8).max(46).min(max_cols);
-        rows = vertical_rows;
-        let width = usize::from(cols);
-        let room = width.saturating_sub(6);
-        cells = vec![Cell::blank(fg, bg); width * usize::from(rows)];
-
-        paint_header(&mut cells, &mut zones, &mut buttons, cols, "Mobile Companion", Some("3/3"));
-        status_dot = Some((2, 1, dot_rgb));
-        paint(&mut cells, width, 1, 4, &fit(&status_text, room), if is_https { fg } else { warn_rgb.pack() }, bg, 0);
-        paint(&mut cells, width, 2, 4, &fit(display_addr, room), muted, bg, 0);
-        dividers.push(3);
-
-        // Segmented QR mode tabs.
-        let lim = cols.saturating_sub(1);
-        let mut qx = 2u16;
-        for (mode, label) in [
-            (MobileQrMode::Pair, "  Pair  "),
-            (MobileQrMode::AndroidStore, " Android "),
-            (MobileQrMode::IosStore, "  iOS  "),
-        ] {
-            let active = page.qr_mode == mode;
-            let end = push_btn(
-                &mut cells,
-                &mut zones,
-                &mut buttons,
-                cols,
-                lim,
-                4,
-                qx,
-                label,
-                if active { fg } else { muted },
-                if active { PanelButtonKind::Primary } else { PanelButtonKind::Subtle },
-                PanelHit::RemoteQrMode(mode),
-            );
-            qx = end + 1;
-        }
-
-        // Centered QR inside fixed slot.
-        qr_pos = if qr_w > 0 && qr_h > 0 {
-            let qx = (cols.saturating_sub(qr_w)) / 2;
-            let qy = 6 + (slot_h.saturating_sub(qr_h)) / 2;
-            Some((qx, qy))
-        } else {
-            None
-        };
-
-        let hint_row = 7 + slot_h;
-        let div_row = 8 + slot_h;
-        let foot_row = 9 + slot_h;
-        paint(&mut cells, width, hint_row, 2, &fit(hint_text, width.saturating_sub(4)), muted, bg, 0);
-        dividers.push(div_row);
-
-        let copy_fg = if page.copied { ok } else { fg };
-        if !is_https {
-            let copy_lbl = if page.copied { " Copied ✓ " } else { " Copy " };
-            let end1 = push_btn(&mut cells, &mut zones, &mut buttons, cols, lim, foot_row, 2, copy_lbl, copy_fg, PanelButtonKind::Secondary, PanelHit::RemoteCopyUrl);
-            let end2 = push_btn(&mut cells, &mut zones, &mut buttons, cols, lim, foot_row, end1 + 1, " Rotate ", fg, PanelButtonKind::Secondary, PanelHit::RemoteRotate);
-            push_btn(&mut cells, &mut zones, &mut buttons, cols, lim, foot_row, end2 + 1, " Enable HTTPS ", accent, PanelButtonKind::Primary, PanelHit::RemoteRetryServe);
-            push_btn(&mut cells, &mut zones, &mut buttons, cols, lim, foot_row, cols.saturating_sub(7), " Off ", muted, PanelButtonKind::Danger, PanelHit::RemoteStop);
-        } else {
-            let copy_lbl = if page.copied { " Copied ✓ " } else { " Copy URL " };
-            let end1 = push_btn(&mut cells, &mut zones, &mut buttons, cols, lim, foot_row, 2, copy_lbl, copy_fg, PanelButtonKind::Secondary, PanelHit::RemoteCopyUrl);
-            let end2 = push_btn(&mut cells, &mut zones, &mut buttons, cols, lim, foot_row, end1 + 1, " Rotate ", fg, PanelButtonKind::Secondary, PanelHit::RemoteRotate);
-            if page.push_subscribers > 0 {
-                push_btn(&mut cells, &mut zones, &mut buttons, cols, lim, foot_row, end2 + 1, " Test ", fg, PanelButtonKind::Secondary, PanelHit::RemoteTestPush);
-            }
-            push_btn(&mut cells, &mut zones, &mut buttons, cols, lim, foot_row, cols.saturating_sub(12), " Turn off ", muted, PanelButtonKind::Danger, PanelHit::RemoteStop);
-        }
-    } else if fits_horizontal {
-        cols = (info_cols + slot_w + 6).min(max_cols);
-        rows = (slot_h + 2).max(12).min(max_rows);
-        let width = usize::from(cols);
-        let room = usize::from(info_cols).saturating_sub(4);
-        let info_lim = info_cols.saturating_sub(1);
-        cells = vec![Cell::blank(fg, bg); width * usize::from(rows)];
-
-        paint_header(&mut cells, &mut zones, &mut buttons, cols, "Mobile Companion", Some("3/3"));
-        status_dot = Some((2, 2, dot_rgb));
-        paint(&mut cells, width, 2, 4, &fit(&status_text, room.saturating_sub(2)), if is_https { fg } else { warn_rgb.pack() }, bg, 0);
-        paint(&mut cells, width, 3, 4, &fit(display_addr, room.saturating_sub(2)), muted, bg, 0);
-
-        // Segmented QR mode tabs inside the left column (stride = full panel `cols`).
-        let mut qx = 2u16;
+        let mut qx = cx;
         for (mode, label) in [
             (MobileQrMode::Pair, " Pair "),
             (MobileQrMode::AndroidStore, " Android "),
             (MobileQrMode::IosStore, " iOS "),
         ] {
             let active = page.qr_mode == mode;
-            let end = push_btn(
-                &mut cells,
-                &mut zones,
-                &mut buttons,
-                cols,
-                info_lim,
-                5,
-                qx,
-                label,
-                if active { fg } else { muted },
-                if active { PanelButtonKind::Primary } else { PanelButtonKind::Subtle },
-                PanelHit::RemoteQrMode(mode),
-            );
+            let end = push_modal_btn(cells, zones, buttons, cols, cr, body_top + 5, qx, label, if active { fg } else { muted }, bg, if active { PanelButtonKind::Primary } else { PanelButtonKind::Subtle }, PanelHit::RemoteQrMode(mode));
             qx = end + 1;
         }
 
-        paint(&mut cells, width, 7, 2, &fit(hint_text, room), muted, bg, 0);
+        qr_pos = if qr_w > 0 && qr_h > 0 {
+            let gx = cx + cw.saturating_sub(qr_w) / 2;
+            let gy = body_top + 6 + slot_h.saturating_sub(qr_h) / 2;
+            Some((gx, gy))
+        } else {
+            None
+        };
 
-        let foot_row = rows.saturating_sub(2).max(9);
-        let copy_lbl = if page.copied { " Copied " } else { " Copy " };
+        let hint_row = (body_top + 6 + slot_h).min(body_bot.saturating_sub(2));
+        paint(cells, width, hint_row, cx, &fit(hint_text, room), muted, bg, 0);
+        let foot_row = (hint_row + 1).min(body_bot.saturating_sub(1));
         let copy_fg = if page.copied { ok } else { fg };
-        let mut ax = 2u16;
-        ax = push_btn(&mut cells, &mut zones, &mut buttons, cols, info_lim, foot_row, ax, copy_lbl, copy_fg, PanelButtonKind::Secondary, PanelHit::RemoteCopyUrl) + 1;
-        ax = push_btn(&mut cells, &mut zones, &mut buttons, cols, info_lim, foot_row, ax, " Rotate ", fg, PanelButtonKind::Secondary, PanelHit::RemoteRotate) + 1;
+        let copy_lbl = if page.copied { " Copied ✓ " } else { " Copy URL " };
+        let end1 = push_modal_btn(cells, zones, buttons, cols, cr, foot_row, cx, copy_lbl, copy_fg, bg, PanelButtonKind::Secondary, PanelHit::RemoteCopyUrl);
+        let end2 = push_modal_btn(cells, zones, buttons, cols, cr, foot_row, end1 + 1, " Rotate ", fg, bg, PanelButtonKind::Secondary, PanelHit::RemoteRotate);
         if page.push_subscribers > 0 {
-            ax = push_btn(&mut cells, &mut zones, &mut buttons, cols, info_lim, foot_row, ax, " Test ", fg, PanelButtonKind::Secondary, PanelHit::RemoteTestPush) + 1;
+            push_modal_btn(cells, zones, buttons, cols, cr, foot_row, end2 + 1, " Test ", fg, bg, PanelButtonKind::Secondary, PanelHit::RemoteTestPush);
         } else if !is_https {
-            ax = push_btn(&mut cells, &mut zones, &mut buttons, cols, info_lim, foot_row, ax, " HTTPS ", accent, PanelButtonKind::Primary, PanelHit::RemoteRetryServe) + 1;
+            push_modal_btn(cells, zones, buttons, cols, cr, foot_row, end2 + 1, " HTTPS ", accent, bg, PanelButtonKind::Primary, PanelHit::RemoteRetryServe);
         }
-        push_btn(&mut cells, &mut zones, &mut buttons, cols, info_lim, foot_row, ax, " Off ", muted, PanelButtonKind::Danger, PanelHit::RemoteStop);
+        push_modal_btn(cells, zones, buttons, cols, cr, foot_row, cr.saturating_sub(6), " Off ", muted, bg, PanelButtonKind::Danger, PanelHit::RemoteStop);
+    } else if fits_horiz {
+        let info_end = cx + info_w;
+        let info_room = usize::from(info_w.saturating_sub(2));
+        *status_dot = Some((cx, body_top + 3, dot_rgb));
+        paint(cells, width, body_top + 3, cx + 2, &fit(&status_text, info_room), if is_https { fg } else { warn_rgb.pack() }, bg, 0);
+        paint(cells, width, body_top + 4, cx + 2, &fit(display_addr, info_room), muted, bg, 0);
+
+        let mut qx = cx;
+        for (mode, label) in [
+            (MobileQrMode::Pair, " Pair "),
+            (MobileQrMode::AndroidStore, " Android "),
+            (MobileQrMode::IosStore, " iOS "),
+        ] {
+            let active = page.qr_mode == mode;
+            let end = push_modal_btn(cells, zones, buttons, cols, info_end, body_top + 6, qx, label, if active { fg } else { muted }, bg, if active { PanelButtonKind::Primary } else { PanelButtonKind::Subtle }, PanelHit::RemoteQrMode(mode));
+            qx = end + 1;
+        }
+        paint(cells, width, body_top + 8, cx, &fit(hint_text, usize::from(info_w)), muted, bg, 0);
+        let foot_row = (body_top + 10).min(body_bot.saturating_sub(1));
+        let copy_lbl = if page.copied { " Copied " } else { " Copy " };
+        let mut ax = cx;
+        ax = push_modal_btn(cells, zones, buttons, cols, info_end, foot_row, ax, copy_lbl, if page.copied { ok } else { fg }, bg, PanelButtonKind::Secondary, PanelHit::RemoteCopyUrl) + 1;
+        ax = push_modal_btn(cells, zones, buttons, cols, info_end, foot_row, ax, " Rotate ", fg, bg, PanelButtonKind::Secondary, PanelHit::RemoteRotate) + 1;
+        push_modal_btn(cells, zones, buttons, cols, info_end, foot_row, ax, " Off ", muted, bg, PanelButtonKind::Danger, PanelHit::RemoteStop);
 
         qr_pos = if qr_w > 0 && qr_h > 0 {
-            let slot_x = info_cols + 2;
-            let qx = slot_x + (slot_w.saturating_sub(qr_w)) / 2;
-            let qy = 1 + (rows.saturating_sub(2).saturating_sub(qr_h)) / 2;
-            Some((qx, qy))
+            let slot_x = info_end + 1;
+            let gx = slot_x + cr.saturating_sub(slot_x).saturating_sub(qr_w) / 2;
+            let gy = body_top + 1 + avail_h.saturating_sub(1).saturating_sub(qr_h) / 2;
+            Some((gx, gy))
         } else {
             None
         };
     } else {
-        cols = 40u16.min(max_cols);
-        let lim = cols.saturating_sub(1);
-        let too_big = qr_w > 0;
-        rows = (10 + u16::from(too_big)).min(max_rows);
-        let width = usize::from(cols);
-        let room = width.saturating_sub(4);
-        cells = vec![Cell::blank(fg, bg); width * usize::from(rows)];
-
-        paint_header(&mut cells, &mut zones, &mut buttons, cols, "Mobile Companion", Some("3/3"));
-        status_dot = Some((2, 1, dot_rgb));
-        paint(&mut cells, width, 1, 4, &fit(&status_text, room.saturating_sub(2)), if is_https { fg } else { warn_rgb.pack() }, bg, 0);
-        paint(&mut cells, width, 2, 4, &fit(display_addr, room.saturating_sub(2)), muted, bg, 0);
-        dividers.push(3);
-        paint(&mut cells, width, 5, 2, &fit(hint_text, room), muted, bg, 0);
-        if too_big && rows > 6 {
-            paint(&mut cells, width, 6, 2, &fit("Enlarge window to display QR", room), muted, bg, 0);
-        }
-        if rows > 8 {
-            dividers.push(rows - 3);
-            let copy_lbl = if page.copied { " Copied " } else { " Copy " };
-            let end1 = push_btn(&mut cells, &mut zones, &mut buttons, cols, lim, rows - 2, 2, copy_lbl, if page.copied { ok } else { fg }, PanelButtonKind::Secondary, PanelHit::RemoteCopyUrl);
-            push_btn(&mut cells, &mut zones, &mut buttons, cols, lim, rows - 2, end1 + 1, " Rotate ", fg, PanelButtonKind::Secondary, PanelHit::RemoteRotate);
-            push_btn(&mut cells, &mut zones, &mut buttons, cols, lim, rows - 2, cols.saturating_sub(7), " Off ", muted, PanelButtonKind::Danger, PanelHit::RemoteStop);
-        }
+        *status_dot = Some((cx, body_top + 3, dot_rgb));
+        paint(cells, width, body_top + 3, cx + 2, &fit(&status_text, room.saturating_sub(2)), if is_https { fg } else { warn_rgb.pack() }, bg, 0);
+        paint(cells, width, body_top + 4, cx + 2, &fit(display_addr, room.saturating_sub(2)), muted, bg, 0);
+        paint(cells, width, body_top + 6, cx, &fit("Enlarge window to display QR", room), muted, bg, 0);
+        let foot_row = (body_top + 8).min(body_bot.saturating_sub(1));
+        let end1 = push_modal_btn(cells, zones, buttons, cols, cr, foot_row, cx, if page.copied { " Copied " } else { " Copy " }, if page.copied { ok } else { fg }, bg, PanelButtonKind::Secondary, PanelHit::RemoteCopyUrl);
+        push_modal_btn(cells, zones, buttons, cols, cr, foot_row, end1 + 1, " Rotate ", fg, bg, PanelButtonKind::Secondary, PanelHit::RemoteRotate);
+        push_modal_btn(cells, zones, buttons, cols, cr, foot_row, cr.saturating_sub(6), " Off ", muted, bg, PanelButtonKind::Danger, PanelHit::RemoteStop);
         qr_pos = None;
     }
 
-    let origin_col = grid_cols.saturating_sub(cols);
-    let origin_row = 0;
-    let width = usize::from(cols);
-    let mut qr_rect = None;
-    if let (Some((qw, qh, chars)), Some((qr_col, qr_row))) = (page.qr, qr_pos) {
+    if let (Some((qw, qh, chars)), Some((gx, gy))) = (page.qr, qr_pos) {
         let qr_fg = color::Rgb::new(0x00, 0x00, 0x00).pack();
         let qr_bg = color::Rgb::new(0xFF, 0xFF, 0xFF).pack();
         for r in 0..qh {
             for c in 0..qw {
                 let ch = chars[usize::from(r) * usize::from(qw) + usize::from(c)];
-                put(&mut cells, width, qr_col + c, qr_row + r, ch, qr_fg, qr_bg, 0);
+                put(cells, width, gx + c, gy + r, ch, qr_fg, qr_bg, 0);
             }
         }
-        qr_rect = Some((qr_col, qr_row, qw, qh));
+        *qr_rect = Some((gx, gy, qw, qh));
+    }
+}
+
+fn render_narrow(
+    grid_cols: u16,
+    grid_rows: u16,
+    theme: Theme,
+    req: SettingsRequest<'_>,
+) -> Option<Panel> {
+    let cols = grid_cols.saturating_sub(2).min(52);
+    let rows = grid_rows.saturating_sub(2).min(20);
+    if cols < 22 || rows < 8 {
+        return None;
+    }
+    let origin_col = grid_cols.saturating_sub(cols) / 2;
+    let origin_row = grid_rows.saturating_sub(rows) / 2;
+    let width = usize::from(cols);
+    let bg = theme.panel.pack();
+    let fg = theme.fg.pack();
+    let muted = theme.muted.pack();
+    let accent = theme.accent.pack();
+    let bold = crate::cell::BOLD;
+    let mut cells = vec![Cell::blank(fg, bg); width * usize::from(rows)];
+    let mut zones = Vec::new();
+    let mut buttons = Vec::new();
+    let mut toggles = Vec::new();
+    let mut dividers = Vec::new();
+
+    paint(&mut cells, width, 0, 1, "Settings", fg, bg, bold);
+    let close_col = cols.saturating_sub(2);
+    put(&mut cells, width, close_col, 0, '×', muted, bg, 0);
+    zones.push(Zone { col: close_col.saturating_sub(1), end: cols, row: 0, action: PanelHit::Close });
+
+    // Compact section selector tabs on row 1
+    let mut tx = 1u16;
+    for sec in SettingsSection::ALL {
+        let lbl = format!(" {} ", sec.short_label());
+        let lw = lbl.chars().count() as u16;
+        if tx + lw >= cols {
+            break;
+        }
+        let active = sec == req.section;
+        push_modal_btn(
+            &mut cells,
+            &mut zones,
+            &mut buttons,
+            cols,
+            cols.saturating_sub(1),
+            1,
+            tx,
+            &lbl,
+            if active { fg } else { muted },
+            bg,
+            if active { PanelButtonKind::Primary } else { PanelButtonKind::Subtle },
+            PanelHit::Section(sec),
+        );
+        tx += lw;
+    }
+    dividers.push((0, cols, 2));
+
+    let row = 3u16;
+    let max_r = cols.saturating_sub(1);
+    match req.section {
+        SettingsSection::Appearance => {
+            paint(&mut cells, width, row, 1, "Font", muted, bg, 0);
+            push_modal_btn(&mut cells, &mut zones, &mut buttons, cols, max_r, row, cols.saturating_sub(9), " ‹ ", fg, bg, PanelButtonKind::Secondary, PanelHit::PrevFont);
+            push_modal_btn(&mut cells, &mut zones, &mut buttons, cols, max_r, row, cols.saturating_sub(5), " › ", fg, bg, PanelButtonKind::Secondary, PanelHit::NextFont);
+            if row + 1 < rows {
+                paint(&mut cells, width, row + 1, 1, &format!("Size {:.0}px", req.size), fg, bg, 0);
+                push_modal_btn(&mut cells, &mut zones, &mut buttons, cols, max_r, row + 1, cols.saturating_sub(9), " − ", fg, bg, PanelButtonKind::Secondary, PanelHit::Smaller);
+                push_modal_btn(&mut cells, &mut zones, &mut buttons, cols, max_r, row + 1, cols.saturating_sub(5), " + ", fg, bg, PanelButtonKind::Secondary, PanelHit::Larger);
+            }
+            if row + 2 < rows {
+                paint(&mut cells, width, row + 2, 1, "Glass", fg, bg, 0);
+                push_modal_toggle(&mut zones, &mut toggles, row + 2, 1, cols.saturating_sub(5), max_r, req.glass, PanelHit::Glass);
+            }
+            if row + 3 < rows {
+                paint(&mut cells, width, row + 3, 1, "Theme", fg, bg, 0);
+                let next_style = (req.style + 1) % THEMES.len();
+                let theme_lbl = format!(" {} › ", color::theme(req.style).name);
+                let tx = max_r.saturating_sub(theme_lbl.chars().count() as u16);
+                push_modal_btn(&mut cells, &mut zones, &mut buttons, cols, max_r, row + 3, tx, &theme_lbl, accent, bg, PanelButtonKind::Secondary, PanelHit::Style(next_style));
+            }
+        }
+        SettingsSection::GlassLook => {
+            paint(&mut cells, width, row, 1, "Glass mode", fg, bg, 0);
+            push_modal_toggle(&mut zones, &mut toggles, row, 1, cols.saturating_sub(5), max_r, req.glass, PanelHit::Glass);
+            if row + 2 < rows {
+                push_modal_btn(&mut cells, &mut zones, &mut buttons, cols, max_r, row + 2, 1, " Restore default ", accent, bg, PanelButtonKind::Secondary, PanelHit::GlassReset);
+            }
+        }
+        SettingsSection::Keymap => {
+            paint(&mut cells, width, row, 1, &fit("Enlarge window to edit keymap", usize::from(cols.saturating_sub(2))), muted, bg, 0);
+            if req.keymap.has_overrides() && row + 2 < rows {
+                push_modal_btn(&mut cells, &mut zones, &mut buttons, cols, max_r, row + 2, 1, " Restore defaults ", accent, bg, PanelButtonKind::Secondary, PanelHit::KeymapResetAll);
+            }
+        }
+        SettingsSection::MobilePwa => {
+            paint(&mut cells, width, row, 1, &fit("Enlarge window for QR pairing", usize::from(cols.saturating_sub(2))), muted, bg, 0);
+        }
     }
 
     Some(Panel {
@@ -1715,111 +2059,14 @@ fn render_mobile(grid_cols: u16, grid_rows: u16, theme: Theme, page: MobilePage<
         cells,
         keycaps: Vec::new(),
         buttons,
+        toggles,
+        hover_rows: Vec::new(),
         dividers,
-        status_dot,
-        qr_rect,
-        zones,
-    })
-}
-
-/// How far the shortcut list can scroll for a grid of `grid_rows`.
-pub fn keys_scroll_max(grid_rows: u16) -> u16 {
-    let (_, visible, _) = keys_body(grid_rows.saturating_sub(1));
-    (KEYS.len() as u16).saturating_sub(visible)
-}
-
-fn keys_body(rows: u16) -> (u16, u16, bool) {
-    let count = KEYS.len() as u16;
-    let room = rows.saturating_sub(1);
-    if room == 0 {
-        return (1, 0, false);
-    }
-    if count <= room {
-        (1, count, false)
-    } else {
-        (1, room.saturating_sub(1).max(1), true)
-    }
-}
-
-fn render_keys(grid_cols: u16, grid_rows: u16, theme: Theme, scroll: u16) -> Option<Panel> {
-    let title_width = KEYS.iter().map(|(_, action)| action.chars().count()).max().unwrap_or(0) as u16;
-    let chord_width = KEYS.iter().map(|(shortcut, _)| chord_span(shortcut)).max().unwrap_or(0);
-    // Title on the left, every shortcut starting on the same column.
-    let shortcut_col = 1 + title_width + 2;
-    let need = shortcut_col + chord_width + 1;
-    let cols = need.min(grid_cols.saturating_sub(1)).max(0);
-    let rows = grid_rows.saturating_sub(1);
-    if cols < 20 || rows < 4 || grid_cols < 21 {
-        return None;
-    }
-    let (list_row, visible, footer) = keys_body(rows);
-    let max_scroll = (KEYS.len() as u16).saturating_sub(visible);
-    let scroll = scroll.min(max_scroll);
-    let origin_col = grid_cols.saturating_sub(cols);
-    let origin_row = grid_rows.saturating_sub(rows);
-    let mut cells = vec![Cell::blank(theme.fg.pack(), theme.panel.pack()); usize::from(cols) * usize::from(rows)];
-    let mut zones = Vec::new();
-    let mut keycaps = Vec::new();
-    let width = usize::from(cols);
-    let bg = theme.panel.pack();
-
-    paint(&mut cells, width, 0, 1, "[<]", theme.accent.pack(), bg, 0);
-    paint(&mut cells, width, 0, 5, "Keys", theme.fg.pack(), bg, 0);
-    zones.push(Zone { col: 0, end: 8, row: 0, action: PanelHit::KeysBack });
-    let close_col = cols - 2;
-    put(&mut cells, width, close_col, 0, '×', theme.muted.pack(), bg, 0);
-    zones.push(Zone { col: close_col, end: cols, row: 0, action: PanelHit::Close });
-
-    for slot in 0..visible {
-        let index = usize::from(scroll) + usize::from(slot);
-        let Some((shortcut, action)) = KEYS.get(index) else { break };
-        let row = list_row + slot;
-        let title_room = usize::from(shortcut_col.saturating_sub(2));
-        paint(&mut cells, width, row, 1, &fit(action, title_room), theme.fg.pack(), bg, 0);
-        paint_shortcut(&mut cells, &mut keycaps, width, cols, row, shortcut_col, shortcut, theme.accent.pack(), bg);
-    }
-
-    if footer {
-        let row = rows - 1;
-        let up = scroll > 0;
-        let down = scroll < max_scroll;
-        let up_fg = if up { theme.accent.pack() } else { theme.muted.pack() };
-        let down_fg = if down { theme.accent.pack() } else { theme.muted.pack() };
-        paint(&mut cells, width, row, 1, "[↑]", up_fg, bg, 0);
-        paint(&mut cells, width, row, cols - 4, "[↓]", down_fg, bg, 0);
-        if up {
-            zones.push(Zone { col: 0, end: 5, row, action: PanelHit::KeysScroll(-(visible as i16)) });
-        }
-        if down {
-            zones.push(Zone { col: cols - 5, end: cols, row, action: PanelHit::KeysScroll(visible as i16) });
-        }
-    }
-
-    Some(Panel {
-        origin_col,
-        origin_row,
-        cols,
-        rows,
-        cells,
-        keycaps,
-        buttons: Vec::new(),
-        dividers: Vec::new(),
+        v_dividers: Vec::new(),
         status_dot: None,
         qr_rect: None,
         zones,
     })
-}
-
-/// Columns a chord occupies, including a blank cell of padding on either side of each key.
-fn chord_span(shortcut: &str) -> u16 {
-    let mut width = 0u16;
-    for (index, token) in shortcut.split('+').enumerate() {
-        if index > 0 {
-            width = width.saturating_add(1);
-        }
-        width = width.saturating_add(token.chars().count() as u16 + 2);
-    }
-    width
 }
 
 /// Draws each `+`-separated token as its own key, starting at `col`.
@@ -1849,35 +2096,6 @@ fn paint_shortcut(
     }
 }
 
-fn paint_info(cells: &mut [Cell], zones: &mut Vec<Zone>, width: usize, cols: u16, row: u16, theme: Theme) {
-    let col = cols.saturating_sub(4);
-    put(cells, width, col, row, 'i', theme.accent.pack(), theme.panel.pack(), 0);
-    zones.push(Zone { col: col.saturating_sub(1), end: col + 1, row, action: PanelHit::Keys });
-}
-
-fn paint_knob(
-    cells: &mut [Cell],
-    zones: &mut Vec<Zone>,
-    width: usize,
-    cols: u16,
-    row: u16,
-    label: &str,
-    value: &str,
-    down: PanelHit,
-    up: PanelHit,
-    theme: Theme,
-) {
-    let bg = theme.panel.pack();
-    paint(cells, width, row, 1, "[-]", theme.accent.pack(), bg, 0);
-    paint(cells, width, row, cols - 4, "[+]", theme.accent.pack(), bg, 0);
-    let value_col = cols.saturating_sub(5 + value.chars().count() as u16);
-    paint(cells, width, row, value_col, value, theme.fg.pack(), bg, 0);
-    let room = usize::from(value_col.saturating_sub(6));
-    paint(cells, width, row, 5, &fit(label, room), theme.fg.pack(), bg, 0);
-    zones.push(Zone { col: 0, end: 5, row, action: down });
-    zones.push(Zone { col: cols.saturating_sub(5), end: cols, row, action: up });
-}
-
 pub fn config_dir() -> PathBuf {
     let base = std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
@@ -1886,7 +2104,7 @@ pub fn config_dir() -> PathBuf {
     base.join("rustty")
 }
 
-fn config_path() -> PathBuf {
+pub(crate) fn config_path() -> PathBuf {
     config_dir().join("ui.conf")
 }
 
@@ -1927,46 +2145,83 @@ fn put_at(cells: &mut [Cell], width: usize, col: usize, row: u16, ch: char, fg: 
 mod tests {
     use super::*;
 
+    fn sample_req<'a>(section: SettingsSection) -> SettingsRequest<'a> {
+        static DEFAULT_MAP: std::sync::OnceLock<Keymap> = std::sync::OnceLock::new();
+        let keymap = DEFAULT_MAP.get_or_init(Keymap::default);
+        SettingsRequest {
+            section,
+            font_name: "JetBrains Mono",
+            size: 15.0,
+            style: 0,
+            glass: true,
+            restore: RestoreMode::Crash,
+            tab_icons: TabIconsMode::Agents,
+            remote: false,
+            glass_page: GlassPage {
+                tune: GlassTune::default(),
+                light: false,
+                scroll: 0,
+            },
+            keys_scroll: 0,
+            keymap,
+            keymap_capture: None,
+            keymap_notice: None,
+            mobile: None,
+        }
+    }
+
+    fn row_str(panel: &Panel, row: u16) -> String {
+        let start = usize::from(row) * usize::from(panel.cols);
+        panel.cells[start..start + usize::from(panel.cols)]
+            .iter()
+            .filter_map(|c| char::from_u32(c.cp))
+            .collect()
+    }
+
     #[test]
-    fn style_row_and_size_buttons_are_hits() {
+    fn settings_modal_is_centered_with_jetbrains_sidebar() {
         let theme = color::theme(0);
-        let panel = render_panel(
-            80,
-            24,
-            theme,
-            "JetBrains Mono",
-            15.0,
-            0,
-            false,
-            true,
-            RestoreMode::Crash,
-            TabIconsMode::Agents,
-            false,
-            None,
-            None,
-            None,
-        )
-        .expect("panel");
-        assert_eq!(panel.hit(panel.origin_col + 1, panel.origin_row + 4), Some(PanelHit::Smaller));
-        assert_eq!(panel.hit(panel.origin_col + panel.cols - 2, panel.origin_row + 4), Some(PanelHit::Larger));
-        assert_eq!(panel.hit(panel.origin_col + 4, panel.origin_row + 4), Some(PanelHit::Smaller));
-        assert_eq!(panel.hit(panel.origin_col + panel.cols - 5, panel.origin_row + 4), Some(PanelHit::Larger));
-        let size_row = &panel.cells[usize::from(panel.cols) * 4..usize::from(panel.cols) * 5];
-        let size_text: String = size_row.iter().filter_map(|cell| char::from_u32(cell.cp)).collect();
-        assert!(size_text.contains("Size: 15 px"), "{size_text}");
-        assert_eq!(panel.hit(panel.origin_col + 2, panel.origin_row + STYLE_LIST), Some(PanelHit::Style(0)));
-        assert_eq!(panel.hit(panel.origin_col + 2, panel.origin_row + GLASS_ROW), Some(PanelHit::Glass));
-        assert_eq!(panel.hit(panel.origin_col + 2, panel.origin_row + LIMITS_ROW), Some(PanelHit::Limits));
-        assert_eq!(panel.hit(panel.origin_col + 2, panel.origin_row + RESTORE_ROW), Some(PanelHit::Restore));
-        assert_eq!(panel.hit(panel.origin_col + 2, panel.origin_row + TAB_ICONS_ROW), Some(PanelHit::TabIcons));
-        assert_eq!(panel.hit(panel.origin_col + 2, panel.origin_row + REMOTE_ROW), Some(PanelHit::Remote));
-        let glass_row = &panel.cells[usize::from(panel.cols) * 6..usize::from(panel.cols) * 7];
-        let glass_text: String = glass_row.iter().filter_map(|cell| char::from_u32(cell.cp)).collect();
-        assert!(glass_text.contains("Glass mode") && glass_text.contains("[off]"), "{glass_text}");
-        assert_eq!(panel.hit(panel.origin_col + panel.cols - 1, panel.origin_row), Some(PanelHit::Close));
-        assert_eq!(panel.hit(panel.origin_col + panel.cols - 4, panel.origin_row), Some(PanelHit::Keys));
-        assert!(panel.contains(panel.origin_col, panel.origin_row));
-        assert!(!panel.contains(0, panel.origin_row) || panel.origin_col == 0);
+        let panel = render_panel(100, 32, theme, sample_req(SettingsSection::Appearance)).expect("panel");
+        let expected_col = (100 - panel.cols) / 2;
+        let expected_row = (32 - panel.rows) / 2;
+        assert_eq!((panel.origin_col, panel.origin_row), (expected_col, expected_row));
+        assert!(!panel.v_dividers.is_empty(), "sidebar vertical divider missing");
+        assert!(panel.dividers.len() >= 2, "header/footer horizontal dividers missing");
+        assert_eq!(SettingsSection::ALL.len(), 4);
+        for (i, sec) in SettingsSection::ALL.iter().copied().enumerate() {
+            assert_eq!(panel.hit(panel.origin_col + 2, panel.origin_row + 3 + i as u16), Some(PanelHit::Section(sec)));
+        }
+        assert_eq!(panel.hit(panel.origin_col + panel.cols - 3, panel.origin_row), Some(PanelHit::Close));
+        assert_eq!(panel.hit(panel.origin_col + panel.cols - 4, panel.origin_row + panel.rows - 1), Some(PanelHit::Close));
+        assert!(row_str(&panel, 0).contains("Settings"));
+        assert!(row_str(&panel, panel.rows - 1).contains("OK"));
+        assert!(row_str(&panel, 4).contains("15 px"));
+        assert_eq!(panel.hit(panel.origin_col + panel.cols - 15, panel.origin_row + 6), Some(PanelHit::SetTabIcons(TabIconsMode::Agents)));
+        assert_eq!(panel.hit(panel.origin_col + panel.cols - 7, panel.origin_row + 6), Some(PanelHit::SetTabIcons(TabIconsMode::Robots)));
+        assert_eq!(panel.hit(panel.origin_col + panel.cols - 21, panel.origin_row + 7), Some(PanelHit::SetRestore(RestoreMode::Off)));
+        assert_eq!(panel.hit(panel.origin_col + panel.cols - 15, panel.origin_row + 7), Some(PanelHit::SetRestore(RestoreMode::Crash)));
+        assert_eq!(panel.hit(panel.origin_col + panel.cols - 7, panel.origin_row + 7), Some(PanelHit::SetRestore(RestoreMode::Always)));
+        assert_eq!(panel.hit(panel.origin_col + 21, panel.origin_row + 8), Some(PanelHit::Glass));
+        assert!(panel.toggles.iter().any(|t| t.action == PanelHit::Glass && t.on));
+        assert_eq!(panel.hit(panel.origin_col + 21, panel.origin_row + 11), Some(PanelHit::Style(0)));
+        assert_eq!(panel.hit(panel.origin_col + 21, panel.origin_row + 12), Some(PanelHit::Style(3)));
+    }
+
+    #[test]
+    fn all_six_themes_visible_in_short_high_font_window() {
+        let theme = color::theme(0);
+        let panel = render_panel(64, 18, theme, sample_req(SettingsSection::Appearance)).expect("panel");
+        let full_text: String = panel.cells.iter().filter_map(|c| char::from_u32(c.cp)).collect();
+        for (idx, item) in THEMES.iter().enumerate() {
+            assert!(full_text.contains(item.name), "theme '{}' missing from short settings modal", item.name);
+            assert!(
+                panel.buttons.iter().any(|b| b.action == PanelHit::Style(idx)),
+                "theme '{}' button missing for index {idx}",
+                item.name
+            );
+        }
+        assert!(panel.toggles.iter().any(|t| t.action == PanelHit::Glass));
+        assert!(!full_text.contains("[ on]") && !full_text.contains("[off]"));
     }
 
     #[test]
@@ -1979,16 +2234,16 @@ mod tests {
             font: 0,
             cwd: None,
             glass: false,
-            limits: true,
             restore: RestoreMode::default(),
             tab_icons: TabIconsMode::default(),
             remote: false,
             remote_port: crate::remote::DEFAULT_PORT,
             limits_cmd: None,
+            keymap: Keymap::default(),
             glass_tune: GlassTune::default(),
         };
         assert_eq!(ui.tab_icons, TabIconsMode::Agents);
-        ui.apply_text("tab_icons=robots\n");
+        ui.apply_text("tab_icons=robots\nlimits=off\n");
         assert_eq!(ui.tab_icons, TabIconsMode::Robots);
         assert_eq!(ui.tab_icons.next(), TabIconsMode::Agents);
         ui.apply_text("tab_icons=agents\n");
@@ -2022,276 +2277,96 @@ mod tests {
     }
 
     #[test]
-    fn look_row_opens_the_glass_controls_for_the_style_on_screen() {
+    fn glass_keymap_and_mobile_sections_render_inside_centered_modal() {
         let theme = color::theme(0);
-        let off = render_panel(80, 24, theme, "JetBrains Mono", 15.0, 0, false, true, RestoreMode::Crash, TabIconsMode::Agents, false, None, None, None).expect("panel");
-        assert_eq!(off.hit(off.origin_col + 2, off.origin_row + GLASS_ROW + 1), None);
-        let on = render_panel(80, 24, theme, "JetBrains Mono", 15.0, 0, true, true, RestoreMode::Crash, TabIconsMode::Robots, true, None, None, None).expect("panel");
-        assert_eq!(on.hit(on.origin_col + 2, on.origin_row + GLASS_ROW + 1), Some(PanelHit::GlassLook));
-        assert_eq!(on.hit(on.origin_col + 2, on.origin_row + REMOTE_ROW + 1), Some(PanelHit::RemotePage));
 
-        let page = GlassPage { tune: GlassTune::default(), light: false, scroll: 0 };
-        let glass = render_panel(80, 24, theme, "JetBrains Mono", 15.0, 0, true, true, RestoreMode::Crash, TabIconsMode::Agents, false, Some(page), None, None).expect("glass");
-        assert_eq!(glass.hit(glass.origin_col + 1, glass.origin_row), Some(PanelHit::GlassBack));
-        assert_eq!(
-            glass.hit(glass.origin_col + 1, glass.origin_row + 2),
-            Some(PanelHit::GlassReset)
-        );
-        let restore = &glass.cells[usize::from(glass.cols) * 2..usize::from(glass.cols) * 3];
-        let restore_text: String = restore.iter().filter_map(|cell| char::from_u32(cell.cp)).collect();
-        assert!(restore_text.contains("Restore default"), "{restore_text}");
-        assert_eq!(
-            glass.hit(glass.origin_col + 1, glass.origin_row + 3),
-            Some(PanelHit::GlassNudge(GlassControl::Opacity, -1))
-        );
-        assert_eq!(
-            glass.hit(glass.origin_col + glass.cols - 2, glass.origin_row + 3),
-            Some(PanelHit::GlassNudge(GlassControl::Opacity, 1))
-        );
-        let row = &glass.cells[usize::from(glass.cols) * 3..usize::from(glass.cols) * 4];
-        let text: String = row.iter().filter_map(|cell| char::from_u32(cell.cp)).collect();
-        assert!(text.contains("Tint") && text.contains("0.78"), "{text}");
-        assert_eq!(
-            glass.hit(glass.origin_col + glass.cols - 2, glass.origin_row + glass.rows - 1),
-            Some(PanelHit::GlassScroll(i16::try_from(glass_body(glass.rows).1).unwrap()))
-        );
+        let glass = render_panel(90, 28, theme, sample_req(SettingsSection::GlassLook)).expect("glass");
+        assert!(row_str(&glass, 2).contains("Glass & Look"));
+        assert!(row_str(&glass, 5).contains("Tint") && row_str(&glass, 5).contains("0.78"));
+        assert_eq!(glass.hit(glass.origin_col + glass.cols - 6, glass.origin_row + 2), Some(PanelHit::GlassReset));
+        assert!(glass.toggles.iter().any(|t| t.action == PanelHit::Glass));
+        assert!(glass_scroll_max(28) > 0);
 
-        let mut tune = GlassTune::default();
-        tune.nudge(GlassControl::Opacity, 1, false);
-        tune.nudge(GlassControl::BodyTop, 1, false);
-        tune.nudge(GlassControl::BodyTop, -1, true);
-        let keys = render_panel(80, 24, theme, "JetBrains Mono", 15.0, 0, false, true, RestoreMode::Crash, TabIconsMode::Agents, false, None, Some(0), None).expect("keys");
-        assert_eq!(keys.hit(keys.origin_col + 1, keys.origin_row), Some(PanelHit::KeysBack));
+        let keys = render_panel(90, 28, theme, sample_req(SettingsSection::Keymap)).expect("keys");
+        assert!(row_str(&keys, 2).contains("Keymap"));
+        assert!(!keys.keycaps.is_empty(), "keymap should draw GPU keycaps");
+        assert!(keys_scroll_max(28) > 0);
+
         use crate::remote::{MobileQrMode, WizardStep};
         let qr = crate::remote::qr::render_qr_halfblocks("https://host.ts.net:8443/#t=abc1234567890123456789").unwrap();
-
-        // Step 0: Off
-        let step0 = render_panel(
-            80, 24, theme, "JetBrains Mono", 15.0, 0, false, true, RestoreMode::Crash, TabIconsMode::Agents, false, None, None,
-            Some(MobilePage {
-                step: &WizardStep::Off,
-                show_back: false,
-                polling_enable: false,
-                qr_mode: MobileQrMode::Pair,
-                mobile_peers_total: 0,
-                mobile_peers_online: 0,
-                mode_label: "Local only",
-                base_url: "http://127.0.0.1:7681",
-                push_subscribers: 0,
-                copied: false,
-                qr: None,
-                qr_slot: (0, 0),
-            }),
-        )
-        .expect("step0");
-        assert_eq!(step0.origin_row, 0, "anchors directly under the top bar");
-        assert_eq!(step0.hit(step0.origin_col + 3, step0.origin_row + 6), Some(PanelHit::RemoteStart));
-
-        // Step 1/3: ConnectTailscale
-        let step1 = render_panel(
-            80, 24, theme, "JetBrains Mono", 15.0, 0, false, true, RestoreMode::Crash, TabIconsMode::Agents, true, None, None,
-            Some(MobilePage {
-                step: &WizardStep::ConnectTailscale,
-                show_back: true,
-                polling_enable: false,
-                qr_mode: MobileQrMode::Pair,
-                mobile_peers_total: 0,
-                mobile_peers_online: 0,
-                mode_label: "Local only",
-                base_url: "http://127.0.0.1:7681",
-                push_subscribers: 0,
-                copied: false,
-                qr: None,
-                qr_slot: (0, 0),
-            }),
-        )
-        .expect("step1");
-        assert_eq!(step1.hit(step1.origin_col + 3, step1.origin_row + 7), Some(PanelHit::RemoteRetryServe));
-        assert!(step1.qr_rect.is_none());
-
-        // Step 2/3: NeedsOperator
-        let step_op = render_panel(
-            80, 24, theme, "JetBrains Mono", 15.0, 0, false, true, RestoreMode::Crash, TabIconsMode::Agents, true, None, None,
-            Some(MobilePage {
-                step: &WizardStep::NeedsOperator { command: "sudo tailscale set --operator=$USER".into() },
-                show_back: false,
-                polling_enable: false,
-                qr_mode: MobileQrMode::Pair,
-                mobile_peers_total: 1,
-                mobile_peers_online: 1,
-                mode_label: "HTTP fallback (no Push)",
-                base_url: "http://100.116.138.93:7681",
-                push_subscribers: 0,
-                copied: false,
-                qr: None,
-                qr_slot: (0, 0),
-            }),
-        )
-        .expect("step_op");
-        if crate::remote::tailscale::supports_pkexec() {
-            assert_eq!(step_op.hit(step_op.origin_col + 3, step_op.origin_row + 6), Some(PanelHit::RemoteAuthorizeOperator));
-            assert_eq!(step_op.hit(step_op.origin_col + 15, step_op.origin_row + 6), Some(PanelHit::RemoteCopyOperator));
-        } else {
-            assert_eq!(step_op.hit(step_op.origin_col + 3, step_op.origin_row + 6), Some(PanelHit::RemoteCopyOperator));
-        }
-        assert_eq!(step_op.hit(step_op.origin_col + 3, step_op.origin_row + 8), Some(PanelHit::RemoteSkipHttps));
-
-        // Step 2/3: EnableServe
-        let step2 = render_panel(
-            80, 24, theme, "JetBrains Mono", 15.0, 0, false, true, RestoreMode::Crash, TabIconsMode::Agents, true, None, None,
-            Some(MobilePage {
-                step: &WizardStep::EnableServe { url: "https://login.tailscale.com/f/serve?node=abc".into() },
-                show_back: true,
-                polling_enable: true,
-                qr_mode: MobileQrMode::Pair,
-                mobile_peers_total: 1,
-                mobile_peers_online: 0,
-                mode_label: "HTTP fallback (no Push)",
-                base_url: "http://100.116.138.93:7681",
-                push_subscribers: 0,
-                copied: false,
-                qr: None,
-                qr_slot: (0, 0),
-            }),
-        )
-        .expect("step2");
-        assert_eq!(step2.hit(step2.origin_col + 3, step2.origin_row + 7), Some(PanelHit::RemoteEnableServe));
-        assert_eq!(step2.hit(step2.origin_col + 3, step2.origin_row + 9), Some(PanelHit::RemoteSkipHttps));
-        assert!(step2.qr_rect.is_none());
-
-        // Step 3/3: Ready (vertical layout on tall window) with fixed QR slot across Pair/Android/iOS.
         let slot = (qr.0.max(37), qr.1.max(20));
-        let mobile = render_panel(
-            80,
-            40,
-            theme,
-            "JetBrains Mono",
-            15.0,
-            0,
-            false,
-            true,
-            RestoreMode::Crash,
-            TabIconsMode::Agents,
-            true,
-            None,
-            None,
-            Some(MobilePage {
-                step: &WizardStep::Ready,
-                show_back: true,
-                polling_enable: false,
-                qr_mode: MobileQrMode::Pair,
-                mobile_peers_total: 1,
-                mobile_peers_online: 0,
-                mode_label: "Tailscale HTTPS",
-                base_url: "https://host.ts.net:8443",
-                push_subscribers: 1,
-                copied: false,
-                qr: Some((qr.0, qr.1, &qr.2)),
-                qr_slot: slot,
-            }),
-        )
-        .expect("mobile");
-        assert_eq!(mobile.origin_row, 0);
-        assert_eq!(mobile.hit(mobile.origin_col + 2, mobile.origin_row), Some(PanelHit::RemoteBack));
-        assert_eq!(mobile.hit(mobile.origin_col + 3, mobile.origin_row + 4), Some(PanelHit::RemoteQrMode(MobileQrMode::Pair)));
-        assert_eq!(mobile.hit(mobile.origin_col + 12, mobile.origin_row + 4), Some(PanelHit::RemoteQrMode(MobileQrMode::AndroidStore)));
-        assert_eq!(mobile.hit(mobile.origin_col + 22, mobile.origin_row + 4), Some(PanelHit::RemoteQrMode(MobileQrMode::IosStore)));
-        let foot = 9 + slot.1;
-        assert_eq!(mobile.hit(mobile.origin_col + 3, mobile.origin_row + foot), Some(PanelHit::RemoteCopyUrl));
-        assert!(mobile.qr_rect.is_some());
-        assert!(!mobile.buttons.is_empty());
-        assert!(!mobile.dividers.is_empty());
-        assert!(mobile.status_dot.is_some());
+        let mut req_mob = sample_req(SettingsSection::MobilePwa);
+        req_mob.remote = true;
+        req_mob.mobile = Some(MobilePage {
+            step: &WizardStep::Ready,
+            show_back: false,
+            polling_enable: false,
+            qr_mode: MobileQrMode::Pair,
+            mobile_peers_total: 1,
+            mobile_peers_online: 1,
+            mode_label: "Tailscale HTTPS",
+            base_url: "https://host.ts.net:8443",
+            push_subscribers: 1,
+            copied: false,
+            qr: Some((qr.0, qr.1, &qr.2)),
+            qr_slot: slot,
+        });
+        let mob = render_panel(100, 40, theme, req_mob).expect("mobile");
+        assert!(mob.qr_rect.is_some());
+        assert!(mob.status_dot.is_some());
+        assert_eq!((mob.origin_col, mob.origin_row), ((100 - mob.cols) / 2, (40 - mob.rows) / 2));
 
-        // Switching to iOS with a slightly smaller QR keeps the exact same outer panel size.
-        let mobile_ios = render_panel(
-            80,
-            40,
-            theme,
-            "JetBrains Mono",
-            15.0,
-            0,
-            false,
-            true,
-            RestoreMode::Crash,
-            TabIconsMode::Agents,
-            true,
-            None,
-            None,
-            Some(MobilePage {
-                step: &WizardStep::Ready,
-                show_back: true,
-                polling_enable: false,
-                qr_mode: MobileQrMode::IosStore,
-                mobile_peers_total: 1,
-                mobile_peers_online: 1,
-                mode_label: "Tailscale HTTPS",
-                base_url: "https://host.ts.net:8443",
-                push_subscribers: 1,
-                copied: false,
-                qr: Some((qr.0.saturating_sub(4), qr.1.saturating_sub(2), &qr.2)),
-                qr_slot: slot,
-            }),
-        )
-        .expect("mobile_ios");
-        assert_eq!((mobile.cols, mobile.rows), (mobile_ios.cols, mobile_ios.rows), "fixed QR slot prevents resize flicker");
+        // Narrow fallback stays centered and switches tabs
+        let narrow = render_panel(44, 14, theme, sample_req(SettingsSection::Appearance)).expect("narrow");
+        assert_eq!((narrow.origin_col, narrow.origin_row), ((44 - narrow.cols) / 2, (14 - narrow.rows) / 2));
+        assert_eq!(narrow.hit(narrow.origin_col + 2, narrow.origin_row + 1), Some(PanelHit::Section(SettingsSection::Appearance)));
+    }
 
-        // Step 3/3: Short window (24 rows) switches to horizontal side-by-side layout and still renders QR.
-        let mobile_short = render_panel(
-            90,
-            24,
-            theme,
-            "JetBrains Mono",
-            15.0,
-            0,
-            false,
-            true,
-            RestoreMode::Crash,
-            TabIconsMode::Agents,
-            true,
-            None,
-            None,
-            Some(MobilePage {
-                step: &WizardStep::Ready,
-                show_back: false,
-                polling_enable: false,
-                qr_mode: MobileQrMode::AndroidStore,
-                mobile_peers_total: 1,
-                mobile_peers_online: 0,
-                mode_label: "HTTP fallback (no Push)",
-                base_url: "http://100.116.138.93:7681",
-                push_subscribers: 0,
-                copied: false,
-                qr: Some((qr.0, qr.1, &qr.2)),
-                qr_slot: (qr.0, qr.1),
-            }),
-        )
-        .expect("mobile_short");
-        assert!(mobile_short.qr_rect.is_some(), "QR should fit side-by-side on 90x24");
-        let row_str = |panel: &Panel, row: u16| -> String {
-            let start = usize::from(row) * usize::from(panel.cols);
-            panel.cells[start..start + usize::from(panel.cols)]
-                .iter()
-                .filter_map(|c| char::from_u32(c.cp))
-                .collect()
+    #[test]
+    fn keymap_section_renders_editable_rows_capture_and_reset_controls() {
+        let theme = color::theme(0);
+        let mut map = Keymap::default();
+        let mut req = sample_req(SettingsSection::Keymap);
+        req.keymap = &map;
+
+        let panel = render_panel(90, 28, theme, req).expect("keymap panel");
+        assert!(row_str(&panel, 2).contains("Keymap"));
+        assert!(row_str(&panel, 3).contains("Click any shortcut"));
+        assert_eq!(panel.hit(panel.origin_col + 21, panel.origin_row + 4), Some(PanelHit::KeymapEdit(KeyAction::NewTab)));
+        assert!(panel.hover_rows.iter().any(|&(_, _, _, hit)| hit == PanelHit::KeymapEdit(KeyAction::NewTab)));
+        assert_eq!(panel.hit(panel.origin_col + panel.cols - 4, panel.origin_row + 2), Some(PanelHit::KeymapResetAll));
+
+        // Capture mode displays prompt
+        req.keymap_capture = Some(KeyAction::NewTab);
+        let cap_panel = render_panel(90, 28, theme, req).expect("capture panel");
+        assert!(row_str(&cap_panel, 4).contains("Press keys…"));
+
+        // Overridden binding shows per-row reset button
+        map.apply_config("new_tab", "Ctrl+Alt+N");
+        let mut req_ov = sample_req(SettingsSection::Keymap);
+        req_ov.keymap = &map;
+        let ov_panel = render_panel(90, 28, theme, req_ov).expect("override panel");
+        assert_eq!(ov_panel.hit(ov_panel.origin_col + ov_panel.cols - 4, ov_panel.origin_row + 4), Some(PanelHit::KeymapReset(KeyAction::NewTab)));
+
+        // Ui::apply_text persists keymap_* overrides including unbound
+        let mut ui = Ui {
+            open: false,
+            size: 15.0,
+            style: 0,
+            fonts: Vec::new(),
+            font: 0,
+            cwd: None,
+            glass: false,
+            restore: RestoreMode::default(),
+            tab_icons: TabIconsMode::default(),
+            remote: false,
+            remote_port: crate::remote::DEFAULT_PORT,
+            limits_cmd: None,
+            keymap: Keymap::default(),
+            glass_tune: GlassTune::default(),
         };
-        let short_tabs = row_str(&mobile_short, 5);
-        assert!(short_tabs.contains("Pair") && short_tabs.contains("Android") && short_tabs.contains("iOS"), "row 5 tabs missing: {short_tabs:?}");
-        assert!(!row_str(&mobile_short, 2).contains("Pair"), "button label leaked onto row 2");
-        let short_foot = row_str(&mobile_short, mobile_short.rows.saturating_sub(2).max(9));
-        assert!(short_foot.contains("Copy"), "footer row missing Copy: {short_foot:?}");
-        let key_row = &keys.cells[usize::from(keys.cols)..usize::from(keys.cols) * 2];
-        let key_text: String = key_row.iter().filter_map(|cell| char::from_u32(cell.cp)).collect();
-        let title_at = key_text.find("new tab").expect("title");
-        let chord_at = key_text.find("Ctrl").expect("chord");
-        assert!(title_at < chord_at, "{key_text}");
-        assert!(!key_text.contains("Ctrl+Shift"), "{key_text}");
-        let caps: Vec<_> = keys.keycaps.iter().copied().filter(|(_, _, row)| *row == 1).collect();
-        assert_eq!(caps, vec![(19, 25, 1), (26, 33, 1), (34, 37, 1)], "{caps:?}");
-        let copy = keys.keycaps.iter().find(|(_, _, row)| *row == 14).expect("copy");
-        assert_eq!(copy.0, 19, "every shortcut starts on the same column");
-        assert!((tune.opacity - 0.79).abs() < 1e-4);
-        assert!((tune.body_top.dark - 0.045).abs() < 1e-4);
-        assert!((tune.body_top.light - 0.21).abs() < 1e-4);
+        ui.apply_text("keymap_new_tab=Ctrl+Alt+N\nkeymap_find=none\n");
+        assert_eq!(ui.keymap.get(KeyAction::NewTab), crate::keymap::KeyChord::parse("Ctrl+Alt+N"));
+        assert_eq!(ui.keymap.get(KeyAction::Find), None);
     }
 }

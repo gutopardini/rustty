@@ -333,9 +333,7 @@ fn render_shot(
         theme,
         false,
         layout,
-        true,
-        true,
-        true,
+        None,
         true,
     );
     gpu.upload_title(atlas, face, &title.cells, theme.bar);
@@ -367,17 +365,26 @@ fn render_shot(
                 cols,
                 rows,
                 theme,
-                "JetBrainsMono Nerd Font",
-                23.0,
-                color::theme_index("ink"),
-                true,
-                true,
-                rustty::session::RestoreMode::Crash,
-                rustty::settings::TabIconsMode::Agents,
-                false,
-                None,
-                None,
-                None,
+                settings::SettingsRequest {
+                    section: settings::SettingsSection::Appearance,
+                    font_name: "JetBrainsMono Nerd Font",
+                    size: 23.0,
+                    style: color::theme_index("ink"),
+                    glass: true,
+                    restore: rustty::session::RestoreMode::Crash,
+                    tab_icons: rustty::settings::TabIconsMode::Agents,
+                    remote: false,
+                    glass_page: settings::GlassPage {
+                        tune: *tune,
+                        light: false,
+                        scroll: 0,
+                    },
+                    keys_scroll: 0,
+                    keymap: &rustty::keymap::Keymap::default(),
+                    keymap_capture: None,
+                    keymap_notice: None,
+                    mobile: None,
+                },
             )
             .expect("settings panel");
             for cell in &mut panel.cells {
@@ -397,7 +404,6 @@ fn render_shot(
             gpu.set_glass_shapes(&shapes, overlay, 1.0, false, tune);
         }
         Overlay::Limits(limits_snap) => {
-            let anchor = Some(title.settings.end.max(title.limits.end));
             let popover = limits::render_popover(
                 cols,
                 rows,
@@ -406,7 +412,7 @@ fn render_shot(
                 agents[active],
                 None,
                 false,
-                anchor,
+                None,
             )
             .expect("limits popover");
             gpu.upload_popover(atlas, face, Some(&popover));
@@ -459,13 +465,11 @@ fn build_bar_shapes(
     theme: Theme,
     settings_lit: bool,
     limits_lit: bool,
-    health: Health,
-    tune: &GlassTune,
+    _health: Health,
+    _tune: &GlassTune,
 ) -> Vec<GlassShape> {
     let cw = cell_w as f32;
     let chrome = chrome_h as f32;
-    let inset = tune.inset.round();
-    let cap_h = (chrome - 2.0 * inset).max(1.0);
     let bottom_pad = 4.0;
     let bar_y = HEIGHT as f32 - chrome;
     let tab_h = (chrome - bottom_pad).max(1.0);
@@ -511,32 +515,25 @@ fn build_bar_shapes(
             );
         }
     }
-    let lim_icon = health_icon(health);
     let buttons = [
-        (&title.limits, Some(lim_icon)),
-        (&title.settings, None),
-        (&title.close, Some(ICON_CLOSE)),
+        (&title.menu, rustty::gpu::ICON_MENU, settings_lit || limits_lit),
+        (&title.close, ICON_CLOSE, false),
     ];
-    for (idx, (range, icon)) in buttons.into_iter().enumerate() {
+    for (range, icon, lit) in buttons {
         if range.is_empty() {
             continue;
         }
         let mark = f32::from(range.start + (range.end - range.start) / 2);
         let center = (mark + 0.5) * cw;
-        let side = (cap_h - tune.button_inset).min(f32::from(range.end - range.start) * cw).max(1.0);
-        let btn = GlassShape::new(center - side * 0.5, (chrome - side) * 0.5, side, side, GLASS_BUTTON);
-        shapes.push(match (idx, icon) {
-            (0, Some(icon)) => {
-                let b = btn.lit(limits_lit).with_icon(icon);
-                match health {
-                    Health::Crit => b.with_tint(Rgb::new(0xF8, 0x5A, 0x62), 0.16),
-                    Health::Warn => b.with_tint(Rgb::new(0xFB, 0x92, 0x3C), 0.12),
-                    Health::Ok => b,
-                }
-            }
-            (_, Some(icon)) => btn.with_icon(icon),
-            (_, None) => btn.lit(settings_lit).with_gear(),
-        });
+        let slot_w = f32::from(range.end - range.start) * cw;
+        let side = (chrome * 0.72).min(slot_w * 0.90).clamp(18.0, 28.0);
+        let radius = 6.0_f32.min(side * 0.30);
+        let btn = GlassShape::new(center - side * 0.5, (chrome - side) * 0.5, side, side, GLASS_LIMITS_ICON)
+            .with_radius(radius)
+            .with_icon(icon)
+            .with_tint(theme.fg, 0.86)
+            .lit(lit);
+        shapes.push(btn);
     }
     shapes
 }

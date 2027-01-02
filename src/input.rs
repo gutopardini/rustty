@@ -39,6 +39,99 @@ pub fn encode(event: &KeyEvent, mods: ModifiersState, app_cursor: bool, rows: u1
     )
 }
 
+/// Encodes terminal input after `keymap.match_event` has already handled customizable actions.
+/// Keeps secondary built-in convenience aliases (`Ctrl+Shift+1–9`, `Ctrl+PageUp/Down`,
+/// `Ctrl+Shift+←/→`, and legacy `Ctrl+Shift+Q` when `CloseTab` is unchanged) without
+/// intercepting rebound or cleared primary shortcuts.
+pub fn encode_pty(
+    event: &KeyEvent,
+    mods: ModifiersState,
+    keymap: &crate::keymap::Keymap,
+    app_cursor: bool,
+    rows: u16,
+) -> Option<Input> {
+    let plain = event.key_without_modifiers();
+    encode_pty_parts(
+        &event.logical_key,
+        event.text.as_deref(),
+        event.text_with_all_modifiers(),
+        &plain,
+        event.state,
+        mods,
+        keymap,
+        app_cursor,
+        rows,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn encode_pty_parts(
+    logical: &Key,
+    text: Option<&str>,
+    text_with_modifiers: Option<&str>,
+    plain: &Key,
+    state: ElementState,
+    mods: ModifiersState,
+    keymap: &crate::keymap::Keymap,
+    app_cursor: bool,
+    rows: u16,
+) -> Option<Input> {
+    if state == ElementState::Released || is_modifier(logical) {
+        return None;
+    }
+    if matches!(logical, Key::Dead(_)) && text.map(|value| value.is_empty()).unwrap_or(true) {
+        return None;
+    }
+    let ctrl = mods.control_key();
+    let alt = mods.alt_key();
+    let shift = mods.shift_key();
+    let _ = rows;
+
+    if ctrl && !alt && !mods.super_key() {
+        match logical {
+            Key::Named(NamedKey::PageUp) => return Some(Input::PrevTab),
+            Key::Named(NamedKey::PageDown) => return Some(Input::NextTab),
+            Key::Named(NamedKey::ArrowRight) if shift => return Some(Input::NextTab),
+            Key::Named(NamedKey::ArrowLeft) if shift => return Some(Input::PrevTab),
+            _ => {}
+        }
+        if shift
+            && let Some(ch) = key_char(plain).or_else(|| key_char(logical))
+        {
+            let lower = ch.to_ascii_lowercase();
+            if ('1'..='9').contains(&lower) {
+                return Some(Input::GotoTab((lower as u8 - b'1') as usize));
+            }
+            if lower == 'q' && !keymap.is_overridden(crate::keymap::KeyAction::CloseTab) {
+                return Some(Input::CloseTab);
+            }
+        }
+    }
+
+    if let Some(bytes) = function_key(logical, ctrl, alt, shift, app_cursor) {
+        return Some(Input::Bytes(bytes));
+    }
+
+    if ctrl {
+        if let Some(bytes) = text_with_modifiers.and_then(control_text) {
+            return Some(Input::Bytes(prefix_alt(bytes, alt)));
+        }
+        if let Some(byte) = key_char(plain).or_else(|| key_char(logical)).and_then(ctrl_byte) {
+            return Some(Input::Bytes(prefix_alt(vec![byte], alt)));
+        }
+    }
+
+    let produced = text
+        .filter(|value| !value.is_empty())
+        .or_else(|| logical.to_text())
+        .or_else(|| plain.to_text());
+    let bytes = produced?.as_bytes().to_vec();
+    if bytes.is_empty() {
+        return None;
+    }
+    Some(Input::Bytes(prefix_alt(bytes, alt)))
+}
+
 pub fn encode_parts(
     logical: &Key,
     text: Option<&str>,
@@ -641,5 +734,35 @@ mod tests {
             Some(Input::Bytes(bytes)) => assert_eq!(bytes, b"\x1bOA"),
             other => panic!("inesperado: {other:?}"),
         }
+    }
+
+    #[test]
+    fn encode_pty_respects_rebound_shortcuts_and_keeps_secondary_aliases() {
+        let mut map = crate::keymap::Keymap::default();
+        map.bind(
+            crate::keymap::KeyAction::Copy,
+            crate::keymap::KeyChord::parse("Ctrl+Alt+C").unwrap(),
+        );
+        let c = Key::Character("c".into());
+        let mods = ModifiersState::CONTROL | ModifiersState::SHIFT;
+        match encode_pty_parts(&c, Some("\u{3}"), Some("\u{3}"), &c, ElementState::Pressed, mods, &map, false, 24) {
+            Some(Input::Bytes(bytes)) => assert_eq!(bytes, vec![0x03]),
+            other => panic!("rebound Ctrl+Shift+C must go to PTY, got {other:?}"),
+        }
+        let one = Key::Character("1".into());
+        assert!(matches!(
+            encode_pty_parts(&one, None, None, &one, ElementState::Pressed, mods, &map, false, 24),
+            Some(Input::GotoTab(0))
+        ));
+        let q = Key::Character("q".into());
+        assert!(matches!(
+            encode_pty_parts(&q, None, None, &q, ElementState::Pressed, mods, &map, false, 24),
+            Some(Input::CloseTab)
+        ));
+        map.set(crate::keymap::KeyAction::CloseTab, None);
+        assert!(matches!(
+            encode_pty_parts(&q, None, None, &q, ElementState::Pressed, mods, &map, false, 24),
+            Some(Input::Bytes(_))
+        ));
     }
 }

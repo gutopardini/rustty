@@ -68,12 +68,12 @@ impl RestoreMode {
         }
     }
 
-    /// Compact badge displayed in the Appearance settings panel.
+    /// Compact label displayed in menus and the Settings panel.
     pub const fn panel_badge(self) -> &'static str {
         match self {
-            Self::Crash => "[crash]",
-            Self::Always => "[auto ]",
-            Self::Off => "[ off ]",
+            Self::Crash => "Crash",
+            Self::Always => "Always",
+            Self::Off => "Off",
         }
     }
 }

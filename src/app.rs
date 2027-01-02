@@ -39,14 +39,16 @@ use crate::gpu::{
     GlassShape, Renderer, GLASS_BAR, GLASS_BLOCK_CARD, GLASS_BUTTON, GLASS_COPY_BUTTON,
     GLASS_DIVIDER, GLASS_DOT, GLASS_KEYCAP, GLASS_LIMITS_ICON, GLASS_SHEET,
     GLASS_TAB_BADGE, GLASS_TAB_HOVER, GLASS_TAB_ROBOT, GLASS_TAB_STATUS, GLASS_TAB_STRIP,
-    GLASS_VOICE_BAR,
+    GLASS_TOGGLE, GLASS_VOICE_BAR,
     GLASS_VOICE_BUTTON,
     GLASS_VOICE_PILL, ICON_CHECK, ICON_CLOSE, ICON_COPY, ICON_LIMITS_CRIT, ICON_LIMITS_OK,
-    ICON_LIMITS_WARN, ICON_MAXIMIZE, ICON_MINIMIZE, ICON_PHONE, ICON_PLUS, ICON_RESTORE,
+    ICON_LIMITS_WARN, ICON_MAXIMIZE, ICON_MENU, ICON_MINIMIZE, ICON_PLUS, ICON_RESTORE,
     ICON_SCROLL_DOWN,
 };
 use crate::input::{self, Input};
+use crate::keymap::{KeyAction, KeyChord};
 use crate::limits::{self, Health as LimitsHealth, Popover, PopoverHit};
+use crate::menu::{self, MainMenuAction, MainMenuState, MenuCategory, MenuContext, RenderedMainMenu};
 #[cfg(target_os = "linux")]
 use crate::notify::Notifier;
 use crate::npu::{Indexer, Scheduler};
@@ -714,9 +716,11 @@ struct App {
     #[cfg(target_os = "macos")]
     macos_caption: String,
     last_title_click: Option<Instant>,
-    settings_hot: bool,
-    limits_hot: bool,
-    mobile_hot: bool,
+    title_hover: Option<TitleHit>,
+    main_menu: Option<MainMenuState>,
+    main_menu_view: Option<RenderedMainMenu>,
+    main_menu_layout: Option<([f32; 4], f32, f32)>,
+    main_menu_dirty: bool,
     limits_open: bool,
     limits_dirty: bool,
     limits_loading: bool,
@@ -768,15 +772,12 @@ struct App {
     ui: Ui,
     /// `ui.conf` as last read, so a calibration shows up without a restart.
     glass_stamp: Option<SystemTime>,
-    /// The glass controls inside the appearance panel, and how far that list is scrolled.
-    glass_page: bool,
+    /// Active section inside the centered JetBrains-style Settings modal.
+    settings_section: settings::SettingsSection,
     glass_scroll: u16,
-    /// The shortcut map, and how far that list is scrolled.
-    keys_page: bool,
     keys_scroll: u16,
-    /// The Mobile PWA pairing/QR wizard inside the popover layer.
-    mobile_page: bool,
-    mobile_from_topbar: bool,
+    keymap_capture: Option<KeyAction>,
+    keymap_notice: Option<String>,
     mobile_qr_mode: remote::MobileQrMode,
     mobile_copied_until: Option<Instant>,
     desktop: TitlebarPrefs,
@@ -1569,11 +1570,9 @@ impl App {
             .map(|tab| (tab.id, tab.session.pty.foreground_group(), tab.session.pty.shell_pid()))
             .collect();
         let mut screen_terms = Vec::new();
-        if self.ui.limits {
-            for (idx, tab) in self.tabs.iter().enumerate() {
-                if idx == active || tab.agent == Some(Agent::Antigravity) {
-                    screen_terms.push(Arc::clone(&tab.session.term));
-                }
+        for (idx, tab) in self.tabs.iter().enumerate() {
+            if idx == active || tab.agent == Some(Agent::Antigravity) {
+                screen_terms.push(Arc::clone(&tab.session.term));
             }
         }
         let _ = tx.try_send(PollJob {
@@ -1737,7 +1736,7 @@ impl App {
             self.limits_fingerprint = fp;
             refresh_limits = true;
         }
-        if refresh_limits && self.ui.limits {
+        if refresh_limits {
             self.refresh_limits(false);
         }
     }
@@ -1954,6 +1953,7 @@ impl App {
                 caption
             };
             let tab = &self.tabs[active];
+            let menu_open = self.main_menu.as_ref().map(|m| m.category);
             #[cfg(target_os = "linux")]
             {
                 self.title_bar = titlebar::render(
@@ -1963,9 +1963,7 @@ impl App {
                     theme,
                     window.is_maximized(),
                     &self.desktop.buttons,
-                    true,
-                    self.ui.limits,
-                    true,
+                    menu_open,
                     self.ui.glass,
                 );
             }
@@ -1975,12 +1973,12 @@ impl App {
                 let inset = ((crate::macos::window_drag::CONTROLS_INSET * window.scale_factor()).ceil() as u32)
                     .div_ceil(cell_w) as u16;
                 self.title_bar = titlebar::render_macos(
-                    &caption, tab.agent, cols, theme, self.ui.limits, true, self.ui.glass, inset,
+                    &caption, tab.agent, cols, theme, menu_open, self.ui.glass, inset,
                 );
                 if let Some(drag) = &self.title_drag {
                     drag.update(macos_title_drag_region(
                         window, scrollbar.top, cell_w, &self.title_bar,
-                        self.confirm_close || self.open_with.is_some() || self.tab_menu.is_some(),
+                        self.confirm_close || self.open_with.is_some() || self.tab_menu.is_some() || self.main_menu.is_some(),
                     ));
                 }
             }
@@ -1997,13 +1995,13 @@ impl App {
                 .panel
                 .as_ref()
                 .map(|p| (p.origin_col, p.origin_row, p.cols, p.rows));
-            let page = self.glass_page.then_some(settings::GlassPage {
+            let glass_page = settings::GlassPage {
                 tune: self.ui.glass_tune,
                 light: is_light(theme),
                 scroll: self.glass_scroll,
-            });
-            let keys = self.keys_page.then_some(self.keys_scroll);
-            let mobile_status = self.mobile_page.then(|| self.remote.status());
+            };
+            let mobile_status = (self.settings_section == settings::SettingsSection::MobilePwa)
+                .then(|| self.remote.status());
             let is_ready = mobile_status
                 .as_ref()
                 .is_some_and(|s| matches!(s.step, remote::WizardStep::Ready));
@@ -2024,7 +2022,7 @@ impl App {
                 .is_some_and(|until| Instant::now() < until);
             let mobile = mobile_status.as_ref().map(|status| settings::MobilePage {
                 step: &status.step,
-                show_back: !self.mobile_from_topbar,
+                show_back: false,
                 polling_enable: status.polling_enable,
                 qr_mode: self.mobile_qr_mode,
                 mobile_peers_total: status.mobile_peers_total,
@@ -2040,19 +2038,24 @@ impl App {
                 self.grid_cols,
                 self.grid_rows,
                 theme,
-                self.ui.font_name(),
-                self.ui.size,
-                self.ui.style,
-                self.ui.glass,
-                self.ui.limits,
-                self.ui.restore,
-                self.ui.tab_icons,
-                self.ui.remote,
-                page,
-                keys,
-                mobile,
+                settings::SettingsRequest {
+                    section: self.settings_section,
+                    font_name: self.ui.font_name(),
+                    size: self.ui.size,
+                    style: self.ui.style,
+                    glass: self.ui.glass,
+                    restore: self.ui.restore,
+                    tab_icons: self.ui.tab_icons,
+                    remote: self.ui.remote,
+                    glass_page,
+                    keys_scroll: self.keys_scroll,
+                    keymap: &self.ui.keymap,
+                    keymap_capture: self.keymap_capture,
+                    keymap_notice: self.keymap_notice.as_deref(),
+                    mobile,
+                },
             );
-            if let Some(panel) = next_panel.as_mut().filter(|_| self.ui.glass) {
+            if let Some(panel) = next_panel.as_mut() {
                 let panel_bg = theme.panel.pack();
                 let term_bg = theme.bg.pack();
                 for cell in &mut panel.cells {
@@ -2140,7 +2143,6 @@ impl App {
             self.open_with_dirty = false;
             self.tab_menu_dirty = false;
             if self.limits_open {
-                let anchor = (!self.title_bar.limits.is_empty()).then_some(self.title_bar.settings.end.max(self.title_bar.limits.end));
                 self.limits_popover = limits::render_popover(
                     self.grid_cols,
                     self.grid_rows,
@@ -2149,13 +2151,57 @@ impl App {
                     self.tabs[active].agent,
                     self.limits_selected,
                     self.limits_loading,
-                    anchor,
+                    None,
                 );
             } else {
                 self.limits_popover = None;
             }
             gpu.upload_popover(&mut self.atlas, &self.face, self.limits_popover.as_ref());
             self.limits_dirty = false;
+        } else if let Some(state) = &self.main_menu {
+            let max_cols = ((size.width / self.face.cell_w().max(1)).saturating_sub(4)).clamp(24, 48) as u16;
+            let menu = state.render(theme, max_cols);
+            let s = scale as f32;
+            let pad_x = (4.0 * s).round();
+            let pad_y = (5.0 * s).round();
+            let anchor_col = self
+                .title_bar
+                .menu_items
+                .iter()
+                .find(|(cat, _)| *cat == state.category)
+                .map(|(_, range)| range.start)
+                .unwrap_or(self.title_bar.menu.start);
+            let card_w = f32::from(menu.cols) * cell.0 + 2.0 * pad_x;
+            let card_h = f32::from(menu.rows) * cell.1 + 2.0 * pad_y;
+            let margin = (6.0 * s).round();
+            let max_x = (size.width as f32 - card_w - margin).max(margin);
+            let ideal_x = f32::from(anchor_col) * cell.0;
+            let card_x = ideal_x.clamp(margin, max_x).round();
+            let card_y = (chrome_h + 4.0 * s).round();
+            let tx = card_x + pad_x;
+            let ty = card_y + pad_y;
+            let rect = [card_x, card_y, card_w, card_h];
+            gpu.upload_floating_cells(&mut self.atlas, &self.face, tx, ty, menu.cols, menu.rows, &menu.cells);
+            if let Some(hl_row) = menu.highlight_row {
+                menu_highlight_rect = Some([
+                    card_x + pad_x,
+                    ty + f32::from(hl_row) * cell.1,
+                    (card_w - 2.0 * pad_x).max(2.0),
+                    cell.1,
+                ]);
+            }
+            self.main_menu_view = Some(menu);
+            self.main_menu_layout = Some((rect, tx, ty));
+            self.main_menu_dirty = false;
+            self.open_with_menu = None;
+            self.open_with_layout = None;
+            self.open_with_dirty = false;
+            self.tab_menu_view = None;
+            self.tab_menu_layout = None;
+            self.tab_menu_dirty = false;
+            self.voice_pill_text_key = None;
+            self.tooltip_uploaded = true;
+            tooltip_card = Some(rect);
         } else if let Some(state) = &self.open_with {
             let max_cols = ((size.width / self.face.cell_w().max(1)).saturating_sub(4)).clamp(30, 48) as u16;
             let menu = ContextMenu::render(state, theme, max_cols);
@@ -2422,6 +2468,7 @@ impl App {
         } else if self.tooltip_uploaded
             || self.open_with_dirty
             || self.tab_menu_dirty
+            || self.main_menu_dirty
             || self.restore_banner_dirty
             || self.search_dirty
         {
@@ -2433,6 +2480,9 @@ impl App {
             self.tab_menu_view = None;
             self.tab_menu_layout = None;
             self.tab_menu_dirty = false;
+            self.main_menu_view = None;
+            self.main_menu_layout = None;
+            self.main_menu_dirty = false;
             self.restore_banner_view = None;
             self.restore_banner_layout = None;
             self.restore_banner_dirty = false;
@@ -2441,7 +2491,6 @@ impl App {
             self.search_dirty = false;
             self.voice_pill_text_key = None;
         }
-        let limits_health = self.limits_snap.health();
         self.scratch_tab_statuses.clear();
         self.scratch_tab_statuses.extend(self.tabs.iter().map(|tab| tab.activity.status()));
         self.scratch_tab_agents.clear();
@@ -2473,41 +2522,34 @@ impl App {
         );
         #[cfg(target_os = "macos")]
         shapes.push(GlassShape::new(0.0, chrome_h - scale as f32, size.width as f32, scale as f32, GLASS_DIVIDER));
-        // Metal's opaque title strip covers shapes in the pass below the glyphs.
-        let glass_title_on_top = cfg!(target_os = "macos") && !gpu.supports_glass();
-        let mobile_tint = if self.remote.is_running() {
-            let st = self.remote.status();
-            if st.mode_label == "Tailscale HTTPS" {
-                Some(crate::color::Rgb::new(0x34, 0xD3, 0x99))
-            } else {
-                Some(crate::color::Rgb::new(0xF0, 0xA7, 0x7D))
+        if let Some(menu) = &self.main_menu {
+            let cw = self.face.cell_w().max(1) as f32;
+            let s = scale as f32;
+            let chrome = scrollbar.top as f32;
+            let pad_y = ((chrome - self.face.cell_h().max(1) as f32) * 0.5 - 3.0 * s).max(3.0 * s);
+            let pill_h = (chrome - 2.0 * pad_y).max(16.0 * s);
+            for &(cat, ref range) in &self.title_bar.menu_items {
+                let is_active = cat == menu.category;
+                let is_hover = self.title_hover == Some(TitleHit::MenuItem(cat));
+                if is_active || is_hover {
+                    let x = f32::from(range.start) * cw;
+                    let w = f32::from(range.end - range.start) * cw;
+                    shapes.push(
+                        GlassShape::new(x, pad_y, w, pill_h, GLASS_TAB_HOVER)
+                            .with_radius((6.0 * s).min(pill_h * 0.5))
+                            .with_lit(if is_active {
+                                if light { 0.12 } else { 0.16 }
+                            } else if light {
+                                0.07
+                            } else {
+                                0.09
+                            }),
+                    );
+                }
             }
-        } else {
-            None
-        };
-        let push_glass_title = |shapes: &mut Vec<GlassShape>| {
-            push_glass_title_shapes(
-                shapes,
-                &self.title_bar,
-                scrollbar.top,
-                self.face.cell_w().max(1),
-                scale,
-                self.settings_hot || (self.ui.open && !self.mobile_from_topbar),
-                self.limits_hot || self.limits_open,
-                self.mobile_hot || (self.ui.open && self.mobile_page),
-                mobile_tint,
-                limits_health,
-                window.is_maximized(),
-                &tune,
-            );
-        };
-        if self.ui.glass && !glass_title_on_top {
-            push_glass_title(shapes);
         }
-        if self.ui.glass
-            && let Some(panel) = &self.panel
-        {
-            // The panel replaces the grid cells it covers, so its sheet goes under the grid.
+        if let Some(panel) = &self.panel {
+            // The panel replaces the grid cells it covers, so its unified modal sheet goes under the grid.
             let pad = (4.0 * scale) as f32;
             let raw_x = origin.0 + f32::from(panel.origin_col) * cell.0 - pad;
             let raw_y = origin.1 + f32::from(panel.origin_row) * cell.1 - pad;
@@ -2521,7 +2563,7 @@ impl App {
             let y = raw_y.clamp(min_y, max_b);
             let w = (raw_r.clamp(x, max_r) - x).max(1.0);
             let h = (raw_b.clamp(y, max_b) - y).max(1.0);
-            shapes.push(modal_card([x, y, w, h], tune.radius, scale, theme, true, tune.dialog));
+            shapes.push(modal_card([x, y, w, h], tune.radius, scale, theme, self.ui.glass, tune.dialog));
         }
         let overlay = shapes.len();
         push_tab_bar_overlay_icons(
@@ -2745,45 +2787,18 @@ impl App {
                     .with_lit(if self.voice_stop_hot { 0.18 } else { 0.08 }),
             );
         }
-        if self.ui.glass && glass_title_on_top {
-            push_glass_title(shapes);
-        } else if !self.ui.glass {
-            // In opaque mode, draw the mobile, AI limits, and settings icons as matched,
-            // centered vector icons on top of the title bar with the same optical size.
-            if !self.title_bar.mobile.is_empty() {
-                shapes.push(opaque_title_icon(
-                    &self.title_bar.mobile,
-                    scrollbar.top,
-                    self.face.cell_w().max(1),
-                    scale,
-                    self.mobile_hot || (self.ui.open && self.mobile_page),
-                    ICON_PHONE,
-                    mobile_tint.map(|c| (c, 1.0)),
-                ));
-            }
-            if !self.title_bar.limits.is_empty() {
-                shapes.push(opaque_title_icon(
-                    &self.title_bar.limits,
-                    scrollbar.top,
-                    self.face.cell_w().max(1),
-                    scale,
-                    self.limits_hot || self.limits_open,
-                    limits_icon(limits_health),
-                    None,
-                ));
-            }
-            if !self.title_bar.settings.is_empty() {
-                shapes.push(opaque_title_icon(
-                    &self.title_bar.settings,
-                    scrollbar.top,
-                    self.face.cell_w().max(1),
-                    scale,
-                    self.settings_hot || self.ui.open,
-                    crate::gpu::ICON_GEAR,
-                    Some((theme.fg, 0.86)),
-                ));
-            }
-        }
+        push_title_shapes(
+            shapes,
+            &self.title_bar,
+            scrollbar.top,
+            self.face.cell_w().max(1),
+            scale,
+            self.title_hover,
+            self.main_menu.is_some(),
+            window.is_maximized(),
+            theme,
+            light,
+        );
         if let Some(dialog) = self.close_dialog.as_ref().filter(|_| self.confirm_close || self.tab_edit.is_some())
         {
             let rect = (dialog.origin_col, dialog.origin_row, dialog.cols, dialog.rows);
@@ -2839,59 +2854,252 @@ impl App {
         color::theme(self.ui.style)
     }
 
-    fn toggle_settings(&mut self) {
+    fn menu_context(&self) -> MenuContext<'_> {
+        let active = if self.tabs.is_empty() { 0 } else { self.active.min(self.tabs.len() - 1) };
+        let active_agent = self.tabs.get(active).and_then(|t| t.agent);
+        let voice_supported = voice::supports_native_voice(active_agent);
+        let voice_active = self.tabs.get(active).is_some_and(|t| {
+            self.voice.as_ref().is_some_and(|v| v.tab_id == t.id)
+                || self.pending_voice_submit.as_ref().is_some_and(|p| p.tab_id == t.id)
+        });
+        let maximized = self.window.as_ref().is_some_and(|w| w.is_maximized());
+        MenuContext {
+            tab_count: self.tabs.len(),
+            active_tab: active,
+            has_closed_tabs: !self.closed_tabs.is_empty(),
+            has_selection: self.selection.is_some(),
+            scrolled_up: self.scrolled_up,
+            maximized,
+            font_name: self.ui.font_name(),
+            font_size: self.ui.size,
+            style_index: self.ui.style,
+            glass: self.ui.glass,
+            limits_health: self.limits_snap.health(),
+            tab_icons: self.ui.tab_icons,
+            restore: self.ui.restore,
+            remote_enabled: self.ui.remote,
+            remote_running: self.remote.is_running(),
+            voice_supported,
+            voice_active,
+            keymap: &self.ui.keymap,
+        }
+    }
+
+    fn open_main_menu(&mut self, category: MenuCategory) {
         self.close_open_with();
         self.close_tab_menu();
-        if self.ui.open && self.mobile_from_topbar {
-            // Switch smoothly from the top-bar Mobile popover into Appearance.
-            self.mobile_page = false;
-            self.mobile_from_topbar = false;
-            self.glass_page = false;
-            self.keys_page = false;
-            self.panel_dirty = true;
+        self.close_limits();
+        self.close_settings();
+        self.tooltip_shown = false;
+        self.tooltip_at = None;
+        let ctx = self.menu_context();
+        self.main_menu = Some(MainMenuState::build(category, &ctx));
+        self.main_menu_dirty = true;
+        self.bar_dirty = true;
+        self.redraw();
+    }
+
+    fn close_main_menu(&mut self) {
+        let cleared_hover = matches!(self.title_hover, Some(TitleHit::MenuItem(_)));
+        if self.main_menu.is_some() || self.main_menu_view.is_some() || cleared_hover {
+            self.main_menu = None;
+            self.main_menu_view = None;
+            self.main_menu_layout = None;
+            if cleared_hover {
+                self.title_hover = None;
+            }
+            self.main_menu_dirty = true;
+            self.bar_dirty = true;
+            if self.restore_banner.is_some() {
+                self.restore_banner_dirty = true;
+            }
+            self.redraw();
+        }
+    }
+
+    fn refresh_main_menu(&mut self) {
+        if let Some(mut menu) = self.main_menu.take() {
+            let ctx = self.menu_context();
+            menu.refresh(&ctx);
+            self.main_menu = Some(menu);
+            self.main_menu_dirty = true;
             self.bar_dirty = true;
             self.redraw();
-            return;
         }
-        self.ui.open = !self.ui.open;
-        if !self.ui.open {
-            self.close_settings();
-            return;
+    }
+
+    fn main_menu_contains(&self, x: f64, y: f64) -> bool {
+        let Some((rect, _, _)) = self.main_menu_layout else {
+            return false;
+        };
+        let (px, py) = (x as f32, y as f32);
+        px >= rect[0] && px <= rect[0] + rect[2] && py >= rect[1] && py <= rect[1] + rect[3]
+    }
+
+    fn main_menu_hit(&self, x: f64, y: f64) -> Option<(usize, MainMenuAction)> {
+        let (rect, _tx, ty) = self.main_menu_layout?;
+        let menu = self.main_menu_view.as_ref()?;
+        let (px, py) = (x as f32, y as f32);
+        if px < rect[0] || px > rect[0] + rect[2] || py < ty {
+            return None;
         }
+        let cell_h = self.face.cell_h().max(1) as f32;
+        let local_row = ((py - ty) / cell_h).floor() as i32;
+        if local_row < 0 || local_row >= i32::from(menu.rows) {
+            return None;
+        }
+        menu.action_for_row(local_row as u16)
+    }
+
+    fn execute_main_menu(&mut self, action: MainMenuAction) {
+        let keep_open = menu::keeps_menu_open(action);
+        if !keep_open {
+            self.close_main_menu();
+        }
+        match action {
+            MainMenuAction::NewTab => {
+                if let Err(err) = self.open_tab() {
+                    tracing::warn!(%err, "new tab");
+                }
+            }
+            MainMenuAction::DuplicateTab => {
+                if !self.tabs.is_empty() {
+                    let idx = self.active.min(self.tabs.len() - 1);
+                    let cwd = self.live_tab_cwd(idx);
+                    if let Err(err) = self.open_tab_at(idx + 1, cwd, None, None, None, None, None) {
+                        tracing::warn!(%err, "duplicate tab did not open");
+                    }
+                }
+            }
+            MainMenuAction::RenameTab => {
+                if !self.tabs.is_empty() {
+                    let idx = self.active.min(self.tabs.len() - 1);
+                    self.start_label_edit(idx);
+                }
+            }
+            MainMenuAction::ReopenClosedTab => self.reopen_closed_tab(),
+            MainMenuAction::CloseTab => {
+                if !self.tabs.is_empty() {
+                    let idx = self.active.min(self.tabs.len() - 1);
+                    self.close_tab(idx);
+                }
+            }
+            MainMenuAction::CloseOtherTabs => {
+                if self.tabs.len() > 1 {
+                    let keep = self.active.min(self.tabs.len() - 1);
+                    for i in (0..self.tabs.len()).rev() {
+                        if i != keep {
+                            self.close_tab(i);
+                        }
+                    }
+                }
+            }
+            MainMenuAction::CloseTabsToRight => {
+                if !self.tabs.is_empty() {
+                    let anchor = self.active.min(self.tabs.len() - 1);
+                    for i in (anchor + 1..self.tabs.len()).rev() {
+                        self.close_tab(i);
+                    }
+                }
+            }
+            MainMenuAction::OpenSettings => self.open_settings_section(settings::SettingsSection::Appearance),
+            MainMenuAction::CycleRestore => self.cycle_restore_mode(),
+            MainMenuAction::Exit => {
+                if self.tabs.len() > 1 {
+                    self.ask_close();
+                } else {
+                    self.exit_confirmed = true;
+                }
+            }
+            MainMenuAction::Copy => self.copy_selection(),
+            MainMenuAction::Paste => self.paste(false),
+            MainMenuAction::Find => self.open_search(),
+            MainMenuAction::JumpToBottom => self.scroll_to_bottom(),
+            MainMenuAction::ClearSelection => self.clear_selection(),
+            MainMenuAction::FontLarger => self.apply_size(1.0),
+            MainMenuAction::FontSmaller => self.apply_size(-1.0),
+            MainMenuAction::NextFont => self.apply_font(1),
+            MainMenuAction::ToggleGlass => self.toggle_glass(),
+            MainMenuAction::OpenGlassLook => self.open_settings_section(settings::SettingsSection::GlassLook),
+            MainMenuAction::ToggleTabIcons => self.toggle_tab_icons(),
+            MainMenuAction::SelectTheme(idx) => self.apply_style(idx),
+            MainMenuAction::ToggleMaximize => {
+                if let Some(window) = self.window.clone() {
+                    window.set_maximized(!window.is_maximized());
+                    self.bar_dirty = true;
+                    self.redraw();
+                }
+            }
+            MainMenuAction::OpenLimits => {
+                if !self.limits_open {
+                    self.toggle_limits();
+                }
+            }
+            MainMenuAction::OpenMobile => self.open_settings_section(settings::SettingsSection::MobilePwa),
+            MainMenuAction::ToggleRemote => self.toggle_remote(),
+            MainMenuAction::ToggleVoice => self.toggle_voice(),
+            MainMenuAction::OpenShortcuts => self.open_settings_section(settings::SettingsSection::Keymap),
+            MainMenuAction::OpenConfigFile => {
+                let path = settings::config_path();
+                if let Some(dir) = path.parent() {
+                    let _ = std::fs::create_dir_all(dir);
+                }
+                if !path.exists() {
+                    self.ui.save();
+                }
+                self.open_target(&path.display().to_string());
+            }
+        }
+        if keep_open {
+            self.refresh_main_menu();
+        }
+    }
+
+    fn open_settings_section(&mut self, section: settings::SettingsSection) {
+        self.close_main_menu();
+        self.close_open_with();
+        self.close_tab_menu();
         self.close_limits();
+        self.ui.open = true;
+        self.settings_section = section;
+        self.keymap_capture = None;
+        self.keymap_notice = None;
+        match section {
+            settings::SettingsSection::GlassLook => self.glass_scroll = 0,
+            settings::SettingsSection::Keymap => self.keys_scroll = 0,
+            settings::SettingsSection::MobilePwa => {
+                self.mobile_qr_mode = remote::MobileQrMode::Pair;
+                self.available_agents = limits::installed_agents();
+                self.sync_remote_state();
+                self.remote.refresh_peers();
+            }
+            _ => {}
+        }
         self.panel_dirty = true;
         self.bar_dirty = true;
         self.redraw();
+    }
+
+    fn toggle_settings(&mut self) {
+        if self.ui.open && self.settings_section == settings::SettingsSection::Appearance {
+            self.close_settings();
+        } else {
+            self.open_settings_section(settings::SettingsSection::Appearance);
+        }
     }
 
     fn toggle_mobile(&mut self) {
-        self.close_open_with();
-        self.close_tab_menu();
-        if self.ui.open && self.mobile_page && self.mobile_from_topbar {
+        if self.ui.open && self.settings_section == settings::SettingsSection::MobilePwa {
             self.close_settings();
-            return;
+        } else {
+            self.open_settings_section(settings::SettingsSection::MobilePwa);
         }
-        self.close_limits();
-        self.ui.open = true;
-        self.glass_page = false;
-        self.keys_page = false;
-        self.mobile_page = true;
-        self.mobile_from_topbar = true;
-        self.mobile_qr_mode = remote::MobileQrMode::Pair;
-        self.available_agents = limits::installed_agents();
-        self.sync_remote_state();
-        self.remote.refresh_peers();
-        self.panel_dirty = true;
-        self.bar_dirty = true;
-        self.redraw();
     }
 
     fn toggle_limits(&mut self) {
+        self.close_main_menu();
         self.close_open_with();
         self.close_tab_menu();
-        if !self.ui.limits {
-            return;
-        }
         if self.limits_open {
             self.close_limits();
             return;
@@ -2923,6 +3131,7 @@ impl App {
         if self.ui.open || self.confirm_close || self.limits_open || self.tab_edit.is_some() {
             return false;
         }
+        self.close_main_menu();
         if self.tabs.is_empty() {
             return false;
         }
@@ -3056,6 +3265,7 @@ impl App {
         if self.ui.open || self.confirm_close || self.limits_open || self.tab_edit.is_some() {
             return false;
         }
+        self.close_main_menu();
         let Some((x, y)) = self.cursor else {
             return false;
         };
@@ -3240,19 +3450,6 @@ impl App {
             .ok();
     }
 
-    fn toggle_limits_addon(&mut self) {
-        self.ui.limits = !self.ui.limits;
-        if !self.ui.limits {
-            self.close_limits();
-        } else {
-            self.refresh_limits(false);
-        }
-        self.bar_dirty = true;
-        self.panel_dirty = true;
-        self.ui.save();
-        self.redraw();
-    }
-
     fn toggle_remote(&mut self) {
         self.ui.remote = !self.ui.remote;
         if self.ui.remote {
@@ -3261,11 +3458,9 @@ impl App {
                 self.ui.remote = false;
             } else {
                 self.sync_remote_state();
-                // Jump straight into the guided setup wizard when enabled.
-                self.mobile_page = true;
+                self.settings_section = settings::SettingsSection::MobilePwa;
             }
         } else {
-            self.mobile_page = false;
             self.remote.stop();
         }
         self.panel_dirty = true;
@@ -3308,7 +3503,7 @@ impl App {
                 }
             }
             RemoteCommand::StatusChanged => {
-                if self.mobile_page {
+                if self.ui.open && self.settings_section == settings::SettingsSection::MobilePwa {
                     self.panel_dirty = true;
                     self.redraw();
                 }
@@ -3316,8 +3511,11 @@ impl App {
         }
     }
 
-    fn cycle_restore_mode(&mut self) {
-        self.ui.restore = self.ui.restore.next();
+    fn set_restore_mode(&mut self, mode: RestoreMode) {
+        if self.ui.restore == mode {
+            return;
+        }
+        self.ui.restore = mode;
         if self.ui.restore == RestoreMode::Off {
             self.session_store.remove_own_session();
             self.session_dirty_since = None;
@@ -3329,13 +3527,24 @@ impl App {
         self.redraw();
     }
 
-    fn toggle_tab_icons(&mut self) {
-        self.ui.tab_icons = self.ui.tab_icons.next();
+    fn cycle_restore_mode(&mut self) {
+        self.set_restore_mode(self.ui.restore.next());
+    }
+
+    fn set_tab_icons(&mut self, mode: settings::TabIconsMode) {
+        if self.ui.tab_icons == mode {
+            return;
+        }
+        self.ui.tab_icons = mode;
         self.ui.save();
         self.bar_dirty = true;
         self.panel_dirty = true;
         self.status_anim_dirty = true;
         self.redraw();
+    }
+
+    fn toggle_tab_icons(&mut self) {
+        self.set_tab_icons(self.ui.tab_icons.next());
     }
 
     fn ask_close(&mut self) {
@@ -3364,10 +3573,9 @@ impl App {
             return;
         }
         self.ui.open = false;
-        self.glass_page = false;
-        self.keys_page = false;
-        self.mobile_page = false;
-        self.mobile_from_topbar = false;
+        self.settings_section = settings::SettingsSection::Appearance;
+        self.keymap_capture = None;
+        self.keymap_notice = None;
         self.mobile_qr_mode = remote::MobileQrMode::Pair;
         self.panel = None;
         self.panel_hover = None;
@@ -3503,14 +3711,33 @@ impl App {
     fn on_panel(&mut self, hit: PanelHit) {
         match hit {
             PanelHit::Close => self.close_settings(),
+            PanelHit::Section(sec) => {
+                self.settings_section = sec;
+                self.keymap_capture = None;
+                self.keymap_notice = None;
+                match sec {
+                    settings::SettingsSection::GlassLook => self.glass_scroll = 0,
+                    settings::SettingsSection::Keymap => self.keys_scroll = 0,
+                    settings::SettingsSection::MobilePwa => {
+                        self.mobile_qr_mode = remote::MobileQrMode::Pair;
+                        self.available_agents = limits::installed_agents();
+                        self.sync_remote_state();
+                        self.remote.refresh_peers();
+                    }
+                    _ => {}
+                }
+                self.panel_dirty = true;
+                self.redraw();
+            }
             PanelHit::Smaller => self.apply_size(-1.0),
             PanelHit::Larger => self.apply_size(1.0),
             PanelHit::PrevFont => self.apply_font(-1),
             PanelHit::NextFont => self.apply_font(1),
             PanelHit::Glass => self.toggle_glass(),
-            PanelHit::Limits => self.toggle_limits_addon(),
             PanelHit::Restore => self.cycle_restore_mode(),
+            PanelHit::SetRestore(mode) => self.set_restore_mode(mode),
             PanelHit::TabIcons => self.toggle_tab_icons(),
+            PanelHit::SetTabIcons(mode) => self.set_tab_icons(mode),
             PanelHit::Remote => self.toggle_remote(),
             PanelHit::RemotePage => {
                 if !self.remote.is_running() {
@@ -3520,14 +3747,14 @@ impl App {
                         self.sync_remote_state();
                     }
                 }
-                self.mobile_page = true;
+                self.settings_section = settings::SettingsSection::MobilePwa;
                 self.mobile_qr_mode = remote::MobileQrMode::Pair;
                 self.remote.refresh_peers();
                 self.panel_dirty = true;
                 self.redraw();
             }
             PanelHit::RemoteBack => {
-                self.mobile_page = false;
+                self.settings_section = settings::SettingsSection::Appearance;
                 self.panel_dirty = true;
                 self.redraw();
             }
@@ -3612,30 +3839,61 @@ impl App {
             }
             PanelHit::Style(index) => self.apply_style(index),
             PanelHit::GlassLook => {
-                self.glass_page = true;
+                self.settings_section = settings::SettingsSection::GlassLook;
                 self.glass_scroll = 0;
                 self.panel_dirty = true;
                 self.redraw();
             }
             PanelHit::GlassBack => {
-                self.glass_page = false;
+                self.settings_section = settings::SettingsSection::Appearance;
                 self.panel_dirty = true;
                 self.redraw();
             }
             PanelHit::GlassNudge(control, dir) => self.nudge_glass(control, i32::from(dir)),
             PanelHit::GlassScroll(delta) => self.scroll_glass(delta),
             PanelHit::Keys => {
-                self.keys_page = true;
+                self.settings_section = settings::SettingsSection::Keymap;
                 self.keys_scroll = 0;
                 self.panel_dirty = true;
                 self.redraw();
             }
             PanelHit::KeysBack => {
-                self.keys_page = false;
+                self.settings_section = settings::SettingsSection::Appearance;
                 self.panel_dirty = true;
                 self.redraw();
             }
             PanelHit::KeysScroll(delta) => self.scroll_keys(delta),
+            PanelHit::KeymapEdit(action) => {
+                if self.keymap_capture == Some(action) {
+                    self.keymap_capture = None;
+                    self.keymap_notice = None;
+                } else {
+                    self.keymap_capture = Some(action);
+                    self.keymap_notice = None;
+                }
+                self.panel_dirty = true;
+                self.redraw();
+            }
+            PanelHit::KeymapReset(action) => {
+                self.ui.keymap.reset(action);
+                self.ui.save();
+                if self.keymap_capture == Some(action) {
+                    self.keymap_capture = None;
+                }
+                self.keymap_notice = Some(format!("Reset {} to default", action.label()));
+                self.panel_dirty = true;
+                self.main_menu_dirty = true;
+                self.redraw();
+            }
+            PanelHit::KeymapResetAll => {
+                self.ui.keymap.reset_all();
+                self.ui.save();
+                self.keymap_capture = None;
+                self.keymap_notice = Some("Restored default keymap".to_string());
+                self.panel_dirty = true;
+                self.main_menu_dirty = true;
+                self.redraw();
+            }
             PanelHit::GlassReset => {
                 let bars = (self.ui.glass_tune.bar, self.ui.glass_tune.bar_pad);
                 self.ui.glass_tune = settings::GlassTune::default();
@@ -3789,6 +4047,47 @@ impl App {
             }
             return;
         }
+        if self.main_menu.is_some() {
+            if self.ui.keymap.matches(KeyAction::MainMenu, event, self.mods) {
+                self.close_main_menu();
+                return;
+            }
+            match event.logical_key.as_ref() {
+                Key::Named(NamedKey::Escape) => self.close_main_menu(),
+                Key::Named(NamedKey::ArrowLeft) | Key::Character("h") => {
+                    if let Some(cat) = self.main_menu.as_ref().map(|m| m.category.prev()) {
+                        self.open_main_menu(cat);
+                    }
+                }
+                Key::Named(NamedKey::ArrowRight) | Key::Character("l") => {
+                    if let Some(cat) = self.main_menu.as_ref().map(|m| m.category.next()) {
+                        self.open_main_menu(cat);
+                    }
+                }
+                Key::Named(NamedKey::ArrowUp) | Key::Character("k") => {
+                    if let Some(state) = &mut self.main_menu {
+                        state.step_selection(-1);
+                        self.main_menu_dirty = true;
+                        self.redraw();
+                    }
+                }
+                Key::Named(NamedKey::ArrowDown) | Key::Character("j") => {
+                    if let Some(state) = &mut self.main_menu {
+                        state.step_selection(1);
+                        self.main_menu_dirty = true;
+                        self.redraw();
+                    }
+                }
+                Key::Named(NamedKey::Enter) | Key::Named(NamedKey::Space) => {
+                    let act = self.main_menu.as_ref().and_then(MainMenuState::selected_action);
+                    if let Some(action) = act {
+                        self.execute_main_menu(action);
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
         if self.tab_menu.is_some() {
             match event.logical_key.as_ref() {
                 Key::Named(NamedKey::Escape) => self.close_tab_menu(),
@@ -3872,19 +4171,15 @@ impl App {
                 _ => {}
             }
         }
+        if self.ui.open
+            && self.settings_section == settings::SettingsSection::Keymap
+            && let Some(action) = self.keymap_capture
+        {
+            self.on_keymap_capture_key(action, event);
+            return;
+        }
         if self.ui.open && matches!(event.logical_key, Key::Named(winit::keyboard::NamedKey::Escape)) {
-            if self.mobile_page && !self.mobile_from_topbar {
-                self.mobile_page = false;
-            } else if self.keys_page {
-                self.keys_page = false;
-            } else if self.glass_page {
-                self.glass_page = false;
-            } else {
-                self.close_settings();
-                return;
-            }
-            self.panel_dirty = true;
-            self.redraw();
+            self.close_settings();
             return;
         }
         let active = self.active.min(self.tabs.len() - 1);
@@ -3910,42 +4205,16 @@ impl App {
             self.clear_selection();
             return;
         }
-        if self.mods.control_key()
-            && self.mods.alt_key()
-            && self.mods.shift_key()
-            && matches!(event.physical_key, PhysicalKey::Code(KeyCode::KeyW))
-        {
-            self.start_label_edit(self.active.min(self.tabs.len() - 1));
-            return;
-        }
-        if self.mods.control_key()
-            && self.mods.shift_key()
-            && !self.mods.alt_key()
-            && matches!(event.physical_key, PhysicalKey::Code(KeyCode::KeyL))
-        {
-            self.toggle_limits();
-            return;
-        }
-        if self.mods.control_key()
-            && self.mods.shift_key()
-            && !self.mods.alt_key()
-            && matches!(event.physical_key, PhysicalKey::Code(KeyCode::KeyM))
-        {
-            self.toggle_mobile();
-            return;
-        }
-        let plain = event.key_without_modifiers();
-        if self.mods.control_key() && !self.mods.shift_key() && !self.mods.alt_key() {
-            let comma = matches!(plain.as_ref(), Key::Character(","))
-                || matches!(event.logical_key.as_ref(), Key::Character(","));
-            if comma {
-                self.toggle_settings();
+        if let Some(key_action) = self.ui.keymap.match_event(event, self.mods) {
+            if event.repeat && !matches!(key_action, KeyAction::ScrollUp | KeyAction::ScrollDown) {
                 return;
             }
+            self.execute_key_action(key_action, active);
+            return;
         }
         let active = self.active.min(self.tabs.len() - 1);
         let (app_cursor, _, rows) = self.key_mode(active);
-        let action = input::encode(event, self.mods, app_cursor, rows);
+        let action = input::encode_pty(event, self.mods, &self.ui.keymap, app_cursor, rows);
         if event.repeat && !matches!(action, Some(Input::Bytes(_)) | Some(Input::Scroll(_)) | None) {
             return;
         }
@@ -4004,6 +4273,104 @@ impl App {
         }
     }
 
+    fn on_keymap_capture_key(&mut self, action: KeyAction, event: &winit::event::KeyEvent) {
+        if event.repeat || is_pure_modifier(event) {
+            return;
+        }
+        let no_mods = !self.mods.control_key()
+            && !self.mods.alt_key()
+            && !self.mods.shift_key()
+            && !self.mods.super_key();
+        if no_mods && matches!(event.logical_key, Key::Named(NamedKey::Escape)) {
+            self.keymap_capture = None;
+            self.keymap_notice = None;
+            self.panel_dirty = true;
+            self.redraw();
+            return;
+        }
+        if no_mods && matches!(event.logical_key, Key::Named(NamedKey::Backspace | NamedKey::Delete)) {
+            self.ui.keymap.set(action, None);
+            self.ui.save();
+            self.keymap_capture = None;
+            self.keymap_notice = Some(format!("Cleared {}", action.label()));
+            self.panel_dirty = true;
+            self.main_menu_dirty = true;
+            self.redraw();
+            return;
+        }
+        if let Some(chord) = KeyChord::from_event(event, self.mods)
+            && chord.is_bindable()
+        {
+            let displaced = self.ui.keymap.bind(action, chord);
+            self.ui.save();
+            self.keymap_capture = None;
+            self.keymap_notice = Some(match displaced {
+                Some(old) => format!("Bound {} (cleared {})", chord.keycap_display(), old.label()),
+                None => format!("Bound {} to {}", chord.keycap_display(), action.label()),
+            });
+            self.panel_dirty = true;
+            self.main_menu_dirty = true;
+            self.redraw();
+        } else {
+            self.keymap_notice = Some("Use Ctrl, Alt, Super, Shift+Nav, or F1–F12".to_string());
+            self.panel_dirty = true;
+            self.redraw();
+        }
+    }
+
+    fn execute_key_action(&mut self, action: KeyAction, active: usize) {
+        match action {
+            KeyAction::NewTab => {
+                if let Err(err) = self.open_tab() {
+                    tracing::warn!(%err, "tab did not open");
+                }
+            }
+            KeyAction::ReopenTab => self.reopen_closed_tab(),
+            KeyAction::CloseTab => self.close_tab(active),
+            KeyAction::RenameTab => self.start_label_edit(active),
+            KeyAction::NextTab => {
+                let next = (active + 1) % self.tabs.len();
+                self.focus_tab(next);
+            }
+            KeyAction::PrevTab => {
+                let next = if active == 0 { self.tabs.len() - 1 } else { active - 1 };
+                self.focus_tab(next);
+            }
+            KeyAction::Copy => self.copy_selection(),
+            KeyAction::Paste => self.paste(false),
+            KeyAction::Find => self.open_search(),
+            KeyAction::ScrollUp | KeyAction::ScrollDown => {
+                let (_, _, rows) = self.key_mode(active);
+                let page = ((rows.max(1) / 2) as isize).max(1);
+                let delta = if action == KeyAction::ScrollUp { page } else { -page };
+                let top = self.tabs[active].session.update(|term| {
+                    term.scroll_view(delta);
+                    term.view_top()
+                });
+                self.view_top = top;
+                if self.selecting {
+                    if let Some((x, y)) = self.cursor {
+                        self.extend_selection(x, y);
+                    }
+                } else if self.selection.is_some() {
+                    self.selection_dirty = true;
+                }
+                self.redraw();
+            }
+            KeyAction::ScrollBottom => self.scroll_to_bottom(),
+            KeyAction::Settings => self.toggle_settings(),
+            KeyAction::Limits => self.toggle_limits(),
+            KeyAction::Mobile => self.toggle_mobile(),
+            KeyAction::MainMenu => {
+                if self.main_menu.is_some() {
+                    self.close_main_menu();
+                } else {
+                    self.open_main_menu(MenuCategory::File);
+                }
+            }
+        }
+    }
+
     fn on_wheel(&mut self, delta: MouseScrollDelta) {
         if self.tabs.is_empty() {
             return;
@@ -4022,11 +4389,11 @@ impl App {
         self.wheel_frac -= steps as f32;
         if !self.selecting && self.ui.open && self.wheel_on_panel() {
             let delta = -(steps.clamp(-32, 32) as i16);
-            if self.keys_page {
+            if self.settings_section == settings::SettingsSection::Keymap {
                 self.scroll_keys(delta);
                 return;
             }
-            if self.glass_page {
+            if self.settings_section == settings::SettingsSection::GlassLook {
                 self.scroll_glass(delta);
                 return;
             }
@@ -4388,6 +4755,7 @@ impl App {
         if self.tabs.is_empty() || self.ui.open || self.confirm_close {
             return;
         }
+        self.close_main_menu();
         self.close_open_with();
         self.close_tab_menu();
         self.close_limits();
@@ -4888,6 +5256,23 @@ impl App {
         }
         if self.confirm_close {
             self.on_click();
+            return;
+        }
+        if self.main_menu.is_some() {
+            if let Some((x, y)) = self.cursor {
+                if self.is_title_y(y) {
+                    self.on_title(x);
+                    return;
+                }
+                if let Some((_, action)) = self.main_menu_hit(x, y) {
+                    self.execute_main_menu(action);
+                    return;
+                }
+                if self.main_menu_contains(x, y) {
+                    return;
+                }
+            }
+            self.close_main_menu();
             return;
         }
         if self.open_with.is_some() {
@@ -5497,6 +5882,20 @@ impl App {
         };
         let col = strip_col(x, self.face.cell_w(), self.title_bar.cells.len());
         match titlebar::hit(&self.title_bar, col) {
+            TitleHit::Menu => {
+                if self.main_menu.is_some() {
+                    self.close_main_menu();
+                } else {
+                    self.open_main_menu(MenuCategory::File);
+                }
+            }
+            TitleHit::MenuItem(cat) => {
+                if self.main_menu.as_ref().is_some_and(|m| m.category == cat) {
+                    self.close_main_menu();
+                } else {
+                    self.open_main_menu(cat);
+                }
+            }
             TitleHit::Close => {
                 if self.tabs.len() > 1 {
                     self.ask_close();
@@ -5504,9 +5903,6 @@ impl App {
                     self.exit_confirmed = true;
                 }
             }
-            TitleHit::Settings => self.toggle_settings(),
-            TitleHit::Limits => self.toggle_limits(),
-            TitleHit::Mobile => self.toggle_mobile(),
             TitleHit::Minimize => window.set_minimized(true),
             TitleHit::Maximize => {
                 window.set_maximized(!window.is_maximized());
@@ -5777,30 +6173,50 @@ fn limits_icon(health: LimitsHealth) -> f32 {
     }
 }
 
-/// Centered top-bar vector icon (AI limits or settings gear) sized harmoniously for opaque mode.
-fn opaque_title_icon(
-    range: &Range<u16>,
+/// Unified OS-like frameless vector icons for the top bar (left hamburger + window controls).
+/// Icons stay transparent at rest and reveal a subtle native hover surface on pointer hover
+/// (soft red hover for close).
+#[allow(clippy::too_many_arguments)]
+fn push_title_shapes(
+    shapes: &mut Vec<GlassShape>,
+    title: &TitleBar,
     chrome_h: u32,
     cell_w: u32,
     scale: f64,
-    lit: bool,
-    icon: f32,
-    tint: Option<(crate::color::Rgb, f32)>,
-) -> GlassShape {
+    hover: Option<TitleHit>,
+    menu_open: bool,
+    maximized: bool,
+    theme: Theme,
+    light: bool,
+) {
     let cw = cell_w.max(1) as f32;
     let chrome = chrome_h as f32;
     let s = scale as f32;
-    let mark = f32::from(range.start + (range.end - range.start) / 2);
-    let center = (mark + 0.5) * cw;
-    let slot_w = f32::from(range.end - range.start) * cw;
-    let side = (chrome * 0.72).min(slot_w * 0.84).clamp(16.0 * s, 26.0 * s);
-    let mut shape = GlassShape::new(center - side * 0.5, (chrome - side) * 0.5, side, side, GLASS_LIMITS_ICON)
-        .with_icon(icon)
-        .lit(lit);
-    if let Some((color, alpha)) = tint {
-        shape = shape.with_tint(color, alpha);
+    let maximize = if maximized { ICON_RESTORE } else { ICON_MAXIMIZE };
+    let ink_alpha = if light { 0.78 } else { 0.86 };
+    let buttons = [
+        (&title.menu, ICON_MENU, menu_open || hover == Some(TitleHit::Menu)),
+        (&title.minimize, ICON_MINIMIZE, hover == Some(TitleHit::Minimize)),
+        (&title.maximize, maximize, hover == Some(TitleHit::Maximize)),
+        (&title.close, ICON_CLOSE, hover == Some(TitleHit::Close)),
+    ];
+    for (range, icon, lit) in buttons {
+        if range.is_empty() {
+            continue;
+        }
+        let mark = f32::from(range.start + (range.end - range.start) / 2);
+        let center = (mark + 0.5) * cw;
+        let slot_w = f32::from(range.end - range.start) * cw;
+        let side = (chrome * 0.72).min(slot_w * 0.90).clamp(18.0 * s, 28.0 * s);
+        let radius = (6.0 * s).min(side * 0.30);
+        shapes.push(
+            GlassShape::new(center - side * 0.5, (chrome - side) * 0.5, side, side, GLASS_LIMITS_ICON)
+                .with_radius(radius)
+                .with_icon(icon)
+                .with_tint(theme.fg, ink_alpha)
+                .lit(lit),
+        );
     }
-    shape
 }
 
 /// Floating AI Limits card, hero 3-layer icon, divider, status dots and smooth gradient bars.
@@ -6368,69 +6784,6 @@ fn context_menu_layout(
     ([card_x, card_y, card_w, card_h], card_x + pad_x, card_y + pad_y)
 }
 
-/// Round glass buttons behind the AI limits icon, the settings gear, and each window control.
-#[allow(clippy::too_many_arguments)]
-fn push_glass_title_shapes(
-    shapes: &mut Vec<GlassShape>,
-    title: &TitleBar,
-    chrome_h: u32,
-    cell_w: u32,
-    scale: f64,
-    settings_lit: bool,
-    limits_lit: bool,
-    mobile_lit: bool,
-    mobile_tint: Option<crate::color::Rgb>,
-    limits_health: LimitsHealth,
-    maximized: bool,
-    tune: &crate::settings::GlassTune,
-) {
-    let cw = cell_w as f32;
-    let scale = scale as f32;
-    let chrome = chrome_h as f32;
-    let inset = (tune.inset * scale).round();
-    let cap_h = (chrome - 2.0 * inset).max(1.0);
-    // The mobile icon, addon icon, gear and window buttons share one size and one rule for their center.
-    let maximize = if maximized { ICON_RESTORE } else { ICON_MAXIMIZE };
-    let buttons = [
-        (&title.mobile, Some(ICON_PHONE)),
-        (&title.limits, Some(limits_icon(limits_health))),
-        (&title.settings, None),
-        (&title.minimize, Some(ICON_MINIMIZE)),
-        (&title.maximize, Some(maximize)),
-        (&title.close, Some(ICON_CLOSE)),
-    ];
-    for (index, (range, icon)) in buttons.into_iter().enumerate() {
-        if range.is_empty() {
-            continue;
-        }
-        // The mark sits in the middle cell, as titlebar::paint_button places it.
-        let mark = f32::from(range.start + (range.end - range.start) / 2);
-        let center = (mark + 0.5) * cw;
-        let side = (cap_h - tune.button_inset * scale).min(f32::from(range.end - range.start) * cw).max(1.0);
-        let button = GlassShape::new(center - side * 0.5, (chrome - side) * 0.5, side, side, GLASS_BUTTON);
-        shapes.push(match (index, icon) {
-            (0, Some(icon)) => {
-                let b = button.lit(mobile_lit).with_icon(icon);
-                if let Some(tint) = mobile_tint {
-                    b.with_tint(tint, 1.0)
-                } else {
-                    b
-                }
-            }
-            (1, Some(icon)) => {
-                let b = button.lit(limits_lit).with_icon(icon);
-                match limits_health {
-                    LimitsHealth::Crit => b.with_tint(crate::color::Rgb::new(0xF8, 0x5A, 0x62), 0.16),
-                    LimitsHealth::Warn => b.with_tint(crate::color::Rgb::new(0xFB, 0x92, 0x3C), 0.12),
-                    LimitsHealth::Ok => b,
-                }
-            }
-            (_, Some(icon)) => button.with_icon(icon),
-            (_, None) => button.lit(settings_lit).with_gear(),
-        });
-    }
-}
-
 /// A glass sheet behind a block of grid cells `(col, row, cols, rows)`, grown by `pad` pixels.
 /// Single unified modal/popover/menu card surface used by every overlay in Rustty.
 fn modal_card(
@@ -6502,6 +6855,21 @@ fn push_panel_decorations(
     };
     let inset_x = (1.0 * s).max(0.5);
     let inset_y = (1.5 * s).max(1.0);
+    for &(col, end, row, action) in &panel.hover_rows {
+        if hover != Some(action) {
+            continue;
+        }
+        let span = f32::from(end.saturating_sub(col));
+        let x = origin.0 + f32::from(panel.origin_col + col) * cell.0;
+        let y = origin.1 + f32::from(panel.origin_row + row) * cell.1 + (0.5 * s);
+        let w = (span * cell.0).max(1.0);
+        let h = (cell.1 - s).max(1.0);
+        shapes.push(
+            GlassShape::new(x, y, w, h, GLASS_TAB_HOVER)
+                .with_radius((4.0 * s).min(h * 0.4))
+                .with_lit(if light { 0.08 } else { 0.10 }),
+        );
+    }
     for btn in &panel.buttons {
         let span = f32::from(btn.end.saturating_sub(btn.col));
         let x = origin.0 + f32::from(panel.origin_col + btn.col) * cell.0 + inset_x;
@@ -6535,12 +6903,35 @@ fn push_panel_decorations(
                 .with_lit(lit),
         );
     }
-    let div_x = origin.0 + f32::from(panel.origin_col + 2) * cell.0;
-    let div_w = (f32::from(panel.cols.saturating_sub(4)) * cell.0).max(1.0);
+    for tog in &panel.toggles {
+        let slot_x = origin.0 + f32::from(panel.origin_col + tog.col) * cell.0;
+        let slot_w = f32::from(tog.end.saturating_sub(tog.col)) * cell.0;
+        let h = (cell.1 * 0.62).clamp(12.0 * s, 18.0 * s);
+        let w = (h * 1.85).min(slot_w.max(h)).max(h);
+        let x = slot_x + (slot_w - w);
+        let y = origin.1 + f32::from(panel.origin_row + tog.row) * cell.1 + (cell.1 - h) * 0.5;
+        let hovered = hover == Some(tog.action);
+        shapes.push(
+            GlassShape::new(x, y, w, h, GLASS_TOGGLE)
+                .with_radius(h * 0.5)
+                .lit(tog.on)
+                .with_icon(if hovered { 1.0 } else { 0.0 })
+                .with_tint(theme.accent, 1.0),
+        );
+    }
     let div_h = (1.0 * s).max(1.0);
-    for &row in &panel.dividers {
+    for &(col_start, col_end, row) in &panel.dividers {
+        let div_x = origin.0 + f32::from(panel.origin_col + col_start) * cell.0;
+        let div_w = (f32::from(col_end.saturating_sub(col_start)) * cell.0).max(1.0);
         let div_y = origin.1 + f32::from(panel.origin_row + row) * cell.1 + (cell.1 - div_h) * 0.5;
         shapes.push(GlassShape::new(div_x, div_y, div_w, div_h, GLASS_DIVIDER));
+    }
+    let vdiv_w = (1.0 * s).max(1.0);
+    for &(col, row_start, row_end) in &panel.v_dividers {
+        let vdiv_x = origin.0 + (f32::from(panel.origin_col + col) + 0.5) * cell.0 - vdiv_w * 0.5;
+        let vdiv_y = origin.1 + f32::from(panel.origin_row + row_start) * cell.1;
+        let vdiv_h = (f32::from(row_end.saturating_sub(row_start)) * cell.1).max(1.0);
+        shapes.push(GlassShape::new(vdiv_x, vdiv_y, vdiv_w, vdiv_h, GLASS_DIVIDER));
     }
     if let Some((col, row, rgb)) = panel.status_dot {
         let d = (6.5 * s).max(5.0);
@@ -6581,7 +6972,7 @@ fn macos_title_drag_region(
     }
     let scale = window.scale_factor();
     let width = f64::from(window.inner_size().width);
-    let first_button = [&title.limits, &title.settings]
+    let first_button = [&title.minimize, &title.maximize, &title.close]
         .into_iter()
         .filter(|range| !range.is_empty())
         .map(|range| f64::from(range.start) * f64::from(cell_w))
@@ -6935,15 +7326,58 @@ impl ApplicationHandler<Wake> for App {
                 }
                 let title_col = strip_col(position.x, self.face.cell_w(), self.title_bar.cells.len());
                 let on_title = !self.selecting && self.is_title_y(position.y);
-                let hot = on_title && self.title_bar.settings.contains(&title_col);
-                let lim_hot = on_title && self.title_bar.limits.contains(&title_col);
-                let mob_hot = on_title && self.title_bar.mobile.contains(&title_col);
-                if hot != self.settings_hot || lim_hot != self.limits_hot || mob_hot != self.mobile_hot {
-                    self.settings_hot = hot;
-                    self.limits_hot = lim_hot;
-                    self.mobile_hot = mob_hot;
+                let next_title_hover = if on_title {
+                    let h = titlebar::hit(&self.title_bar, title_col);
+                    (h != TitleHit::Drag).then_some(h)
+                } else {
+                    None
+                };
+                let mut bar_changed = false;
+                if next_title_hover != self.title_hover {
+                    self.title_hover = next_title_hover;
+                    bar_changed = true;
+                }
+                if let Some(TitleHit::MenuItem(cat)) = next_title_hover
+                    && self.main_menu.as_ref().is_some_and(|m| m.category != cat)
+                {
+                    let ctx = self.menu_context();
+                    self.main_menu = Some(MainMenuState::build(cat, &ctx));
+                    self.main_menu_dirty = true;
+                    bar_changed = true;
+                }
+                if bar_changed {
                     self.bar_dirty = true;
                     self.redraw();
+                }
+                let over_title_ctrl = matches!(
+                    next_title_hover,
+                    Some(TitleHit::Menu | TitleHit::MenuItem(_))
+                );
+                if self.main_menu.is_some() {
+                    let hit = self.main_menu_hit(position.x, position.y);
+                    if let Some((idx, _)) = hit
+                        && let Some(state) = &mut self.main_menu
+                        && state.selected != Some(idx)
+                    {
+                        state.selected = Some(idx);
+                        self.main_menu_dirty = true;
+                        self.redraw();
+                    }
+                    let over_menu = self.main_menu_contains(position.x, position.y);
+                    let icon = if hit.is_some() || over_title_ctrl {
+                        CursorIcon::Pointer
+                    } else {
+                        CursorIcon::Default
+                    };
+                    if (over_menu || over_title_ctrl) && icon != self.hover_icon {
+                        self.hover_icon = icon;
+                        if let Some(window) = &self.window {
+                            window.set_cursor(icon);
+                        }
+                    }
+                    if over_menu || over_title_ctrl {
+                        return;
+                    }
                 }
                 let bar_hover = if !self.tabs.is_empty()
                     && !self.selecting
@@ -7055,7 +7489,7 @@ impl ApplicationHandler<Wake> for App {
                     self.redraw();
                 }
                 let on_panel_hit = next_panel_hover.is_some();
-                let on_top_btn = self.limits_hot || self.settings_hot || self.mobile_hot;
+                let on_top_btn = self.title_hover.is_some();
                 let resize_icon = if !self.selecting && self.tab_drag.is_none() {
                     self.window.as_ref().and_then(|w| {
                         if w.is_maximized() || w.fullscreen().is_some() {
@@ -7124,9 +7558,7 @@ impl ApplicationHandler<Wake> for App {
                 let cleared_bar = self.bar_hover.take().is_some();
                 let cleared_tip = std::mem::replace(&mut self.tooltip_shown, false);
                 self.tooltip_at = None;
-                let cleared_settings = std::mem::replace(&mut self.settings_hot, false);
-                let cleared_limits = std::mem::replace(&mut self.limits_hot, false);
-                let cleared_mobile = std::mem::replace(&mut self.mobile_hot, false);
+                let cleared_title = self.title_hover.take().is_some();
                 let cleared_panel = self.panel_hover.take().is_some();
                 let cleared_copy =
                     self.copy_hover_card.take().is_some() || self.copy_hover_btn.take().is_some();
@@ -7137,8 +7569,8 @@ impl ApplicationHandler<Wake> for App {
                     .restore_banner
                     .as_mut()
                     .is_some_and(|banner| banner.hover.take().is_some());
-                if cleared_bar || cleared_tip || cleared_settings || cleared_limits || cleared_mobile || cleared_panel || cleared_copy || cleared_voice || cleared_banner {
-                    if cleared_bar || cleared_tip || cleared_settings || cleared_limits || cleared_mobile {
+                if cleared_bar || cleared_tip || cleared_title || cleared_panel || cleared_copy || cleared_voice || cleared_banner {
+                    if cleared_bar || cleared_tip || cleared_title {
                         self.bar_dirty = true;
                     }
                     if cleared_panel {
@@ -7165,6 +7597,9 @@ impl ApplicationHandler<Wake> for App {
                     (MouseButton::Right, ElementState::Pressed) => {
                         if self.open_with.is_some() {
                             self.close_open_with();
+                        }
+                        if self.main_menu.is_some() {
+                            self.close_main_menu();
                         }
                         if self.tab_menu.is_some() {
                             self.close_tab_menu();
@@ -7380,7 +7815,7 @@ impl ApplicationHandler<Wake> for App {
         let now = Instant::now();
         if now >= self.next_agent_scan {
             self.refresh_glass_tune();
-            let check_fingerprint = if self.ui.limits && now >= self.next_limits_probe {
+            let check_fingerprint = if now >= self.next_limits_probe {
                 self.next_limits_probe = now + Duration::from_secs(30);
                 true
             } else {
@@ -7718,16 +8153,17 @@ pub fn run() -> anyhow::Result<()> {
             minimize: 0..0,
             maximize: 0..0,
             close: 0..0,
-            settings: 0..0,
-            limits: 0..0,
-            mobile: 0..0,
+            menu: 0..0,
+            menu_items: Vec::new(),
         },
         #[cfg(target_os = "macos")]
         macos_caption: String::new(),
         last_title_click: None,
-        settings_hot: false,
-        limits_hot: false,
-        mobile_hot: false,
+        title_hover: None,
+        main_menu: None,
+        main_menu_view: None,
+        main_menu_layout: None,
+        main_menu_dirty: false,
         limits_open: false,
         limits_dirty: false,
         limits_loading: false,
@@ -7771,12 +8207,11 @@ pub fn run() -> anyhow::Result<()> {
         next_agent_scan: Instant::now(),
         ui,
         glass_stamp: settings::config_stamp(),
-        glass_page: false,
+        settings_section: settings::SettingsSection::Appearance,
         glass_scroll: 0,
-        keys_page: false,
         keys_scroll: 0,
-        mobile_page: false,
-        mobile_from_topbar: false,
+        keymap_capture: None,
+        keymap_notice: None,
         mobile_qr_mode: remote::MobileQrMode::Pair,
         mobile_copied_until: None,
         desktop: TitlebarPrefs::load(),
@@ -7851,9 +8286,7 @@ pub fn run() -> anyhow::Result<()> {
             app.flush_session(false);
         }
     }
-    if app.ui.limits {
-        app.refresh_limits(false);
-    }
+    app.refresh_limits(false);
     event_loop.run_app(&mut app).context("window loop")?;
     std::thread::sleep(Duration::from_millis(20));
     Ok(())
@@ -7864,13 +8297,13 @@ mod tests {
     use super::{
         Agent, Mutex, PhysicalSize, ResizeDirection, STATUS_ANIM_TICK, Scrollbar, TabStatus, Term,
         autoscroll_velocity, bar_contains_y, bar_height, existing_file, glass_bar_height,
-        next_status_anim, publish_frame, push_glass_title_shapes, push_tab_bar_shapes, resize_edge, strip_col,
+        next_status_anim, publish_frame, push_tab_bar_shapes, push_title_shapes, resize_edge, strip_col,
         tooltip_layout,
     };
     use crate::desktop::ButtonLayout;
     use crate::gpu::{
-        GLASS_BUTTON, GLASS_DIVIDER, GLASS_SHEET, GLASS_TAB_HOVER, GLASS_TAB_STATUS,
-        GLASS_TAB_STRIP, ICON_PLUS,
+        GLASS_DIVIDER, GLASS_LIMITS_ICON, GLASS_SHEET, GLASS_TAB_HOVER, GLASS_TAB_STATUS,
+        GLASS_TAB_STRIP, ICON_CLOSE, ICON_MENU, ICON_PLUS,
     };
 
     #[test]
@@ -7896,39 +8329,37 @@ mod tests {
         let theme = crate::color::theme(0);
         let titles = vec!["alpha".to_string(), "beta".to_string(), "gamma".to_string()];
         let bar = crate::tabs::render_bar(&titles, &[], 1, 100, theme, true);
-        let title = crate::titlebar::render("shell", None, 100, theme, false, &ButtonLayout::parse("appmenu:close"), true, false, false, true);
+        let title = crate::titlebar::render("shell", None, 100, theme, false, &ButtonLayout::parse("appmenu:close"), None, true);
         let size = PhysicalSize::new(1000, 600);
         let mut shapes = Vec::new();
         push_tab_bar_shapes(&mut shapes, &bar, &[], &[], &[], false, 0.0, None, size, 40, 10, 1.0, theme, true, false);
-        push_glass_title_shapes(
+        push_title_shapes(
             &mut shapes,
             &title,
             40,
             10,
             1.0,
-            true,
+            Some(crate::titlebar::TitleHit::Menu),
             false,
             false,
-            None,
-            crate::limits::Health::Ok,
+            theme,
             false,
-            &crate::settings::GlassTune::default(),
         );
-        // Active tab is middle (1): strip + divider after last inactive tab (before '+') + '+' button + 2 title buttons.
+        // Active tab is middle (1): strip + divider after last inactive tab (before '+') + '+' button + hamburger + close.
         let kinds: Vec<u32> = shapes.iter().map(|shape| shape.kind).collect();
-        assert_eq!(kinds, vec![GLASS_TAB_STRIP, GLASS_DIVIDER, GLASS_TAB_HOVER, GLASS_BUTTON, GLASS_BUTTON]);
-        let [strip, divider, plus, settings, close] = [shapes[0], shapes[1], shapes[2], shapes[3], shapes[4]];
+        assert_eq!(kinds, vec![GLASS_TAB_STRIP, GLASS_DIVIDER, GLASS_TAB_HOVER, GLASS_LIMITS_ICON, GLASS_LIMITS_ICON]);
+        let [strip, divider, plus, menu_btn, close] = [shapes[0], shapes[1], shapes[2], shapes[3], shapes[4]];
         assert_eq!(strip.rect, [0.0, 560.0, 1000.0, 40.0]);
         assert_eq!(strip.icon, f32::from(bar.spans[1].start) * 10.0);
         assert_eq!(strip.lit, f32::from(bar.spans[1].end) * 10.0);
         assert!((divider.rect[0] - (f32::from(bar.spans[2].end) * 10.0 - 0.5)).abs() < 1.0);
         assert_eq!(plus.icon, ICON_PLUS);
-        assert!(settings.lit > 0.0 && settings.icon == crate::gpu::ICON_GEAR);
-        assert_eq!(close.icon, crate::gpu::ICON_CLOSE);
+        assert!(menu_btn.lit > 0.0 && menu_btn.icon == ICON_MENU);
+        assert_eq!(close.icon, ICON_CLOSE);
+        assert_eq!(close.lit, 0.0);
         assert!(title.cells.iter().all(|cell| cell.cp != u32::from('\u{00D7}')));
-        assert_eq!(settings.rect[1..], close.rect[1..]);
-        let step = f32::from(title.close.end - title.close.start) * 10.0;
-        assert!((close.rect[0] - settings.rect[0] - step).abs() < 0.01);
+        assert_eq!(menu_btn.rect[1..], close.rect[1..]);
+        assert!(menu_btn.rect[0] < 40.0 && menu_btn.rect[2] == menu_btn.rect[3]);
         assert!(close.rect[1] < 40.0 && close.rect[2] == close.rect[3]);
     }
 
